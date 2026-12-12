@@ -261,18 +261,28 @@ export function parseAssessorRegistry(
     version: ASSESSOR_REGISTRY_VERSION,
     source,
     assessors,
-    digest: `${ASSESSOR_DIGEST_PREFIX}${assessorRegistryDigest(assessors)}`,
+    digest: `${ASSESSOR_DIGEST_PREFIX}${assessorRegistryIdentity(ASSESSOR_REGISTRY_VERSION, assessors)}`,
   };
 }
 
 /**
- * Deterministic content digest of the trust configuration: the parsed and
- * canonicalised assessors (everything that can influence a decision), hashed
- * with sorted keys. A change to any field of any entry changes it — including a
- * `trustBasis` rewrite or a new `publicKey` that leaves the id list identical.
+ * The registry's identity: its schema version AND its content.
+ *
+ * Deterministic: the canonicalised assessors (everything that can influence a
+ * decision) and the schema version, hashed with sorted keys. A change to any
+ * field of any entry changes it — including a `trustBasis` rewrite or a new
+ * `publicKey` that leaves the id list identical.
+ *
+ * The version is part of the hash on purpose (audit P3 on #40). Entries that
+ * are byte-identical mean different things under different schema versions — a
+ * v2 could add a defaulted field, narrow `attestation`, or relax the key rule —
+ * so a digest over entries alone would let one decisionId describe two
+ * different trust configurations. Today the loader accepts exactly one version,
+ * which is why this was not a live hole; it must be in place before a v2
+ * exists, not after.
  */
-export function assessorRegistryDigest(assessors: readonly AssessorEntry[]): string {
-  const canonical = assessors.map((assessor) => ({
+export function assessorRegistryIdentity(version: string, assessors: readonly AssessorEntry[]): string {
+  const canonicalEntries = assessors.map((assessor) => ({
     id: canonicalDomainId(assessor.id),
     kind: assessor.kind,
     trustBasis: assessor.trustBasis,
@@ -281,7 +291,9 @@ export function assessorRegistryDigest(assessors: readonly AssessorEntry[]): str
     attestation: assessor.attestation,
     ...(assessor.notes === undefined ? {} : { notes: assessor.notes }),
   }));
-  return createHash("sha256").update(canonicalJson(canonical)).digest("hex");
+  return createHash("sha256")
+    .update(canonicalJson({ registryVersion: version, assessors: canonicalEntries }))
+    .digest("hex");
 }
 
 function canonicalJson(value: unknown): string {

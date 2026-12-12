@@ -395,7 +395,8 @@ approval; their specifications and repositories remain unchanged.
   spelled around. Every decision records the registry, its **content digest**
   and the list it used, and that digest is part of the decision id: a decision
   cannot be reproduced against a different trust configuration, even one whose
-  id list is identical.
+  id list is identical. The digest covers the schema version too, so identical
+  entries under a future v2 schema are not the same trust configuration.
 - The one registered assessor, `domain:demo.assessor`, is a **local demo
   anchor** with unsigned fixture evidence. Trusting it is a demo assumption
   recorded in that file, not a protocol or global trust decision.
