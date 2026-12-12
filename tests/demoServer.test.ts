@@ -962,3 +962,173 @@ describe("demo server: no host internals in responses", () => {
     }
   });
 });
+
+// ---- Issue #38: server-side logging with correlation IDs -------------------
+
+describe("demo server: Issue #38 structured logging and correlation ids", () => {
+  function captureLogger(): {
+    entries: Record<string, unknown>[];
+    logger: NonNullable<DemoServerDeps["logger"]>;
+  } {
+    const entries: Record<string, unknown>[] = [];
+    return { entries, logger: (entry: Record<string, unknown>): void => void entries.push(entry) };
+  }
+
+  function evaluateOutcome(
+    entries: Record<string, unknown>[],
+    outcome: string,
+  ): Record<string, unknown> | null {
+    return entries.find((entry) => entry.outcome === outcome) ?? null;
+  }
+
+  test("every response carries an opaque x-request-id, 200s log nothing", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith({}, { evaluate: async () => stubDecision(), logger });
+    const ok = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("x-request-id")).toMatch(/^[0-9a-f]{8}$/);
+    expect(entries).toHaveLength(0);
+
+    const audit = await handler(request("/api/audit"));
+    expect(audit.headers.get("x-request-id")).toMatch(/^[0-9a-f]{8}$/);
+    expect(entries).toHaveLength(0);
+  });
+
+  test("a failing evaluation logs the exception to the sink while the body stays sanitised", async () => {
+    const ledgerPath = tempLedgerPath();
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      { auditLedgerPath: ledgerPath },
+      {
+        evaluate: async () => {
+          throw new Error(`ENOENT: open '${ledgerPath}' failed`);
+        },
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("evaluation_failed");
+
+    // The log line has what the operator needs; the body must not.
+    const entry = evaluateOutcome(entries, "evaluation_failed");
+    expect(entry).not.toBeNull();
+    expect(typeof entry?.requestId).toBe("string");
+    expect(entry?.route).toBe("/api/evaluate");
+    expect(entry?.timed_out).toBe(false);
+    expect(JSON.stringify(entry)).toContain("ENOENT");
+    expect(JSON.stringify(entry)).toContain(ledgerPath);
+    // The correlation id on the wire matches the one in the log.
+    expect(body.error.message).not.toContain("ENOENT");
+    expect(body.error.message).not.toContain("/");
+    expect(response.headers.get("x-request-id")).toBe(String(entry?.requestId));
+    // And the standard non-200 line is present too, tied to the same request.
+    const generic = entries.find((candidate) => candidate.status === 503);
+    expect(generic?.requestId).toBe(entry?.requestId);
+    expect(generic?.code).toBe("evaluation_failed");
+    expect(readAuditView(ledgerPath, 5).records).toBe(0);
+  });
+
+  test("a timed-out evaluation is distinguishable from a crash in the log", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      { evaluationTimeoutMs: 30 },
+      { evaluate: () => new Promise<DelegationDecision>(() => {}), logger },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const entry = evaluateOutcome(entries, "evaluation_failed");
+    expect(entry?.timed_out).toBe(true);
+    expect(entry?.exception).toBeInstanceOf(Object);
+  });
+
+  test("a persistence failure logs the ledger error without leaking it to the client", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision(),
+        persist: () => {
+          throw new Error("disk full at /var/lib/ledger");
+        },
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const entry = evaluateOutcome(entries, "persistence_failed");
+    expect(JSON.stringify(entry)).toContain("disk full");
+    expect(JSON.stringify(entry)).toContain("/var/lib/ledger");
+    const bodyText = await response.text();
+    expect(bodyText).not.toContain("disk full");
+    expect(bodyText).not.toContain("/var/lib/ledger");
+  });
+
+  test("a result too large to return is logged, not silently lost", async () => {
+    const persisted: string[] = [];
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision({ limitations: ["x".repeat(700_000)] }),
+        persist: (decision) => persisted.push(decision.decisionId),
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(500);
+    expect(persisted).toHaveLength(0);
+    const entry = evaluateOutcome(entries, "result_too_large");
+    expect(entry?.bytes).toBeNumber();
+    expect((entry?.bytes as number) > 512 * 1024).toBe(true);
+    expect(entry?.decisionId).toBe(stubDecision().decisionId);
+  });
+
+  test("an unhandled route error is logged with its correlation id", async () => {
+    const { entries, logger } = captureLogger();
+    // Force an internal error through an auditView that throws.
+    const { handler } = handlerWith(
+      {},
+      {
+        auditView: () => {
+          throw new Error("audit view exploded");
+        },
+        logger,
+      },
+    );
+    const response = await handler(request("/api/audit"));
+    expect(response.status).toBe(500);
+    expect(response.headers.get("x-request-id")).toMatch(/^[0-9a-f]{8}$/);
+    const entry = evaluateOutcome(entries, "unhandled_route_error");
+    expect(entry?.requestId).toBe(response.headers.get("x-request-id"));
+    expect(JSON.stringify(entry)).toContain("audit view exploded");
+  });
+
+  test("any other non-200 gets its own structured line with the public code", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith({}, { logger });
+    const notFound = await handler(request("/no/such/route"));
+    expect(notFound.status).toBe(404);
+    const entry = entries[0];
+    expect(entry?.status).toBe(404);
+    expect(entry?.code).toBe("not_found");
+    expect(entry?.route).toBe("/no/such/route");
+    expect(entry?.method).toBe("GET");
+    expect(entry?.duration_ms).toBeNumber();
+    // Client errors carry no exception detail at all.
+    expect(entry?.exception).toBeUndefined();
+  });
+
+  test("request ids do not encode host or caller", async () => {
+    const seen = new Set<string>();
+    const { handler } = handlerWith();
+    for (let index = 0; index < 20; index += 1) {
+      const response = await handler(request("/healthz"));
+      const id = response.headers.get("x-request-id");
+      expect(id).toMatch(/^[0-9a-f]{8}$/);
+      expect(seen.has(id ?? "")).toBe(false);
+      seen.add(id ?? "");
+    }
+  });
+});
