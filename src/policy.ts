@@ -78,8 +78,16 @@ function isRequired(check: EvidenceCheck): check is EvidenceCheck & { check: Req
  * new adapter or profile cannot bypass it by simply not knowing about it.
  */
 export interface VerdictCeiling {
-  /** The strongest verdict still permitted. Only `needs_review` is used today. */
-  readonly maxDecision: Exclude<Decision, "accepted">;
+  /**
+   * The strongest verdict still permitted.
+   *
+   * Narrowed to `needs_review` on purpose (audit F-04): `rejected` would let a
+   * ceiling make a verdict STRICTER than the evidence justifies — turning
+   * needs_review into rejected — which contradicts "a ceiling only lowers".
+   * Allowing a ceiling to reject would also mean a trust-configuration cap could
+   * assert a demonstrable violation that was never demonstrated.
+   */
+  readonly maxDecision: "needs_review";
   /** Why the ceiling applies. Becomes a reason and a limitation of the decision. */
   readonly reason: string;
 }

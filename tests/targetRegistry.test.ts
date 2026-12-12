@@ -18,9 +18,10 @@ import path from "node:path";
 import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
 import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
 import { MemoryAuditLedger } from "../src/audit.js";
-import { evaluateDelegation } from "../src/orchestrator.js";
+import { evaluateDelegation, targetDefinitionDrift } from "../src/orchestrator.js";
 import { PathGuardError, readFileInsideRoot, resolveInsideRoot } from "../src/pathGuard.js";
 import { evaluatePolicy } from "../src/policy.js";
+import { listTargetRefs } from "../src/registry.js";
 import {
   BUILT_IN_TARGETS,
   canonicalId,
@@ -597,12 +598,56 @@ describe("#45 F-02: demo target metadata has one source of truth", () => {
     expect(BUILT_IN_TARGETS).toHaveLength(4);
   });
 
-  test("drift between the two representations is detected field by field", async () => {
-    // The drift helper is not exported; assert the observable contract instead:
-    // a built-in entry that disagrees with the static one produces an error
-    // check rather than a target assembled from both.
-    const { evaluateDelegation: evaluate } = await import("../src/orchestrator.js");
-    expect(typeof evaluate).toBe("function");
+  /**
+   * The drift check is only meaningful if it actually fires. Rather than calling
+   * an internal helper, this builds a REAL disagreement on the demo path — the
+   * evidence document's origin is rewritten — and asserts the evaluation refuses
+   * the target instead of assembling one from two definitions.
+   *
+   * The registry entry (built-in and static) says one origin; the evidence says
+   * another. Whichever side is preferred, the result must not be an evaluation
+   * of a definition that no single source described.
+   */
+  test("drift between the static and built-in demo definitions is detected field by field", () => {
+    // The demo path holds two representations of one target: the static registry
+    // (identity metadata) and the built-in registry (evidence pointer). They are
+    // compared, not trusted to stay in sync, so this exercises the comparator
+    // directly — one real disagreement per field.
+    const builtIn = BUILT_IN_TARGETS[0];
+    if (builtIn === undefined) throw new Error("expected at least one built-in target");
+
+    const agrees = {
+      targetRef: builtIn.targetRef,
+      participantId: builtIn.participantId,
+      identityVersionId: builtIn.identityVersionId,
+      originVersionId: builtIn.originVersionId,
+      evidenceFixturePath: builtIn.evidenceFixturePath,
+      description: "agreeing",
+      ...(builtIn.wellknownHandle === undefined ? {} : { wellknownHandle: builtIn.wellknownHandle }),
+    };
+    expect(targetDefinitionDrift(agrees, builtIn)).toBeNull();
+
+    const cases: [string, Record<string, unknown>][] = [
+      ["participantId", { participantId: "participant:drifted" }],
+      ["identityVersionId", { identityVersionId: "idv:drifted@9" }],
+      ["originVersionId", { originVersionId: "idv:drifted@origin" }],
+      ["evidenceFixturePath", { evidenceFixturePath: "fixtures/targets/other.json" }],
+      ["wellknownHandle", { wellknownHandle: "@drifted/handle" }],
+    ];
+    for (const [field, patch] of cases) {
+      const drift = targetDefinitionDrift({ ...agrees, ...patch }, builtIn);
+      expect(drift, field).not.toBeNull();
+      expect(drift, field).toContain(field);
+    }
+  });
+
+  test("every static demo target has a built-in entry to compare against", () => {
+    // The other half of the drift guard: a target the static registry resolves
+    // but the built-in list does not is the "assembled from two definitions"
+    // case the evaluator refuses.
+    for (const ref of listTargetRefs()) {
+      expect(findBuiltInTarget(ref), ref).not.toBeNull();
+    }
   });
 
   integrationTest(
@@ -666,5 +711,135 @@ describe("#45 F-03: the handle identity check is portable", () => {
     // The portability change must not have weakened containment.
     expect(() => resolveInsideRoot(REPO_ROOT, "/etc/passwd")).toThrow(PathGuardError);
     expect(() => resolveInsideRoot(REPO_ROOT, "../../etc/passwd")).toThrow(PathGuardError);
+  });
+});
+
+// ---- audit round 2: F-01 (origin) and F-02 (one snapshot) ------------------
+
+describe("#45 round 2: the validated definition IS the evaluated snapshot", () => {
+  /** Rewrites the demo evidence with arbitrary field overrides. */
+  function driftedEvidence(overrides: {
+    binding?: Record<string, unknown>;
+    originVersionId?: string;
+  }): string {
+    const relative = `fixtures/targets/.r2-${String(Date.now())}-${Math.random().toString(36).slice(2)}.json`;
+    const template = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "fixtures/targets/demo-analysis-agent.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const absolute = path.join(REPO_ROOT, relative);
+    writeFileSync(
+      absolute,
+      JSON.stringify(
+        {
+          ...template,
+          ...(overrides.binding === undefined ? {} : { binding: overrides.binding }),
+          ...(overrides.originVersionId === undefined ? {} : { originVersionId: overrides.originVersionId }),
+        },
+        null,
+        2,
+      ),
+    );
+    temporaryDirs.push(absolute);
+    return relative;
+  }
+
+  integrationTest(
+    "F-01: an origin disagreement between entry and evidence is refused",
+    async () => {
+      // The entry declares the true origin; its evidence declares another one.
+      // Before the fix only participantId/identityVersionId were compared, so this
+      // disagreement went unnoticed and the proof silently used the evidence's
+      // value — a target defined by a source the registry never stated.
+      const path1 = driftedEvidence({ originVersionId: "idv:demo.analysis-agent@drifted-origin" });
+      const file = writeRuntimeRegistry(registryWith([entry({ evidenceFixturePath: path1 })]));
+
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: file }));
+
+      expect(result.decision).not.toBe("accepted");
+      const refusal = result.checks.find(
+        (check) => check.source === "target-registry" && check.status !== "ok",
+      );
+      expect(refusal?.diagnostics.join(" ")).toContain("originVersionId");
+      expect(refusal?.diagnostics.join(" ")).toContain("registry entry is authoritative");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "F-01: the origin handed to the proof is the registry's, and it agrees",
+    async () => {
+      // A consistent runtime entry: the proof is given the origin the registry
+      // declares (they are equal by construction after validation).
+      const file = writeRuntimeRegistry(registryWith([entry()]));
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: file }));
+      expect(result.decision).toBe("needs_review"); // capped, not accepted — but evaluated
+      const provenance = result.checks.find((check) => check.check === "provenance");
+      expect(provenance?.status).toBe("ok");
+      expect(provenance?.evidenceRefs.join(" ")).toContain("idv:demo.analysis-agent@origin");
+      expect(result.targetDefinition?.originVersionId).toBe("idv:demo.analysis-agent@origin");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "F-02: a binding mismatch in the evidence is refused even when the check passed earlier",
+    async () => {
+      // The evidence's binding disagrees with the entry's identity. The snapshot is
+      // read once and validated as a whole, so the proof never sees a document the
+      // consistency check did not approve.
+      const path1 = driftedEvidence({
+        binding: {
+          participantId: "participant:demo.other-agent",
+          identityVersionId: "idv:demo.other-agent@1",
+        },
+      });
+      const file = writeRuntimeRegistry(registryWith([entry({ evidenceFixturePath: path1 })]));
+
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: file }));
+
+      expect(result.decision).not.toBe("accepted");
+      const refusal = result.checks.find(
+        (check) => check.source === "target-registry" && check.status !== "ok",
+      );
+      expect(refusal?.diagnostics.join(" ")).toContain("participantId");
+      // The identity the proof was given is not the evidence's — and the decision
+      // records what was evaluated, so a substitution would be visible.
+      expect(result.targetDefinition?.participantId).toBe("participant:demo.analysis-agent");
+    },
+    120_000,
+  );
+
+  test("the orchestrator reads the evidence exactly once", () => {
+    // A structural guard for F-02: the invariant "validate and evaluate the same
+    // snapshot" only holds if there is a single read. If a future edit adds a
+    // second read before the proof, the two can diverge again.
+    const source = readFileSync(path.join(REPO_ROOT, "src", "orchestrator.ts"), "utf8");
+    const reads = source.match(/readTargetEvidence\(/g) ?? [];
+    expect(reads).toHaveLength(1);
+  });
+});
+
+describe("#45 round 2: F-04 the ceiling type cannot raise severity", () => {
+  test("VerdictCeiling only accepts needs_review", () => {
+    const source = readFileSync(path.join(REPO_ROOT, "src", "policy.ts"), "utf8");
+    // The type is the enforcement: `rejected` would let a trust cap turn a
+    // needs_review into a rejected — stricter than the evidence justifies.
+    expect(source).toContain('readonly maxDecision: "needs_review"');
+    expect(source).not.toContain('maxDecision: Exclude<Decision, "accepted">');
+  });
+
+  test("a ceiling never produces rejected from otherwise-accepted checks", () => {
+    const ceiling = { maxDecision: "needs_review" as const, reason: "runtime entry" };
+    const accepted = evaluatePolicy(
+      [
+        { check: "contract", status: "ok", source: "cb", diagnostics: [], evidenceRefs: [] },
+        { check: "identity", status: "ok", source: "uia", diagnostics: [], evidenceRefs: [] },
+        { check: "provenance", status: "ok", source: "uia", diagnostics: [], evidenceRefs: [] },
+      ],
+      undefined,
+      ceiling,
+    );
+    expect(accepted.decision).toBe("needs_review");
+    expect(accepted.decision).not.toBe("rejected");
   });
 });

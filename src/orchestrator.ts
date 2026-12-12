@@ -282,6 +282,33 @@ function reproducibilityMetadata(
 }
 
 /**
+ * Compares a registry entry with the evidence document it points at (audit
+ * F-01 of the second round).
+ *
+ * Every field the proof depends on is checked, not just the participant and the
+ * identity version: `originVersionId` is what the required lineage proof has to
+ * reach, so an entry declaring one origin while its evidence declares another
+ * would have the proof silently evaluated against a value the registry never
+ * stated. The registry entry is authoritative — a disagreement is refused, not
+ * resolved in favour of either side.
+ *
+ * Returns the first disagreement in a readable form, or null when they agree.
+ */
+function targetEvidenceDisagreement(entry: RuntimeTargetEntry, evidence: TargetEvidence): string | null {
+  const pairs: [string, string, string][] = [
+    ["participantId", canonicalId(entry.participantId), canonicalId(evidence.binding.participantId)],
+    ["identityVersionId", entry.identityVersionId, evidence.binding.identityVersionId],
+    ["originVersionId", entry.originVersionId, evidence.originVersionId],
+  ];
+  for (const [field, declared, bound] of pairs) {
+    if (declared !== bound) {
+      return `${field}: registry "${declared}" vs evidence "${bound}"`;
+    }
+  }
+  return null;
+}
+
+/**
  * Compares the two demo-path representations of one target (audit F-02).
  *
  * The static registry (`TARGET_REGISTRY`) makes a ref resolvable and carries the
@@ -290,7 +317,7 @@ function reproducibilityMetadata(
  * against each other rather than trusted to stay in sync. Returns the first
  * disagreement, or null.
  */
-function targetDefinitionDrift(staticEntry: TargetEntry, builtIn: RuntimeTargetEntry): string | null {
+export function targetDefinitionDrift(staticEntry: TargetEntry, builtIn: RuntimeTargetEntry): string | null {
   const pairs: [string, string, string][] = [
     ["participantId", staticEntry.participantId, builtIn.participantId],
     ["identityVersionId", staticEntry.identityVersionId, builtIn.identityVersionId],
@@ -397,7 +424,6 @@ export async function evaluateDelegation(
   // mixed with the static registry (which is consulted on the demo path only).
   let targetRegistry: TargetRegistry | null = null;
   let resolvedTarget: RuntimeTargetEntry | null = null;
-  let targetReadError: string | null = null;
   const runtimePath = config.targetRegistryPath;
 
   if (runtimePath !== undefined) {
@@ -476,46 +502,54 @@ export async function evaluateDelegation(
     }
   }
 
-  try {
-    if (resolvedTarget !== null) {
-      // The evidence the entry points at must describe the identity the entry
-      // declares. A runtime entry that names one identity while its evidence
-      // binds another is a contradiction, not a weak proof: refused outright.
-      const evidenceBinding = readTargetEvidence(REPO_ROOT, resolvedTarget).binding;
-      const declared = {
-        participantId: canonicalId(resolvedTarget.participantId),
-        identityVersionId: resolvedTarget.identityVersionId,
-      };
-      const bound = {
-        participantId: canonicalId(evidenceBinding.participantId),
-        identityVersionId: evidenceBinding.identityVersionId,
-      };
-      if (
-        declared.participantId !== bound.participantId ||
-        declared.identityVersionId !== bound.identityVersionId
-      ) {
+  // Issue #45, audit F-01/F-02: ONE snapshot, fully validated, then evaluated.
+  //
+  // The evidence is read exactly once. The complete target definition — every
+  // field the proof depends on — is checked against that same parsed object, and
+  // the object is what the proof receives. Nothing is re-read between the
+  // validation and the evaluation, so the document that was validated is
+  // literally the document that is evaluated; a file rewritten between two
+  // reads cannot produce a validated-then-substituted pair.
+  //
+  // The registry entry is authoritative for the target definition: the proof is
+  // evaluated against the entry's participant/identity/origin, and evidence that
+  // disagrees with any of them is refused rather than silently preferred.
+  let evidence: TargetEvidence = {
+    binding: { participantId: "", identityVersionId: "" },
+    originVersionId: "",
+    descriptors: [],
+    assessments: [],
+  };
+  if (resolvedTarget !== null) {
+    try {
+      const snapshot = readTargetEvidence(REPO_ROOT, resolvedTarget);
+      const disagreement = targetEvidenceDisagreement(resolvedTarget, snapshot);
+      if (disagreement !== null) {
         checks.push(
           makeCheck({
             check: "identity",
             status: "failed",
             source: "target-registry",
             diagnostics: [
-              `Registry entry ${resolvedTarget.targetRef} declares identity (${resolvedTarget.participantId}, ${resolvedTarget.identityVersionId}) but its evidence binds (${evidenceBinding.participantId}, ${evidenceBinding.identityVersionId}); a target definition must be internally consistent.`,
+              `Registry entry ${resolvedTarget.targetRef} and its evidence describe different targets (${disagreement}); a target definition must be internally consistent, and the registry entry is authoritative.`,
             ],
           }),
         );
       }
+      // The validated snapshot is what the proof gets — same object, no re-read.
+      evidence = snapshot;
+    } catch (error) {
+      checks.push(
+        makeCheck({
+          check: "identity",
+          status: "error",
+          source: "target-registry",
+          diagnostics: [
+            `Target evidence could not be read (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
+          ],
+        }),
+      );
     }
-  } catch (error) {
-    targetReadError = error instanceof Error ? error.message : String(error);
-    checks.push(
-      makeCheck({
-        check: "identity",
-        status: "error",
-        source: "target-registry",
-        diagnostics: [`Target evidence could not be read (fail-closed): ${targetReadError}`],
-      }),
-    );
   }
 
   // R1: real Contract Builder evaluation on a controlled temp workspace.
@@ -541,35 +575,9 @@ export async function evaluateDelegation(
   // runtime registry points at. The pointer was confined to the repository root
   // at load; the read is confined again here, through a handle whose real path
   // is verified (Issue #45, invariant IV).
-  // The identity evaluated against is the RESOLVED entry's, taken as one
-  // definition (audit F-01): on the runtime path that is the runtime entry,
-  // never the static registry's metadata. A missing entry yields an empty
-  // evidence document, and the error check above already fails the decision.
-  const evidence: TargetEvidence =
-    resolvedTarget === null
-      ? {
-          binding: { participantId: "", identityVersionId: "" },
-          originVersionId: "",
-          descriptors: [],
-          assessments: [],
-        }
-      : (() => {
-          try {
-            return readTargetEvidence(REPO_ROOT, resolvedTarget);
-          } catch {
-            // Already reported as an error check in the resolution block; the
-            // empty document cannot produce a passing proof.
-            return {
-              binding: {
-                participantId: resolvedTarget.participantId,
-                identityVersionId: resolvedTarget.identityVersionId,
-              },
-              originVersionId: resolvedTarget.originVersionId,
-              descriptors: [],
-              assessments: [],
-            };
-          }
-        })();
+  // `evidence` is the snapshot validated above — deliberately NOT re-read here
+  // (audit F-02): the document the consistency check approved is the document
+  // the proof evaluates.
   const uiaRoot =
     config.uiaRoot ?? (await import("./adapters/uiaAdapter.js")).defaultUiaRoot(REPO_ROOT) ?? undefined;
   // Human review loop (Issue #18): recorded operator verdicts on this target
@@ -646,7 +654,10 @@ export async function evaluateDelegation(
       binding: resolvedTarget
         ? { participantId: resolvedTarget.participantId, identityVersionId: resolvedTarget.identityVersionId }
         : evidence.binding,
-      originVersionId: evidence.originVersionId,
+      // The snapshot was checked against the registry entry's originVersionId
+      // above; equal by construction here. The registry entry is authoritative,
+      // so the value handed to the proof is the one the registry declares.
+      originVersionId: resolvedTarget?.originVersionId ?? evidence.originVersionId,
       descriptors: evidence.descriptors,
       assessments: evidence.assessments,
       ...(acceptanceRecords.length === 0
