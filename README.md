@@ -160,6 +160,9 @@ trust token.
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
 | `fixtures/wellknown/observations.json` | pinned Wellknown fixture bundle |
+| `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
+| `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
+| `docs/pins.json` | machine-readable dependency pins |
 | `docs/spike-cb-adapter.md` | CB outcome shapes, verified by spike |
 | `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
 | `scripts/demo.ts` | end-to-end demo |
