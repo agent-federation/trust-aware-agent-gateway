@@ -102,14 +102,14 @@ exactly the degradation behavior the policy was designed for.
 [![CI](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml)
 
 ```bash
-bun test --filter 'tests/'   # full suite (includes real CB/UIA integration runs)
+bun test tests              # full suite (includes real CB/UIA integration runs)
 bun run typecheck    # tsc --noEmit
 bun run lint         # biome check .
 bun run demo         # network-free end to end; prints DEMO PASS
 ```
 
 With sibling checkouts of the pinned revisions in place (`../contract-builder`,
-`../uia`, or `GATEWAY_CB_ROOT` / `GATEWAY_UIA_ROOT`), `bun test --filter 'tests/'` runs the
+`../uia`, or `GATEWAY_CB_ROOT` / `GATEWAY_UIA_ROOT`), `bun test tests/*.test.ts tests/**/*.test.ts` runs the
 integration tests against the real engine and the real library. Without them
 those tests **skip** rather than pass, and `bun run demo` fails:
 
@@ -117,8 +117,9 @@ those tests **skip** rather than pass, and `bun run demo` fails:
 test.skip in 2 files: ... [27 skipped]
 ```
 
-`bun test --filter 'tests/'` is the form CI runs: without it Bun also collects
-the specs of the sibling checkouts, which belong to their own repositories. A run
+CI lists this repository's test files with `find tests -name '*.test.ts'` and
+passes them to `bun test` explicitly: given only a filter, Bun also collects the
+specs of the sibling checkouts, which belong to their own repositories. A run
 with skips is a partial run. On every push and pull request,
 `.github/workflows/ci.yml` checks out both pinned revisions into the runner
 workspace, points the adapters at them and runs the suite, the typecheck, the

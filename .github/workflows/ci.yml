@@ -198,22 +198,23 @@ jobs:
           echo "engine imports resolve from $PWD"
 
       # Scoped on purpose. The pinned checkouts sit below the working directory
-      # and are dependencies, not part of this suite; a positional path filter
-      # (`bun test tests`) still let their spec files into the run on the
-      # hosted runner, so the filter states exactly which files this gate owns.
-      # What covers the checkouts here is the integration suite under tests/,
-      # which drives them through the adapters.
+      # and are dependencies, not part of this suite: a positional path filter
+      # (`bun test tests`) and even `--filter 'tests/'` still let their spec
+      # files into the run on the hosted runner (1450 tests from 98 files). The
+      # file list therefore comes from this repository only. What covers the
+      # checkouts here is the integration suite under tests/, which drives them
+      # through the adapters.
       # Runs before anything that would skip: a missing checkout is reported as
       # a skip, and a green run full of skips is not a pass.
       - name: Tests
         run: |
           set -euo pipefail
-          output="$(bun test --filter 'tests/')"
-          printf '%s\n' "$output"
-          if grep -qE '^(contract-builder|uia)/' <<<"$output"; then
-            echo "::error::the run collected spec files from a pinned checkout"
+          mapfile -t files < <(find tests -name '*.test.ts' -type f | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no test files found under tests/"
             exit 1
           fi
+          bun test "${files[@]}"
 
       - name: Typecheck
         run: bunx tsc --noEmit
