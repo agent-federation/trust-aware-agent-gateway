@@ -69,6 +69,10 @@ lift. A key that is merely present is not a key that is entitled.
 - Unknown fields, an unknown `formatVersion` or a wrong `purpose` are refused
   rather than ignored: a v2 bundle read by a v1 verifier must not be partially
   interpreted.
+- A **duplicated key** is refused (`parseBundleText`, which scans the raw text).
+  `JSON.parse` keeps the last occurrence silently, so two implementations that
+  resolve duplicates differently would disagree about what was signed while both
+  reporting success. I-JSON (RFC 7493) forbids duplicates for this reason.
 
 ## Trust root: keys are code, not data
 

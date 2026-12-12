@@ -22,6 +22,7 @@ import {
   type BundlePayload,
   type BundleVerification,
   parseBundle,
+  parseBundleText,
   SignedBundleError,
   signBundle,
   verifyBundle,
@@ -824,5 +825,65 @@ describe("#23 F-03: decision identity binds the bundle, even when it is broken",
       expect(resultA.decisionId).not.toBe(resultB.decisionId);
     },
     180_000,
+  );
+});
+
+// ---- audit round 1, found while cross-checking: duplicate keys -------------
+
+describe("#23: a bundle that means two things is refused", () => {
+  test("a duplicated key is refused instead of silently taking the last value", async () => {
+    // JSON.parse keeps the LAST occurrence and reports nothing. Two
+    // implementations that pick differently would disagree about what was
+    // signed while both reporting success — I-JSON (RFC 7493) forbids this.
+    const text =
+      '{"payload":{"purpose":"some.other.protocol","purpose":"tagw.evidence-bundle.v1"},' +
+      '"keyId":"k","algorithm":"ed25519","signature":"s"}';
+    let thrown: unknown;
+    try {
+      parseBundleText(text);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(SignedBundleError);
+    expect((thrown as SignedBundleError).problems.join(" ")).toContain("duplicate key: purpose");
+  });
+
+  test("duplicates nested inside the payload are refused too", async () => {
+    const text =
+      '{"payload":{"purpose":"tagw.evidence-bundle.v1","formatVersion":1,"targetRef":"a","targetRef":"b",' +
+      '"participantId":"p","identityVersionId":"i","originVersionId":"o","evidence":{}},' +
+      '"keyId":"k","algorithm":"ed25519","signature":"s"}';
+    expect(() => parseBundleText(text)).toThrow(/duplicate key/);
+  });
+
+  test("the real fixture has no duplicates and still parses", () => {
+    const text = readFileSync(
+      path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"),
+      "utf8",
+    );
+    expect(parseBundleText(text).keyId).toBe(DEMO_KEY_ID);
+  });
+
+  integrationTest(
+    "a bundle file containing a duplicate key is refused end to end",
+    async () => {
+      const original = readFileSync(
+        path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"),
+        "utf8",
+      );
+      // Inject a second "keyId" at the top level, keeping the document parseable.
+      const tampered = original.replace(/"keyId":\s*"/, '"keyId":"attacker:duplicate","keyId":"');
+      const bundlePath = writeInRepo("fixtures/evidence/.duplicate-key.json", tampered);
+
+      const result = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(bundlePath) }),
+      );
+      expect(result.decision).toBe("needs_review");
+      expect(result.checks.filter((check) => check.source === "uia-refimpl")).toHaveLength(0);
+      const refusal = result.checks.find((check) => check.source === "signed-evidence");
+      expect(refusal?.diagnostics.join(" ")).toContain("duplicate key");
+    },
+    120_000,
   );
 });

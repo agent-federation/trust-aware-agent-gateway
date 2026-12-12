@@ -196,12 +196,92 @@ export function signBundle(payload: BundlePayload, keyId: string, privateKeySeed
 }
 
 /**
+ * Detects duplicate keys in a raw JSON text, and refuses them.
+ *
+ * `JSON.parse` keeps the LAST occurrence of a duplicated key and reports nothing,
+ * which is a signature hazard rather than a style issue: the bytes a signer
+ * produced can contain two different values for one field, a verifier's parse
+ * silently picks one, and two implementations that pick differently disagree
+ * about what was signed while both report success. I-JSON (RFC 7493) forbids
+ * duplicates for exactly this reason.
+ *
+ * A scanning check rather than a custom parser: it walks the text once, tracking
+ * string boundaries and object frames, and only needs to know *whether* a
+ * duplicate exists — the value itself is still parsed by `JSON.parse`.
+ */
+function assertNoDuplicateKeys(text: string, at: string): void {
+  const stack: { keys: Set<string>; expectKey: boolean }[] = [];
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === '"') {
+      // Read the whole string literal, honouring escapes.
+      let end = index + 1;
+      let value = "";
+      while (end < text.length) {
+        const current = text[end];
+        if (current === "\\") {
+          value += text.slice(end, end + 2);
+          end += 2;
+          continue;
+        }
+        if (current === '"') break;
+        value += current;
+        end += 1;
+      }
+      const frame = stack.at(-1);
+      if (frame?.expectKey === true) {
+        if (frame.keys.has(value)) {
+          throw new SignedBundleError(`${at} contains a duplicate key`, [`duplicate key: ${value}`]);
+        }
+        frame.keys.add(value);
+        frame.expectKey = false;
+      }
+      index = end + 1;
+      continue;
+    }
+    if (char === "{") {
+      stack.push({ keys: new Set(), expectKey: true });
+    } else if (char === "}") {
+      stack.pop();
+    } else if (char === ",") {
+      const frame = stack.at(-1);
+      if (frame !== undefined) frame.expectKey = true;
+    }
+    index += 1;
+  }
+}
+
+/**
  * Parses an untrusted value into a bundle, or throws `SignedBundleError`.
  *
  * Structural validation is NOT a trust decision: a well-formed bundle is only
  * well-formed. Everything that matters happens in `verifyBundle`.
  */
 export function parseBundle(value: unknown): SignedBundle {
+  return parseBundleValue(value);
+}
+
+/**
+ * Parses bundle TEXT, refusing duplicate keys before `JSON.parse` can lose them.
+ *
+ * This is what the evaluator uses: by the time a JavaScript value exists, a
+ * duplicated key is already gone and cannot be reported.
+ */
+export function parseBundleText(text: string, at = "bundle"): SignedBundle {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw new SignedBundleError(`${at} is not valid JSON`, [
+      error instanceof Error ? error.message : String(error),
+    ]);
+  }
+  assertNoDuplicateKeys(text, at);
+  return parseBundleValue(value);
+}
+
+function parseBundleValue(value: unknown): SignedBundle {
   const problems: string[] = [];
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new SignedBundleError("a signed bundle must be an object", ["expected an object"]);

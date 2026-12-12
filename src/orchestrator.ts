@@ -56,7 +56,7 @@ import {
 import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } from "./reviews.js";
 import {
   type BundleVerification,
-  parseBundle,
+  parseBundleText,
   type SignedBundle,
   SignedBundleError,
   verifyBundle,
@@ -526,7 +526,10 @@ async function evaluateAttestation(
   try {
     const raw = readFileInsideRoot(REPO_ROOT, bundlePath);
     rawDigest = `sha256:${createHash("sha256").update(raw).digest("hex")}`;
-    bundle = parseBundle(JSON.parse(raw) as unknown);
+    // parseBundleText, not JSON.parse + parseBundle: a duplicated key is erased
+    // by JSON.parse before any validator can see it, and a document that means
+    // two different things is not something to verify a signature against.
+    bundle = parseBundleText(raw, bundlePath);
   } catch (error) {
     const detail =
       error instanceof SignedBundleError
