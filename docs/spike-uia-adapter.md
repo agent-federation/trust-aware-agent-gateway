@@ -9,7 +9,7 @@ frozen `demo.strict` proof evaluation.
 - Checkout `../uia`, `main` at commit `ffe2e91c033100c84ecf6414ab180a45b32ed058`,
   package `uia-core-001-refimpl` `0.1.0` (`UIA_CORE_001_REVISION = '0.3.3'`).
 - The exact pinned SHA for the hackathon submission is selected at the start of
-  the official build window (Issue #5). `GATEWAY_UIA_ROOT` overrides the path.
+  the official build window (Issue #5; superseded by `docs/pins.json`, Issue #21). `GATEWAY_UIA_ROOT` overrides the path.
 
 ## Exported surface used (verified against the pinned checkout)
 

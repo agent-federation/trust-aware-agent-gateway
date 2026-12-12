@@ -7,8 +7,8 @@ domains and an explicit local policy, returning `accepted`, `rejected` or
 `needs_review` with source-labelled evidence. It never issues authority, never
 invokes the target agent, and never collapses evidence into a trust score.
 
-- Issue #1 — Hackathon Project Brief v0.2
-- Issue #2 — MVP Architecture v0.2
+- Issue #1 — Hackathon Project Brief v0.3
+- Issue #2 — MVP Architecture v0.3 (Frozen Policy)
 - Issue #5 — Implementation Authorization, Slices 1–3
 - Issue #9 — Implementation Authorization, Slices 4–6
 - Issue #19 — CI: full suite with pinned CB/UIA checkouts, dispatch-only live smoke
@@ -133,20 +133,10 @@ says `error` instead of a startup that says why.
 Cross-origin API calls are refused (same-origin only), the page ships with a
 `default-src 'none'` content security policy, and responses are `no-store`.
 
-**What reaches the ledger, and when.** The evaluator is never handed a ledger:
-the server appends a decision itself, after the decision has been computed and
-proven returnable and immediately before it is sent. So a request that times
-out, crashes or overflows leaves no record, a late completion cannot append
-one, and a refused (`429`) request never starts an evaluation at all. If the
-append itself fails the request answers `503 persistence_failed` rather than
-report a decision nobody can find later.
-
-**Timeouts and slots.** The evaluation budget stops the *response* from waiting;
-it does not stop the evaluation and it does not release its slot. A timed-out
-evaluation keeps running (and keeps occupying one of the four slots) until it
-finishes on its own, so repeated timeouts cannot push the number of live
-evaluations past the limit. Its eventual result is never rendered, so it is
-never persisted. The `503` says so and reports the number still running.
+**Ledger append, timeouts and slots.** Exact append timing (only a proven-
+returnable decision is persisted), timeout/slot semantics and sanitisation
+rules are specified once in [docs/deployment.md](docs/deployment.md) — the
+server contract has a single normative home.
 
 **No host internals.** HTTP responses carry stable categories, never an
 exception message: internal errors can name absolute paths (a temp workspace,
@@ -337,8 +327,8 @@ network, so it never gates a push.
 | Dependency | Pin | Note |
 |---|---|---|
 | Bun | 1.4.2 (`packageManager`) | CI/runtime parity |
-| Contract Builder | `6f0d906e784c97503d09099706d8414caeb56745` (`main` at Slice 6) | engine `0.1.0`; re-pinned for CI ([#356](https://github.com/agent-federation/contract-builder/pull/356), [#357](https://github.com/agent-federation/contract-builder/pull/357)); the exact submission SHA is re-selected at the official build-window start |
-| UIA | `4fc579125be9e1e5b9936afdc6432caff789b195` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3; re-pinned for CI ([#92](https://github.com/agent-federation/uia/pull/92)) |
+| Contract Builder | `feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33` (`main` inside the build window) | engine `0.1.0`; submission pin per Issue #21 (previously `6f0d906e` at Slice 6, re-pinned for CI [#356](https://github.com/agent-federation/contract-builder/pull/356), [#357](https://github.com/agent-federation/contract-builder/pull/357)) |
+| UIA | `ffe2e91c033100c84ecf6414ab180a45b32ed058` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3; re-pinned for CI ([#92](https://github.com/agent-federation/uia/pull/92)) |
 | MCP SDK | `@modelcontextprotocol/sdk` 1.32.2 | locked via `bun.lock` |
 | Wellknown | fixture bundle only (core demo) | live smoke opt-in via `GATEWAY_WELLKNOWN_LIVE=1`; docs revalidated 2026-12-12 (API v1 shapes, anonymous 30 req/min) |
 
@@ -401,7 +391,7 @@ trust token.
 | `src/adapters/uiaAdapter.ts` | UIA in-process adapter |
 | `src/adapters/wellknownAdapter.ts` | Wellknown fixture adapter |
 | `src/orchestrator.ts` | `evaluateDelegation` pipeline |
-| `src/mcpServer.ts` | MCP server (one tool) |
+| `src/mcpServer.ts` | MCP server (`evaluate_delegation`, `discover_agents`) |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
 | `fixtures/wellknown/observations.json` | pinned Wellknown fixture bundle |

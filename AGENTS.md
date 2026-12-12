@@ -5,9 +5,11 @@ spot-checking, not a guarantee. Read this file before changing anything.
 
 ## What this project is
 
-A verifiable, explainable gateway for agent-to-agent delegation. One MCP tool,
-`evaluate_delegation` (plus a hosted demo page over the same orchestrator),
-evaluates a proposed delegation through three evidence domains — Contract
+A verifiable, explainable gateway for agent-to-agent delegation. MCP tools
+`evaluate_delegation` (plus a hosted demo page over the same orchestrator) and
+`discover_agents` (read-only, evidence-labelled candidates; never selects
+targets) cover the surface. `evaluate_delegation` evaluates a proposed
+delegation through three evidence domains — Contract
 Builder, UIA identity/provenance, optional Wellknown observation — and returns
 `accepted | rejected | needs_review` with source-labelled evidence.
 
@@ -56,52 +58,25 @@ frozen-boundary analysis, then wait for authorization.
 
 ## Repo layout
 
-```text
-src/
-  orchestrator.ts        evaluateDelegation — the pipeline
-  mcpServer.ts           MCP tool surface (evaluate_delegation, explain_conformance)
-  registry.ts            checked-in registries: task_ref / target_ref / policy_profile
-  policy.ts              pure decision function (demo.strict)
-  evidence.ts, audit.ts  evidence records, decision id, audit ledger
-  conformance.ts         Issue #25 explain-what-changed (run A vs run B + pure diff)
-  demoServer.ts          hosted demo HTTP server (POST /api/evaluate)
-  agent card / discovery / reviews   Issues #16/#15
-  adapters/
-    cbAdapter.ts         real CB CLI on a materialized temp workspace, --json --no-write
-    cbDiagnostics.ts     structured diagnostics (frozen string[] stays unchanged)
-    uiaAdapter.ts        real UIA library in-process
-    wellknownAdapter.ts / wellknownLive.ts   fixture-backed / bounded live read
-tests/                   bun test, mirrors src/
-docs/
-  ARCHITECTURE.md        as-built architecture — the detailed reference
-  ROADMAP.md             tiered backlog; issues cite its sections
-  pins.json              pinned SHAs (CB, UIA) — single source of truth
-  deployment.md          hosted demo deployment
-fixtures/                checked-in evidence fixtures; registries reference them
-```
-
-Deeper context before editing a module: `docs/ARCHITECTURE.md` (component map,
-status-vocabulary mapping rules, conformance position, warnings contract).
+Detailed as-built map lives in `docs/ARCHITECTURE.md` (component map, status
+vocabulary, conformance position, warnings contract, test layout). Short
+version: `src/orchestrator.ts` is the pipeline; `src/adapters/` wraps the
+pinned CB CLI and UIA library; `src/policy.ts` is the pure decision function;
+`src/mcpServer.ts` the MCP surface; `src/demoServer.ts` the hosted demo;
+`tests/` mirrors `src/`; `docs/pins.json` is the single source of pinned SHAs.
+Read the relevant section of ARCHITECTURE.md before editing a module.
 
 ## Commands
 
-Requires Bun ≥ 1.4. Pinned upstream checkouts are expected as siblings
-(`../contract-builder`, `../uia`); override with `GATEWAY_CB_ROOT` /
-`GATEWAY_UIA_ROOT`.
+Standard commands are in `README.md` ("Run the demo" / repo layout): Bun ≥ 1.4,
+`bun run typecheck`, `bun run lint` (biome), `bun test` (scope to a file for
+fast iteration), `bun run demo` (must end `DEMO PASS`). Pinned sibling
+checkouts `../contract-builder`, `../uia` (override `GATEWAY_CB_ROOT` /
+`GATEWAY_UIA_ROOT`). CI (`.github/workflows/ci.yml`) runs the same suite
+against `docs/pins.json` SHAs plus a dispatch-only live smoke.
 
-```bash
-bun install --frozen-lockfile
-bun run typecheck   # tsc --noEmit
-bun run lint        # biome check .  (formatter is biome, not prettier/eslint)
-bun test            # full suite; scope a file: bun test tests/policy.test.ts
-bun run demo        # expected to end with DEMO PASS (all three outcomes)
-bun run demo:serve  # hosted demo server locally
-```
-
-"Done" = typecheck + lint + relevant tests green, and `bun run demo` still
+**Done** = typecheck + lint + relevant tests green, and `bun run demo` still
 ends in `DEMO PASS` if you touched the pipeline, policy, adapters or fixtures.
-CI (`.github/workflows/ci.yml`) runs the same suite against the pinned CB/UIA
-checkouts from `docs/pins.json` plus a dispatch-only live smoke.
 
 ## Pinned upstreams — gotchas
 

@@ -71,7 +71,7 @@ With `--renderer-module /tmp/no-such-renderer.ts` the CLI emitted a **build
 result** (not an error document) with `core.registry.missing` ("Renderer not
 registered"), `exitCode 1`, `blockedBy "errors"`, `identity: null`.
 Per the frozen mapping this is `failed`, not `error`. Recorded as an observed
-M1 behaviour; `docs/reference/cli-json-error.md` lists `cli.renderer-load-failed`
+M1 behaviour; the CLI's JSON error contract lists `cli.renderer-load-failed`
 for module-import failures, so the registry-missing case is a build-result tier.
 
 ## Profile consent
@@ -108,5 +108,5 @@ pinned, reviewed profile code, not sandboxing (recorded in `CB_CONSENT_NOTE`).
 
 - CB checkout: `../contract-builder` `main`, engine version `0.1.0`
   (from the build identity). The exact commit SHA is pinned at the start of the
-  official build window (Issue #5); `GATEWAY_CB_ROOT` overrides the checkout
+  official build window (Issue #5; final pins now live in `docs/pins.json`, Issue #21). `GATEWAY_CB_ROOT` overrides the checkout
   path in tests.
