@@ -118,6 +118,24 @@ Mapping rules that the tests enforce:
 - optional evidence (`discovery_observation`) never affects the decision and is
   recorded as a limitation when present.
 
+## Target registry: two loading paths (Issue #45)
+
+`src/targetRegistry.ts` holds the built-in registry as **code** (the reviewed
+demo fixtures) and loads a **runtime** registry from a file. The loader that ran
+is what establishes the data's origin:
+
+- demo path (default): built-in entries, existing rules, `accepted` reachable;
+- runtime path (`targetRegistryPath`): entries are capped at `needs_review` by
+  the policy (`VerdictCeiling` in `src/policy.ts`), are limited to
+  `attestation: "none"` until #23, and fail closed if the registry cannot be
+  read — never falling back to the built-in list.
+
+No entry field declares its own origin or trust. `src/pathGuard.ts` confines
+every `evidenceFixturePath` to the repository root (absolute/`..` refused before
+resolution, realpath re-checked afterwards, read through an `O_NOFOLLOW` handle
+whose real path is verified), so the registry cannot become a file-read
+primitive or a TOCTOU escape.
+
 ## Decision semantics (frozen `demo.strict` v0)
 
 - `rejected` — a required rule is demonstrably violated; a violation dominates

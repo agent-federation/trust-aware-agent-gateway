@@ -34,7 +34,7 @@ import {
 import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { makeCheck } from "./evidence.js";
-import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
+import { evaluatePolicy, type PolicyEvaluation, type VerdictCeiling } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
   type PolicyProfileEntry,
@@ -46,6 +46,17 @@ import {
   type TaskContractEntry,
 } from "./registry.js";
 import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } from "./reviews.js";
+import {
+  BUILT_IN_TARGET_REGISTRY,
+  canonicalId,
+  findBuiltInTarget,
+  loadTargetRegistry,
+  type RuntimeTargetEntry,
+  readTargetEvidence,
+  type TargetEvidence,
+  type TargetRegistry,
+  TargetRegistryError,
+} from "./targetRegistry.js";
 import type { Decision, EvidenceCheck } from "./types.js";
 
 export interface DelegationRequest {
@@ -105,6 +116,9 @@ export interface DelegationDecision {
      * Null when the registry could not be read (no trust configuration).
      */
     readonly assessorRegistryDigest: string | null;
+    /** Runtime target registry the target was resolved against (Issue #45). */
+    readonly targetRegistry: string;
+    readonly targetRegistryDigest: string | null;
     readonly gatewayDomain: string;
     readonly note: string;
   };
@@ -119,6 +133,8 @@ export interface OrchestratorConfig {
   readonly wellknownFixturePath?: string;
   /** Overrides the local assessor registry path (Issue #22). */
   readonly assessorRegistryPath?: string;
+  /** Overrides the runtime target registry path (Issue #45). */
+  readonly targetRegistryPath?: string;
   /** Path to an append-only JSONL operator review store (human review loop). */
   readonly reviewStorePath?: string;
   /** Path to an append-only JSONL audit ledger (Issue #17). */
@@ -187,11 +203,21 @@ export interface DecisionIdMaterial {
   readonly evaluatedAt: string;
   readonly request: DelegationRequest;
   readonly trustBasis: string | null;
+  /**
+   * The runtime target registry's identity (Issue #45): which registry entry
+   * pointed at which evidence. Same rule as trustBasis — part of what the id
+   * binds, so two decisions made under different registries cannot share an id.
+   */
+  readonly targetRegistry: string | null;
 }
 
 export function decisionIdFromMaterial(material: DecisionIdMaterial): string {
   const digest = createHash("sha256").update(canonicalize(material)).digest("hex");
   return `decision:sha256:${digest.slice(0, 16)}`;
+}
+
+function targetRegistryIdentityOf(registry: TargetRegistry | null): string | null {
+  return registry?.digest ?? null;
 }
 
 function decisionIdFor(
@@ -200,19 +226,24 @@ function decisionIdFor(
   decision: Decision,
   evaluatedAt: string,
   registry: AssessorRegistry | null,
+  targets: TargetRegistry | null,
 ): string {
   return decisionIdFromMaterial({
     checks,
     decision,
     evaluatedAt,
     request,
+    targetRegistry: targetRegistryIdentityOf(targets),
     // A decision that could not read the registry still binds "no registry":
     // null is a value, not an omission.
     trustBasis: registry?.digest ?? null,
   });
 }
 
-function reproducibilityMetadata(registry: AssessorRegistry | null): DelegationDecision["reproducibility"] {
+function reproducibilityMetadata(
+  registry: AssessorRegistry | null,
+  targets: TargetRegistry | null,
+): DelegationDecision["reproducibility"] {
   return {
     gatewaySource: "trust-aware-agent-gateway (this checkout; pinned at submission)",
     cbSource: "contract-builder (pinned SHA at build-window start; see docs/spike-cb-adapter.md)",
@@ -225,6 +256,8 @@ function reproducibilityMetadata(registry: AssessorRegistry | null): DelegationD
     trustedAssessors: registry === null ? [] : trustedAssessorIds(registry),
     assessorRegistry: registry?.source ?? "unresolved",
     assessorRegistryDigest: registry?.digest ?? null,
+    targetRegistry: targets?.source ?? "unresolved",
+    targetRegistryDigest: targets?.digest ?? null,
     gatewayDomain: GATEWAY_DOMAIN,
     note:
       registry === null
@@ -241,7 +274,7 @@ function needsReviewResolution(
   return {
     decision: "needs_review",
     // Resolution failed before the registry was read; the id says so explicitly.
-    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt, null),
+    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt, null, null),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -252,7 +285,7 @@ function needsReviewResolution(
     resolutionErrors: errors,
     reasons: ["Local reference resolution failed; the delegation cannot be evaluated safely.", ...errors],
     limitations: ["Registry lookups are local and fail closed on unknown references."],
-    reproducibility: reproducibilityMetadata(null),
+    reproducibility: reproducibilityMetadata(null, null),
   };
 }
 
@@ -293,6 +326,72 @@ export async function evaluateDelegation(
 
   const checks: EvidenceCheck[] = [];
 
+  // Issue #45, option 3: the ORIGIN of the target data is established by which
+  // loading path runs, never by anything the data declares.
+  //
+  //   demo path (default)      — the built-in registry compiled from the reviewed
+  //                              demo fixtures; no verdict ceiling; demo.strict
+  //                              behaves exactly as it always has.
+  //   runtime path (an explicit
+  //   config field)            — an externally supplied registry; every entry is
+  //                              attested "none" until #23, so the verdict is
+  //                              capped at needs_review by policy.
+  //
+  // There is deliberately no `origin`/`trusted` field on an entry and no
+  // caller-controlled promotion: a flag that turns runtime data into reviewed
+  // data is exactly the bypass this design forbids. The two paths never merge —
+  // a failing runtime load fails closed and never falls back to the built-in
+  // registry.
+  let targetRegistry: TargetRegistry | null = null;
+  let resolvedTarget: RuntimeTargetEntry | null = null;
+  const runtimePath = config.targetRegistryPath;
+
+  if (runtimePath !== undefined) {
+    // Runtime path.
+    try {
+      targetRegistry = loadTargetRegistry(REPO_ROOT, runtimePath);
+      const wanted = canonicalId(target.targetRef);
+      resolvedTarget = targetRegistry.targets.find((entry) => entry.targetRef === wanted) ?? null;
+      if (resolvedTarget === null) {
+        // Unknown inside the operator's own registry: fail closed, and do NOT
+        // try the built-in list — that would silently evaluate a target the
+        // operator did not register.
+        checks.push(
+          makeCheck({
+            check: "identity",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              `Target "${request.targetRef}" is not in the runtime registry (${targetRegistry.source}); the delegation cannot be evaluated.`,
+            ],
+          }),
+        );
+      }
+    } catch (error) {
+      checks.push(
+        makeCheck({
+          check: "identity",
+          status: "error",
+          source: "target-registry",
+          diagnostics: [
+            `Runtime target registry could not be read (fail-closed, no fallback): ${
+              error instanceof TargetRegistryError
+                ? `${error.message} ${(error.problems ?? []).join("; ")}`
+                : error instanceof Error
+                  ? error.message
+                  : String(error)
+            }`,
+          ],
+        }),
+      );
+    }
+  } else {
+    // Demo path: the built-in registry. It is code, not a file, so "this came
+    // from the reviewed source" is a fact about the loading boundary rather
+    // than a declaration inside the data.
+    targetRegistry = BUILT_IN_TARGET_REGISTRY;
+    resolvedTarget = findBuiltInTarget(target.targetRef) ?? null;
+  }
   // R1: real Contract Builder evaluation on a controlled temp workspace.
   const cbRepoRoot =
     config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "";
@@ -312,13 +411,47 @@ export async function evaluateDelegation(
   const contractCheck = contractCheckFromRun(contractRun, task.contractFixturePath);
   checks.push(contractCheck);
 
-  // R2/R3: real UIA identity + provenance proof from the target evidence fixture.
-  const evidence = JSON.parse(readFileSync(path.resolve(REPO_ROOT, target.evidenceFixturePath), "utf8")) as {
-    binding: { participantId: string; identityVersionId: string };
-    originVersionId: string;
-    descriptors: unknown[];
-    assessments: unknown[];
-  };
+  // R2/R3: real UIA identity + provenance proof, from the evidence document the
+  // runtime registry points at. The pointer was confined to the repository root
+  // at load; the read is confined again here, through a handle whose real path
+  // is verified (Issue #45, invariant IV).
+  const evidence: TargetEvidence =
+    resolvedTarget === null
+      ? // No registry entry: the identity check above already failed the
+        // decision, so a placeholder keeps the pipeline type-safe without
+        // reading any file. It never reaches the policy as `ok`.
+        {
+          binding: target
+            ? { participantId: target.participantId, identityVersionId: target.identityVersionId }
+            : { participantId: "", identityVersionId: "" },
+          originVersionId: target?.originVersionId ?? "",
+          descriptors: [],
+          assessments: [],
+        }
+      : (() => {
+          try {
+            return readTargetEvidence(REPO_ROOT, resolvedTarget);
+          } catch (error) {
+            checks.push(
+              makeCheck({
+                check: "identity",
+                status: "error",
+                source: "target-registry",
+                diagnostics: [
+                  `Evidence for ${resolvedTarget.targetRef} is unreadable (fail-closed): ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                ],
+              }),
+            );
+            return {
+              binding: { participantId: target.participantId, identityVersionId: target.identityVersionId },
+              originVersionId: target.originVersionId,
+              descriptors: [],
+              assessments: [],
+            };
+          }
+        })();
   const uiaRoot =
     config.uiaRoot ?? (await import("./adapters/uiaAdapter.js")).defaultUiaRoot(REPO_ROOT) ?? undefined;
   // Human review loop (Issue #18): recorded operator verdicts on this target
@@ -435,7 +568,24 @@ export async function evaluateDelegation(
     );
   }
 
-  const policy = evaluatePolicy(checks, policyProfile);
+  // Issue #45, invariant I: unsigned evidence on a runtime-registry entry caps
+  // the verdict at needs_review. The ceiling is data from the registry, applied
+  // by the policy — not a post-hoc edit of the result here, so nothing
+  // downstream can claim to have "lifted" it.
+  // The ceiling belongs to the RUNTIME PATH, not to the entries: it exists
+  // because runtime data has no verification path, and the demo's built-in
+  // fixtures are the material demo.strict's rules were written against.
+  const verdictCeiling: VerdictCeiling | undefined =
+    runtimePath === undefined || resolvedTarget === null
+      ? undefined
+      : resolvedTarget.attestation === "none"
+        ? {
+            maxDecision: "needs_review" as const,
+            reason: `target ${resolvedTarget.targetRef} came from a runtime registry with attestation "none": its evidence is declared, not verified, so no combination of passing checks can make it accepted until a verifier exists (#23)`,
+          }
+        : undefined;
+
+  const policy = evaluatePolicy(checks, policyProfile, verdictCeiling);
 
   // Observability, not evidence: a leaked workspace is the gateway's own
   // side-effect, so it must not enter `checks`, `limitations` or the policy.
@@ -461,7 +611,14 @@ export async function evaluateDelegation(
 
   const result = {
     decision: policy.decision,
-    decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt, assessorRegistry),
+    decisionId: decisionIdFor(
+      request,
+      checks,
+      policy.decision,
+      evaluatedAt,
+      assessorRegistry,
+      targetRegistry,
+    ),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -474,7 +631,7 @@ export async function evaluateDelegation(
     limitations: [...policy.limitations],
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
-    reproducibility: reproducibilityMetadata(assessorRegistry),
+    reproducibility: reproducibilityMetadata(assessorRegistry, targetRegistry),
   };
   return persistDecision(result, config);
 }

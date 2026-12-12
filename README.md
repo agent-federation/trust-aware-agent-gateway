@@ -384,6 +384,38 @@ network, so it never gates a push.
 Both canonical repositories are used as **pinned dependencies** with organizer
 approval; their specifications and repositories remain unchanged.
 
+## Runtime registries: registration is not trust
+
+The gateway can evaluate targets it did not ship — through an **explicitly
+separate loading path**, never by a field inside the data.
+
+| Path | Loads | Verdict |
+|---|---|---|
+| **demo** (default) | the built-in registry, compiled from the reviewed demo fixtures | the existing `demo.strict` rules — `accepted` stays reachable |
+| **runtime** (`targetRegistryPath`) | externally supplied registry data | capped at `needs_review` while evidence is declared, not verified |
+
+Which path ran decides the trust level; an entry cannot declare it. There is no
+`origin`/`trusted`/`evidenceReviewedIn` field and no caller-controlled
+promotion to reviewed content. A runtime registry must declare
+`attestation: "none"` — anything claiming a cryptographic attestation is refused
+until a verifier exists (#23), because an unchecked claim of authenticity is
+false proof of trust.
+
+The ceiling is applied by the policy, not by an evaluator, so no adapter or
+profile can lift it: every required rule may match and the verdict still stays
+`needs_review`, with the reason and the matched rules both recorded. Runtime
+loading and validation failures fail closed — an unreadable registry is an
+error check and a `needs_review` decision, never a fallback to the built-in
+list. Every `evidenceFixturePath` is confined to the repository root: absolute
+paths and `..` are refused before resolution, the resolved path is re-checked
+(so a symlink inside the repo pointing outside is caught), and the file is read
+through a handle opened with `O_NOFOLLOW` whose real path is verified — the check
+and the read see the same file.
+
+The governing invariant: **the origin of data is established by the controlled
+loading boundary, never by the data's own declaration** — registration is not
+trust, and declared evidence is not verified evidence.
+
 ## Trust basis (read this)
 
 - **Who may vouch is data, not code** (Issue #22). The trusted assessors come

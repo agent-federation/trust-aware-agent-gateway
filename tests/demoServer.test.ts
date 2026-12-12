@@ -120,6 +120,8 @@ function stubDecision(overrides: Partial<DelegationDecision> = {}): DelegationDe
       trustedAssessors: ["domain:demo.assessor"],
       assessorRegistry: "fixtures/assessors.json",
       assessorRegistryDigest: "sha256:test-fixture",
+      targetRegistry: "built-in (src/targetRegistry.ts, reviewed demo fixtures)",
+      targetRegistryDigest: "sha256:test-fixture",
       gatewayDomain: "domain:demo.gateway",
       note: "Trust in the demo assessor is a local demo anchor, not a protocol or global trust decision.",
     },
