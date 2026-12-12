@@ -70,10 +70,22 @@ project twice and diffing what CB reported in each run.
   in the audit ledger's decision fields. A run that produces no build result on
   either side yields `outcome: "unavailable"`, never an empty diff, and a
   workspace that cannot be materialized is an adapter `error` outcome, not an
-  exception that would abort the evaluation. A workspace that cannot be
-  *removed* is reported as `cleanupError` on the run and as a conformance
-  limitation; it never changes the outcome or the decision, and it is never
-  discarded silently.
+  exception that would abort the evaluation.
+
+## Operational warnings (not evidence)
+
+`evaluateDelegation` keeps the raw CB run, not only the `EvidenceCheck` derived
+from it, so an operational failure of the gateway's own side effects stays
+visible in the **main policy path** as well:
+
+- a workspace that cannot be removed is reported as `DelegationDecision.warnings`
+  (`string[]`, absent when empty), and to stderr for an operator watching the
+  MCP server; the conformance explanation reports it under `limitations` too;
+- `warnings` never enter `checks`, `reasons`, `limitations`, the policy input,
+  the `decisionId` (which hashes request + checks + decision only) or the audit
+  ledger record, and the MCP response shape is unchanged;
+- a cleanup failure never changes an outcome or a decision — it is not evidence
+  about the contract.
 
 CB diagnostics keep two representations: the frozen `EvidenceCheck.diagnostics`
 (`string[]`, unchanged) and, on the run result, the structured entries the diff

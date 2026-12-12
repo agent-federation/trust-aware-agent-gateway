@@ -133,8 +133,11 @@ What it is, and is not:
   are context and do not block the comparison.
 - **A leaked temp workspace is visible.** If the controlled workspace cannot be
   removed after a run, the outcome stands (cleanup is not evidence about the
-  contract) and the failure is reported — as `cleanupError` on the run and as a
-  limitation in the explanation — instead of being swallowed.
+  contract) and the failure is reported — as `cleanupError` on the run, as a
+  limitation in the explanation, and on the main evaluation path as
+  `DelegationDecision.warnings` plus a stderr line — instead of being swallowed.
+  `warnings` never touches `checks`, `decisionId`, the audit record or the MCP
+  response shape.
 - **No new tool, no auto-fix.** The CB CLI validates and reports; the gateway
   does not rewrite the invocation for you. Conformance rides on the existing
   `evaluate_delegation` response as an optional field.

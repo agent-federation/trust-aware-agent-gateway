@@ -17,7 +17,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { runContractCheck } from "./adapters/cbAdapter.js";
+import { type CbAdapterConfig, contractCheckFromRun, runCbEvaluation } from "./adapters/cbAdapter.js";
 import { defaultUiaRoot, evaluateUiaProof, loadUia, type UiaAdapterConfig } from "./adapters/uiaAdapter.js";
 import {
   evaluateWellknownObservation,
@@ -70,6 +70,13 @@ export interface DelegationDecision {
   readonly reasons: readonly string[];
   readonly limitations: readonly string[];
   /**
+   * Operational warnings about the gateway's own side effects (e.g. a temp
+   * workspace that could not be removed). Never evidence, never a policy
+   * input, and not part of the audit record; reported so a leak is visible
+   * instead of silent. Absent (not empty) when there is nothing to report.
+   */
+  readonly warnings?: readonly string[];
+  /**
    * Issue #25: what changed between the proposed invocation and the task's
    * reference example, in CB's own terms. Present only when it was requested
    * and the contract check failed; derived, not evidence, and never a policy
@@ -110,6 +117,12 @@ export interface OrchestratorConfig {
   readonly explainConformance?: boolean;
   /** Contract Builder root for the conformance runs; defaults to the contract check's root. */
   readonly conformanceCbRepoRoot?: string;
+  /**
+   * Injectable workspace factory for the contract check; defaults to the real
+   * temp workspace. Test seam for operational failures (e.g. a cleanup that
+   * cannot remove the workspace).
+   */
+  readonly cbMaterialize?: CbAdapterConfig["materialize"];
 }
 
 function loadWellknownSource(config: OrchestratorConfig): WellknownFixtureSource {
@@ -224,14 +237,20 @@ export async function evaluateDelegation(
   // R1: real Contract Builder evaluation on a controlled temp workspace.
   const cbRepoRoot =
     config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "";
-  const contractCheck = await runContractCheck(
+  // The run is kept, not just its evidence check: a workspace that could not
+  // be removed is reported below, outside the evidence the policy reads.
+  const contractRun = await runCbEvaluation(
     {
       contractFixturePath: task.contractFixturePath,
       repoRoot: REPO_ROOT,
       invocations: [...request.invocations],
     },
-    { cbRepoRoot },
+    {
+      cbRepoRoot,
+      ...(config.cbMaterialize === undefined ? {} : { materialize: config.cbMaterialize }),
+    },
   );
+  const contractCheck = contractCheckFromRun(contractRun, task.contractFixturePath);
   checks.push(contractCheck);
 
   // R2/R3: real UIA identity + provenance proof from the target evidence fixture.
@@ -313,6 +332,16 @@ export async function evaluateDelegation(
 
   const policy = evaluatePolicy(checks);
 
+  // Observability, not evidence: a leaked workspace is the gateway's own
+  // side-effect, so it must not enter `checks`, `limitations` or the policy.
+  const warnings: string[] = [];
+  if (contractRun.cleanupError !== null) {
+    warnings.push(`Contract Builder run: ${contractRun.cleanupError}`);
+    // The MCP server speaks JSON-RPC on stdout, so a human operator only sees
+    // this on stderr; it never affects the response.
+    console.warn(`[trust-aware-agent-gateway] ${warnings[warnings.length - 1]}`);
+  }
+
   // Issue #25: explain a demonstrably failed contract. Computed after the
   // policy, never fed into it; an explanation that cannot be produced is
   // reported as such by explainConformance and changes nothing about the
@@ -338,6 +367,7 @@ export async function evaluateDelegation(
     resolutionErrors: [],
     reasons: [...policy.reasons],
     limitations: [...policy.limitations],
+    ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
     reproducibility: reproducibilityMetadata(),
   };
