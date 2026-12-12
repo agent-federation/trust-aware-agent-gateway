@@ -1,0 +1,17 @@
+# Everything is copied explicitly by the Dockerfile; this list keeps the build
+# context small and stops anything local from leaking into the image.
+
+.git
+.agents
+.github
+node_modules
+data
+coverage
+tests
+*.log
+.bun-tmp
+.bun-install
+.pins-check
+Dockerfile
+.dockerignore
+README.md

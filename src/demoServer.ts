@@ -1,0 +1,852 @@
+// Hosted web demo (Issue #20).
+//
+// One Bun HTTP server over the existing orchestrator: the browser page in
+// public/ calls POST /api/evaluate, which is a thin, bounded wrapper around
+// evaluateDelegation. Nothing here decides anything: the decision, its checks,
+// its audit records and its reproducibility block are the orchestrator's.
+//
+// Bounds and fail-closed rules (the demo is internet-facing):
+// - request body capped and the whole evaluation is time-boxed;
+// - only the request fields the orchestrator defines are accepted; no shell,
+//   path, env or config override can arrive over HTTP;
+// - unknown registry IDs are let through to the orchestrator so they become the
+//   same needs_review-with-resolutionErrors it produces everywhere else;
+// - the demo always evaluates at the instant the Wellknown fixture bundle was
+//   pinned to, so freshness is deterministic and the core demo stays
+//   network-free (live Wellknown is never enabled here, whatever the env says).
+//
+// GET /, /api/audit and /.well-known/agent-card.json are read-only views.
+
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { type AuditRecord, FileAuditLedger, verifyChain } from "./audit.js";
+import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
+import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs, TRUSTED_ASSESSOR } from "./registry.js";
+
+export const DEMO_SERVER_VERSION = "0.1.0";
+
+/** The fixture bundle is pinned to one observation instant (see scripts/demo.ts). */
+export const DEMO_NOW = 1_700_000_000_000;
+
+/** Upper bound for one POST /api/evaluate body. Far above any bounded request. */
+export const MAX_REQUEST_BYTES = 16 * 1024;
+/** Upper bound for invocations in one request; the UI sends one. */
+export const MAX_INVOCATIONS = 8;
+export const MAX_INVOCATION_ID_LENGTH = 64;
+export const MAX_INVOCATION_KIND_LENGTH = 64;
+/** One evaluation runs a real CB build; it is time-boxed rather than trusted to return. */
+export const EVALUATION_TIMEOUT_MS = 45_000;
+/**
+ * Hard ceiling on evaluations running at once. Every evaluation spawns a real
+ * Contract Builder process and copies a workspace, so this is a resource limit,
+ * not a cosmetic counter: a request over it is refused that never starts
+ * anything. The default is deliberately small — the demo is single-tenant from
+ * a judge's point of view, and a real CB run costs hundreds of milliseconds of
+ * CPU and a process slot.
+ */
+export const MAX_CONCURRENT_EVALUATIONS = 4;
+/** How long a refused request is told to wait, for the Retry-After header. */
+export const BUSY_RETRY_AFTER_SECONDS = 5;
+/** Serialised results are small; anything larger is a bug, not a payload. */
+export const MAX_RESULT_BYTES = 512 * 1024;
+export const DEFAULT_AUDIT_TAIL = 20;
+export const MAX_AUDIT_TAIL = 100;
+export const MAX_DECISION_ID_LENGTH = 128;
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+
+/** Marks a deadline rejection so the reason shown to a client is exact. */
+class EvaluationTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EvaluationTimeoutError";
+  }
+}
+
+/**
+ * What a client is told when something failed. An internal exception message
+ * can carry absolute filesystem paths (a temp workspace, the ledger, a pinned
+ * checkout), which must not be disclosed to whoever can reach the demo: the
+ * HTTP response gets a stable category, the detail goes to the server log.
+ */
+export function publicReason(error: unknown): string {
+  if (error instanceof EvaluationTimeoutError) {
+    return "the evaluation exceeded the demo budget";
+  }
+  return "the evaluation failed internally; no decision was reached";
+}
+
+/**
+ * What a client is told about the ledger. The absolute path the ledger lives at
+ * is host detail — it names directories, sometimes a user's home — so it is
+ * replaced by a stable logical name; operators read the real path in the server
+ * log and in `docs/deployment.md`.
+ */
+export const LEDGER_LOGICAL_NAME = "gateway decision ledger (append-only JSONL, sha256 chain)";
+
+export interface LedgerView extends Omit<AuditView, "path" | "chainDetail" | "records_shown"> {
+  readonly ledger: string;
+  readonly chainDetail: string;
+  readonly records_shown: readonly unknown[];
+}
+
+export function ledgerView(audit: AuditView): LedgerView {
+  return {
+    ledger: LEDGER_LOGICAL_NAME,
+    chain: audit.chain,
+    verified: audit.verified,
+    records: audit.records,
+    chainDetail: audit.chainDetail,
+    records_shown: audit.records_shown,
+  };
+}
+const PUBLIC_DIR = path.join(REPO_ROOT, "public");
+const AGENT_CARD_PATH = path.join(REPO_ROOT, ".well-known", "agent-card.json");
+
+/**
+ * The three scenarios the submission must demonstrate. The page renders one
+ * button per entry; the server serves them so the URL and the API cannot drift
+ * apart from what the hosted demo claims.
+ */
+export const DEMO_SCENARIOS = [
+  {
+    id: "accepted",
+    expected: "accepted",
+    title: "Complete, consistent evidence",
+    summary: "A valid invocation contract and a matching identity/provenance proof.",
+    request: {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent",
+      invocations: [
+        { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+      ],
+      policyProfile: "demo.strict",
+    },
+  },
+  {
+    id: "rejected",
+    expected: "rejected",
+    title: "Demonstrable contract violation",
+    summary: "The invocation payload kind does not match the declared task input kind.",
+    request: {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent",
+      invocations: [
+        { id: "INVOKE-001", payload_kind: "audio-blob", relations: { target_task: "TASK-ANALYSIS" } },
+      ],
+      policyProfile: "demo.strict",
+    },
+  },
+  {
+    id: "needs-review",
+    expected: "needs_review",
+    title: "Evidence cannot be established",
+    summary:
+      "The assessment evidence a required provenance rule needs is missing: not a failure, a question for a human.",
+    request: {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent-insufficient",
+      invocations: [
+        { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+      ],
+      policyProfile: "demo.strict",
+      includeWellknownObservation: true,
+    },
+  },
+] as const satisfies readonly {
+  id: string;
+  expected: string;
+  title: string;
+  summary: string;
+  request: DelegationRequest;
+}[];
+
+export interface DemoServerOptions {
+  readonly port?: number;
+  readonly hostname?: string;
+  /** Gateway's own decision ledger (JSONL). */
+  readonly auditLedgerPath?: string;
+  readonly cbRepoRoot?: string;
+  readonly uiaRoot?: string;
+  readonly now?: number;
+  readonly evaluationTimeoutMs?: number;
+  /** Maximum evaluations running at once; requests over it get 429. */
+  readonly maxConcurrentEvaluations?: number;
+  readonly checkoutCacheDir?: string;
+}
+
+/**
+ * Resolves the pinned dependency checkouts from the environment once, at start
+ * up, and fails closed. A walk-up to a sibling checkout is a developer's
+ * convenience, not something an operator should discover from a decision that
+ * silently says `error`.
+ */
+export function resolveAdapterRoots(
+  env: Record<string, string | undefined>,
+  repoRoot: string = REPO_ROOT,
+): { readonly cbRepoRoot: string; readonly uiaRoot: string } {
+  const resolve = (name: "GATEWAY_CB_ROOT" | "GATEWAY_UIA_ROOT", marker: readonly string[]): string => {
+    const value = env[name]?.trim();
+    if (value === undefined || value.length === 0) {
+      throw new Error(`${name} is not set; the hosted demo requires the pinned checkout explicitly.`);
+    }
+    const root = path.resolve(value);
+    const entry = path.join(root, ...marker);
+    if (!existsSync(entry)) {
+      throw new Error(`${name}=${root} does not contain ${marker.join("/")}.`);
+    }
+    return root;
+  };
+  void repoRoot;
+  return {
+    cbRepoRoot: resolve("GATEWAY_CB_ROOT", ["spec", "build.ts"]),
+    uiaRoot: resolve("GATEWAY_UIA_ROOT", ["src", "index.ts"]),
+  };
+}
+
+/** The demo never opts into live Wellknown; the fixture bundle is the source. */
+export function demoEnvironmentProblems(env: Record<string, string | undefined>): readonly string[] {
+  const problems: string[] = [];
+  if (env.GATEWAY_WELLKNOWN_LIVE === "1") {
+    problems.push(
+      "GATEWAY_WELLKNOWN_LIVE=1 is set, but the hosted demo is network-free by design; unset it.",
+    );
+  }
+  return problems;
+}
+
+export interface HttpResult {
+  readonly status: number;
+  readonly body: string | Uint8Array;
+  readonly headers: Record<string, string>;
+}
+
+const JSON_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
+const HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  // One page, one inline-free script: no third-party code is loaded at all.
+  "content-security-policy":
+    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-frame-options": "DENY",
+} as const;
+
+function json(status: number, value: unknown, extra: Record<string, string> = {}): HttpResult {
+  return { status, body: JSON.stringify(value), headers: { ...JSON_HEADERS, ...extra } };
+}
+
+export function failure(
+  status: number,
+  code: string,
+  message: string,
+  details: Record<string, unknown> = {},
+  headers: Record<string, string> = {},
+): HttpResult {
+  return json(status, { error: { code, message, ...details } }, headers);
+}
+
+/**
+ * Validates one request body. Returns the orchestrator request or the reason it
+ * is not one. Registry IDs are NOT checked here: the orchestrator owns the
+ * registries and turns an unknown ref into `needs_review` with
+ * `resolutionErrors`, which is the behaviour the demo must show.
+ */
+export function parseEvaluateRequest(
+  value: unknown,
+):
+  | { readonly ok: true; readonly request: DelegationRequest }
+  | { readonly ok: false; readonly problems: readonly string[] } {
+  const problems: string[] = [];
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, problems: ["Request body must be a JSON object."] };
+  }
+  const record = value as Record<string, unknown>;
+
+  const knownFields = new Set([
+    "taskRef",
+    "targetRef",
+    "invocations",
+    "policyProfile",
+    "includeWellknownObservation",
+  ]);
+  for (const key of Object.keys(record)) {
+    if (!knownFields.has(key)) {
+      problems.push(`Unknown field "${key}"; only the documented request fields are accepted.`);
+    }
+  }
+
+  const readRef = (key: "taskRef" | "targetRef" | "policyProfile", maxLength: number): string | null => {
+    const raw = record[key];
+    if (raw === undefined) {
+      problems.push(`"${key}" is required.`);
+      return null;
+    }
+    if (typeof raw !== "string" || raw.trim().length === 0) {
+      problems.push(`"${key}" must be a non-empty string.`);
+      return null;
+    }
+    if (raw.length > maxLength) {
+      problems.push(`"${key}" must be at most ${String(maxLength)} characters.`);
+      return null;
+    }
+    return raw;
+  };
+
+  const taskRef = readRef("taskRef", 128);
+  const targetRef = readRef("targetRef", 128);
+  const policyProfile = readRef("policyProfile", 64);
+
+  let includeWellknownObservation: boolean | undefined;
+  if (record.includeWellknownObservation !== undefined) {
+    if (typeof record.includeWellknownObservation !== "boolean") {
+      problems.push('"includeWellknownObservation" must be a boolean.');
+    } else {
+      includeWellknownObservation = record.includeWellknownObservation;
+    }
+  }
+
+  const rawInvocations = record.invocations;
+  const invocations: { id: string; payload_kind: string; relations: { target_task: string } }[] = [];
+  if (rawInvocations === undefined) {
+    problems.push('"invocations" is required.');
+  } else if (!Array.isArray(rawInvocations)) {
+    problems.push('"invocations" must be an array of invocation objects.');
+  } else if (rawInvocations.length === 0 || rawInvocations.length > MAX_INVOCATIONS) {
+    problems.push(`"invocations" must hold between 1 and ${String(MAX_INVOCATIONS)} invocations.`);
+  } else {
+    rawInvocations.forEach((candidate, index) => {
+      const at = `invocations[${String(index)}]`;
+      if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
+        problems.push(`${at} must be an object (invocations are declared entities, not free-form values).`);
+        return;
+      }
+      const invocation = candidate as Record<string, unknown>;
+      const allowed = new Set(["id", "payload_kind", "relations"]);
+      for (const key of Object.keys(invocation)) {
+        if (!allowed.has(key)) {
+          problems.push(`${at} has unknown field "${key}".`);
+        }
+      }
+      const id = invocation.id;
+      const payloadKind = invocation.payload_kind;
+      const relations = invocation.relations;
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_INVOCATION_ID_LENGTH) {
+        problems.push(
+          `${at}.id must be a non-empty string of at most ${String(MAX_INVOCATION_ID_LENGTH)} characters.`,
+        );
+        return;
+      }
+      if (
+        typeof payloadKind !== "string" ||
+        payloadKind.length === 0 ||
+        payloadKind.length > MAX_INVOCATION_KIND_LENGTH
+      ) {
+        problems.push(
+          `${at}.payload_kind must be a non-empty string of at most ${String(MAX_INVOCATION_KIND_LENGTH)} characters.`,
+        );
+        return;
+      }
+      if (relations === null || typeof relations !== "object" || Array.isArray(relations)) {
+        problems.push(`${at}.relations must be an object.`);
+        return;
+      }
+      const targetTask = (relations as Record<string, unknown>).target_task;
+      if (
+        typeof targetTask !== "string" ||
+        targetTask.length === 0 ||
+        targetTask.length > MAX_INVOCATION_ID_LENGTH
+      ) {
+        problems.push(`${at}.relations.target_task must be a non-empty string.`);
+        return;
+      }
+      invocations.push({
+        id,
+        payload_kind: payloadKind,
+        relations: { target_task: targetTask },
+      });
+    });
+  }
+
+  if (problems.length > 0 || taskRef === null || targetRef === null || policyProfile === null) {
+    return { ok: false, problems };
+  }
+  return {
+    ok: true,
+    request: {
+      taskRef,
+      targetRef,
+      invocations,
+      policyProfile,
+      ...(includeWellknownObservation === undefined ? {} : { includeWellknownObservation }),
+    },
+  };
+}
+
+export interface AuditView {
+  readonly path: string;
+  readonly chain: string;
+  readonly verified: boolean;
+  readonly records: number;
+  readonly chainDetail: string;
+  readonly records_shown: readonly unknown[];
+}
+
+/** The ledger as the page shows it: verdict first, then the most recent records. */
+export function readAuditView(ledgerPath: string, tail: number): AuditView {
+  const ledger = new FileAuditLedger(ledgerPath);
+  let records: readonly AuditRecord[];
+  try {
+    records = ledger.list();
+  } catch (error) {
+    return {
+      path: ledgerPath,
+      chain: "BROKEN",
+      verified: false,
+      records: 0,
+      // A read error names a path; the page gets the category, the log the detail.
+      chainDetail: `Ledger could not be read (${error instanceof Error ? error.name : typeof error}).`,
+      records_shown: [],
+    };
+  }
+  const verdict = verifyChain(records);
+  const shown = records.slice(Math.max(0, records.length - tail)).reverse();
+  return {
+    path: ledgerPath,
+    chain: verdict.valid ? "VERIFIED" : "BROKEN",
+    verified: verdict.valid,
+    records: records.length,
+    chainDetail: verdict.valid
+      ? `${String(verdict.records)} record(s) linked from sha256:genesis; every digest and prevDigest matches.`
+      : `${verdict.reason} at seq ${String(verdict.firstBadSeq)}.`,
+    records_shown: shown,
+  };
+}
+
+export interface DemoServerDeps {
+  /**
+   * Evaluates one request. Must not persist: the server appends the returned
+   * decision to the ledger itself, so a decision that never reaches the client
+   * never reaches the ledger either.
+   */
+  readonly evaluate?: (
+    request: DelegationRequest,
+    config: { now: number; cbRepoRoot: string; uiaRoot: string },
+  ) => Promise<DelegationDecision>;
+  /**
+   * Persists one decision the server is about to return. Injectable so tests can
+   * prove that persistence happens exactly once, and only for returned
+   * decisions. Defaults to appending through a FileAuditLedger.
+   */
+  readonly persist?: (decision: DelegationDecision, ledgerPath: string) => void;
+  readonly auditView?: (ledgerPath: string, tail: number) => AuditView;
+}
+
+export interface DemoServer {
+  readonly url: string;
+  stop(): Promise<void>;
+}
+
+function parseTail(url: URL): number | null {
+  const raw = url.searchParams.get("limit");
+  if (raw === null) return DEFAULT_AUDIT_TAIL;
+  if (!/^[0-9]{1,3}$/.test(raw)) return null;
+  const value = Number(raw);
+  if (value < 1 || value > MAX_AUDIT_TAIL) return null;
+  return value;
+}
+
+/** Reads the body with a hard byte cap; never buffers more than the cap allows. */
+async function readBoundedBody(request: Request): Promise<{ ok: true; text: string } | { ok: false }> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && Number(declared) > MAX_REQUEST_BYTES) {
+    return { ok: false };
+  }
+  const body = request.body;
+  if (body === null) {
+    return { ok: true, text: "" };
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      total += value.byteLength;
+      if (total > MAX_REQUEST_BYTES) {
+        await reader.cancel();
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
+/**
+ * Builds the handler. Exported separately from the listener so tests can drive
+ * it through plain Request objects.
+ */
+export function createHandler(
+  options: DemoServerOptions & { readonly cbRepoRoot: string; readonly uiaRoot: string },
+  deps: DemoServerDeps = {},
+): (request: Request) => Promise<Response> {
+  const ledgerPath = options.auditLedgerPath ?? path.join(REPO_ROOT, "data", "audit-demo.jsonl");
+  const evaluate = deps.evaluate ?? evaluateDelegation;
+  const auditView = deps.auditView ?? readAuditView;
+  const timeoutMs = options.evaluationTimeoutMs ?? EVALUATION_TIMEOUT_MS;
+  const maxConcurrent = Math.max(1, options.maxConcurrentEvaluations ?? MAX_CONCURRENT_EVALUATIONS);
+  const persist =
+    deps.persist ??
+    ((decision: DelegationDecision, target: string): void => {
+      new FileAuditLedger(target).append(decision);
+    });
+
+  // Admission control. A slot represents an evaluation that is actually
+  // consuming resources (a CB child process, a temp workspace, the UIA call),
+  // and it is released ONLY when the evaluation itself settles — never when the
+  // HTTP deadline fires. Otherwise a timed-out request would free its slot while
+  // its evaluation still runs, and repeated timeouts would push the number of
+  // live evaluations past the limit.
+  let inFlight = 0;
+
+  /**
+   * Starts one evaluation and takes a slot for it.
+   *
+   * Returns `null` when every slot is busy (nothing was started). Otherwise the
+   * caller gets a waiter that settles with the evaluation's outcome; the slot
+   * is released by the evaluation's own settlement, whatever happens to the
+   * caller. `settled` tells the caller whether its waiter had already resolved.
+   */
+  function admit(
+    request: DelegationRequest,
+  ): { readonly waiter: Promise<DelegationDecision>; readonly inFlight: () => number } | null {
+    if (inFlight >= maxConcurrent) {
+      return null;
+    }
+    inFlight += 1;
+    const evaluation = evaluate(request, {
+      now: options.now ?? DEMO_NOW,
+      cbRepoRoot: options.cbRepoRoot,
+      uiaRoot: options.uiaRoot,
+    });
+    // The slot is released here, attached to the evaluation — not to the HTTP
+    // request. `finally` on this chain runs even when nobody is waiting any
+    // more, and after cleanup inside the evaluation has finished.
+    void evaluation
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        inFlight -= 1;
+      });
+    return { waiter: evaluation, inFlight: () => inFlight };
+  }
+
+  /**
+   * Stops waiting for an evaluation after the budget. The evaluation keeps its
+   * slot and keeps running; the HTTP side simply stops waiting for it, so no
+   * result can be rendered and therefore nothing can be persisted.
+   */
+  const withDeadline = <T>(
+    waiter: Promise<T>,
+  ): { readonly promise: Promise<T>; readonly timedOut: () => boolean } => {
+    let timedOut = false;
+    const promise = new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        timedOut = true;
+        reject(new EvaluationTimeoutError(`evaluation exceeded the ${String(timeoutMs)} ms budget`));
+      }, timeoutMs);
+      timer.unref?.();
+      waiter.then(
+        (value) => {
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        },
+        (error: unknown) => {
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+    return { promise, timedOut: () => timedOut };
+  };
+
+  const toResponse = (result: HttpResult): Response =>
+    new Response(result.body, { status: result.status, headers: result.headers });
+
+  async function handleEvaluate(request: Request): Promise<Response> {
+    const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (mediaType !== "application/json") {
+      return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
+    }
+    const body = await readBoundedBody(request);
+    if (!body.ok) {
+      return toResponse(
+        failure(413, "request_too_large", `Request body exceeds ${String(MAX_REQUEST_BYTES)} bytes.`),
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body.text);
+    } catch {
+      return toResponse(failure(400, "invalid_json", "Request body is not valid JSON."));
+    }
+    const validated = parseEvaluateRequest(parsed);
+    if (!validated.ok) {
+      return toResponse(
+        failure(400, "invalid_request", "Request does not match the demo API.", {
+          problems: validated.problems,
+        }),
+      );
+    }
+
+    // Admission first: a refused request starts nothing at all.
+    const admitted = admit(validated.request);
+    if (admitted === null) {
+      return toResponse(
+        failure(
+          429,
+          "too_many_requests",
+          `At most ${String(maxConcurrent)} evaluations run at once; retry shortly.`,
+          { limit: maxConcurrent, in_flight: inFlight },
+          { "retry-after": String(BUSY_RETRY_AFTER_SECONDS) },
+        ),
+      );
+    }
+
+    const bounded = withDeadline(admitted.waiter);
+    let decision: DelegationDecision;
+    try {
+      decision = await bounded.promise;
+    } catch (error) {
+      // A crashed or timed-out evaluation is reported as an unestablishable
+      // result, never as an accept. A timed-out evaluation still holds its slot
+      // and still runs; nothing about it can reach the ledger, because only a
+      // decision returned here is ever persisted.
+      return toResponse(
+        failure(
+          503,
+          "evaluation_failed",
+          publicReason(error),
+          bounded.timedOut()
+            ? {
+                note: "The evaluation exceeded the budget and keeps occupying its slot until it finishes on its own. No decision was reached and nothing was appended to the audit ledger.",
+                in_flight: admitted.inFlight(),
+              }
+            : {
+                note: "No decision was reached and nothing was appended to the audit ledger.",
+                in_flight: admitted.inFlight(),
+              },
+        ),
+      );
+    }
+
+    const bodyJson = JSON.stringify({ decision });
+    if (bodyJson.length > MAX_RESULT_BYTES) {
+      return toResponse(failure(500, "result_too_large", "Decision document exceeds the demo budget."));
+    }
+    // Persistence is deliberately NOT passed to the evaluator: the decision is
+    // appended here, after it has been rendered and proven returnable, so a
+    // request that times out, crashes or overflows cannot leave a record
+    // behind, and a late completion can never append anything.
+    try {
+      persist(decision, ledgerPath);
+    } catch (error) {
+      return toResponse(
+        failure(503, "persistence_failed", publicReason(error), {
+          note: "The decision was computed but could not be recorded, so it is not reported as one.",
+        }),
+      );
+    }
+    return toResponse({ status: 200, body: bodyJson, headers: JSON_HEADERS });
+  }
+
+  async function handle(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const route = url.pathname;
+    const method = request.method.toUpperCase();
+
+    // Same-origin only: a cross-origin page must not be able to spend the demo's
+    // CPU or read the ledger. This runs before routing, so a refused request
+    // costs nothing and never reaches the evaluator.
+    // A Request built in tests carries no Host header, so the URL is the
+    // fallback for "who was this addressed to"; a real server always sends Host.
+    const origin = request.headers.get("origin");
+    const host = request.headers.get("host") ?? (request.headers.has("origin") ? url.host : null);
+    if (origin !== null && host !== null) {
+      let sameHost = false;
+      try {
+        sameHost = new URL(origin).host === host;
+      } catch {
+        sameHost = false;
+      }
+      if (!sameHost) {
+        return toResponse(failure(403, "forbidden_origin", "Cross-origin requests are not served."));
+      }
+    }
+
+    try {
+      if (route === "/" || route === "/index.html") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        const page = Bun.file(path.join(PUBLIC_DIR, "index.html"));
+        return new Response(page, { headers: { ...HTML_HEADERS } });
+      }
+      if (route === "/app.js") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        return new Response(Bun.file(path.join(PUBLIC_DIR, "app.js")), {
+          headers: {
+            "content-type": "text/javascript; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
+      if (route === "/styles.css") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        return new Response(Bun.file(path.join(PUBLIC_DIR, "styles.css")), {
+          headers: {
+            "content-type": "text/css; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
+      if (route === "/api/scenarios") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        return toResponse(
+          json(200, {
+            scenarios: DEMO_SCENARIOS,
+            registry: {
+              taskRefs: listTaskRefs(),
+              targetRefs: listTargetRefs(),
+              policyProfiles: ["demo.strict"],
+            },
+            trustBasis: {
+              trustedAssessor: TRUSTED_ASSESSOR,
+              gatewayDomain: GATEWAY_DOMAIN,
+              note: "Trust in the demo assessor is a local demo anchor, not a protocol or global trust decision.",
+            },
+          }),
+        );
+      }
+      if (route === "/api/evaluate") {
+        if (method !== "POST") {
+          return toResponse(failure(405, "method_not_allowed", "POST only."));
+        }
+        return await handleEvaluate(request);
+      }
+      if (route === "/api/audit" || route === "/api/audit/") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        const tail = parseTail(url);
+        if (tail === null) {
+          return toResponse(
+            failure(
+              400,
+              "invalid_request",
+              `"limit" must be an integer between 1 and ${String(MAX_AUDIT_TAIL)}.`,
+            ),
+          );
+        }
+        return toResponse(json(200, { ...ledgerView(auditView(ledgerPath, tail)), in_flight: inFlight }));
+      }
+      if (route === "/.well-known/agent-card.json") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        if (!existsSync(AGENT_CARD_PATH)) {
+          return toResponse(failure(404, "not_found", "Agent card is not part of this build."));
+        }
+        return new Response(readFileSync(AGENT_CARD_PATH, "utf8"), {
+          headers: { ...JSON_HEADERS, "content-type": "application/json" },
+        });
+      }
+      if (route === "/healthz") {
+        return toResponse(json(200, { status: "ok", version: DEMO_SERVER_VERSION, in_flight: inFlight }));
+      }
+      return toResponse(failure(404, "not_found", "No such route."));
+    } catch (error) {
+      console.error(`[demo] unhandled route error: ${error instanceof Error ? error.stack : String(error)}`);
+      return toResponse(failure(500, "internal_error", "the request could not be handled"));
+    }
+  }
+
+  // Every response — including the ones the routing layer builds on an error
+  // path — carries the same hardening headers; a missing one here would be a
+  // gap in exactly the responses an attacker can provoke.
+  return async (request: Request) => {
+    const response = await handle(request);
+    response.headers.set("x-content-type-options", "nosniff");
+    response.headers.set("referrer-policy", "no-referrer");
+    return response;
+  };
+}
+
+/** Starts the demo server; throws (and does not listen) when the pins are missing. */
+export function startDemoServer(options: DemoServerOptions = {}, deps: DemoServerDeps = {}): DemoServer {
+  const env = Bun.env as Record<string, string | undefined>;
+  const problems = demoEnvironmentProblems(env);
+  if (problems.length > 0) {
+    throw new Error(problems.join(" "));
+  }
+  const roots = resolveAdapterRoots(env);
+  const handler = createHandler(
+    {
+      ...options,
+      cbRepoRoot: options.cbRepoRoot ?? roots.cbRepoRoot,
+      uiaRoot: options.uiaRoot ?? roots.uiaRoot,
+    },
+    deps,
+  );
+  const port = options.port ?? Number(env.PORT ?? 8080);
+  const hostname = options.hostname ?? env.HOST ?? "0.0.0.0";
+  const server = Bun.serve({ port, hostname, fetch: handler, idleTimeout: 60 });
+  return {
+    url: server.url.href,
+    stop: async () => {
+      await server.stop(true);
+    },
+  };
+}
+
+if (import.meta.main) {
+  const server = startDemoServer();
+  console.log(`Trust-aware Agent Gateway — hosted demo: ${server.url}`);
+  console.log(`  GATEWAY_CB_ROOT=${Bun.env.GATEWAY_CB_ROOT ?? ""}`);
+  console.log(`  GATEWAY_UIA_ROOT=${Bun.env.GATEWAY_UIA_ROOT ?? ""}`);
+  console.log("  core demo is network-free; live Wellknown stays opt-in and is never enabled here");
+}

@@ -16,6 +16,7 @@
     "format": "biome format --write .",
     "format:check": "biome format .",
     "demo": "bun scripts/demo.ts",
+    "demo:serve": "bun src/demoServer.ts",
     "start": "bun src/mcpServer.ts",
     "smoke:wellknown": "bun scripts/wellknown-smoke.ts"
   },

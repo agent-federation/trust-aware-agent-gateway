@@ -57,8 +57,124 @@ Expected output ends with `DEMO PASS` and demonstrates all three outcomes:
   assessment proof;
 - **rejected** — real CB diagnostics: the invocation payload kind does not
   match the task input kind;
-- **needs_review** — assessment evidence removed; a live Wellknown observation
-  is recorded as supplementary while provenance stays insufficient.
+- **needs_review** — assessment evidence removed; a fixture-backed Wellknown
+  observation is recorded as supplementary while provenance stays insufficient.
+
+## Hosted demo (for judges)
+
+> **Demo URL:** <https://gateway.zae.life>
+>
+> Serverful deployment: one container, pinned Contract Builder and UIA checkouts
+> baked in at the SHAs from `docs/pins.json`, behind a TLS reverse proxy. Every
+> click of a scenario button runs a real `bun spec/build.ts` process inside it.
+
+One page over the same orchestrator the MCP server uses. Nothing on the page
+decides anything: the verdict, the checks, the matched/unmet rules, the reasons,
+the limitations, the decision id and the audit records are `evaluateDelegation`'s
+output, rendered.
+
+What a visitor can do:
+
+- **Three scenario buttons** — accepted, rejected, needs_review. Each sends a
+  bounded request built from the checked-in fixtures to `POST /api/evaluate`,
+  which runs the **real** Contract Builder CLI and the **real** UIA library from
+  the pinned revisions inside the container/session.
+- **Read the verdict** — large and colour-coded (green / red / amber).
+  `needs_review` is presented as a meaningful outcome with an explicit
+  **"Why a human is needed"** box naming the check that could not be established
+  and the source that could not establish it.
+- **Check the evidence** — one row per check with its status, the **source that
+  produced it** (`contract-builder-cli`, `uia-refimpl`, `wellknown-fixture`),
+  the evidence references and the upstream diagnostics verbatim.
+- **Read the policy** — which required rules matched and which are unmet, plus
+  the reasons, the limitations and any registry resolution errors.
+- **Reproduce it** — the decision id (a sha256 over the request, checks and
+  decision), the pinned sources, the trusted assessor `domain:demo.assessor`
+  marked as a **local demo anchor**, and the evaluation instant.
+- **Watch the audit trail** — the page shows the JSONL ledger and recomputes its
+  verdict on every request: `chain VERIFIED` when every record's digest and
+  `prevDigest` link check out, `chain BROKEN` (with the first bad record) after
+  any edit, deletion or reordering.
+
+Boundary, visible on the page: no target agent is invoked, no authority is
+issued, and the core demo is network-free — the Wellknown observation comes from
+`fixtures/wellknown/observations.json`, and live Wellknown stays opt-in for the
+MCP tool and the manual smoke job. The server **refuses to start** with
+`GATEWAY_WELLKNOWN_LIVE=1` rather than quietly accepting a network dependence
+it was not designed to have.
+
+### Run it locally
+
+```bash
+GATEWAY_CB_ROOT=../contract-builder GATEWAY_UIA_ROOT=../uia PORT=8080 bun run demo:serve
+curl -s -XPOST localhost:8080/api/evaluate -H 'content-type: application/json' -d '{
+  "taskRef": "task:demo.analysis",
+  "targetRef": "target:demo.analysis-agent",
+  "invocations": [{"id": "INVOKE-001", "payload_kind": "dataset-ref", "relations": {"target_task": "TASK-ANALYSIS"}}],
+  "policyProfile": "demo.strict"
+}'
+```
+
+The adapter roots are **explicit**: the hosted demo does not walk up to a
+sibling checkout, because a walk-up that fails would turn into a check that
+says `error` instead of a startup that says why.
+
+### API
+
+| Route | What it does |
+|---|---|
+| `GET /` | the page (`public/`) |
+| `POST /api/evaluate` | `{taskRef, targetRef, invocations, policyProfile, includeWellknownObservation?}` → the full `evaluateDelegation` result. Unknown fields are rejected (no path, shell or config input over HTTP); the body is capped; the evaluation is time-boxed; a crash is `503`, never an accept. Unknown registry IDs are forwarded so they become the same `needs_review` + `resolutionErrors` the orchestrator produces everywhere else. **At most 4 evaluations run at once** (each spawns a real CB process and a temp workspace); a request over that is refused with `429` + `Retry-After` before it starts anything. The slot belongs to the evaluation, not to the HTTP request: a request that hits the time budget frees nothing, because its evaluation is still running. |
+| `GET /api/audit?limit=N` | the last N ledger records (newest first) + the recomputed `chain VERIFIED/BROKEN` verdict |
+| `GET /api/scenarios` | the three button definitions and the local registry IDs |
+| `GET /.well-known/agent-card.json` | the agent card |
+| `GET /healthz` | liveness |
+
+Cross-origin API calls are refused (same-origin only), the page ships with a
+`default-src 'none'` content security policy, and responses are `no-store`.
+
+**What reaches the ledger, and when.** The evaluator is never handed a ledger:
+the server appends a decision itself, after the decision has been computed and
+proven returnable and immediately before it is sent. So a request that times
+out, crashes or overflows leaves no record, a late completion cannot append
+one, and a refused (`429`) request never starts an evaluation at all. If the
+append itself fails the request answers `503 persistence_failed` rather than
+report a decision nobody can find later.
+
+**Timeouts and slots.** The evaluation budget stops the *response* from waiting;
+it does not stop the evaluation and it does not release its slot. A timed-out
+evaluation keeps running (and keeps occupying one of the four slots) until it
+finishes on its own, so repeated timeouts cannot push the number of live
+evaluations past the limit. Its eventual result is never rendered, so it is
+never persisted. The `503` says so and reports the number still running.
+
+**No host internals.** HTTP responses carry stable categories, never an
+exception message: internal errors can name absolute paths (a temp workspace,
+the ledger, a pinned checkout). The audit view names the ledger logically, not
+by path. Details go to the server log. This holds for **every** outcome,
+including a `needs_review` produced by an unknown registry reference — that is
+a decision too, and it is audited like any other.
+
+### Deploy it (Docker)
+
+The demo needs a **filesystem and child processes** (a real `bun spec/build.ts`
+run per evaluation) and an append-only ledger file — a serverful runtime, not
+serverless.
+
+```bash
+docker/build.sh                 # pins read from docs/pins.json, SHAs forwarded as build args
+docker/run.sh                   # unprivileged, read-only rootfs, writable /app/data for the ledger
+```
+
+The image is multi-stage: one stage installs the gateway's locked dependencies,
+one fetches `contract-builder` and `uia` **at the exact SHAs in
+`docs/pins.json`** over HTTPS, asserts each `HEAD`, installs the Contract
+Builder's own dependencies and then **proves the engine runs** by invoking
+`bun spec/build.ts --json` on the demo fixture during the build. The runtime
+stage copies the pinned checkouts read-only (`/pins/...`) and runs `bun
+src/demoServer.ts` as an unprivileged user on `EXPOSE 8080`. The pin pair is
+recorded as image labels, so `docker inspect` answers "which revisions is this
+demo actually running".
 
 The rejected scenario also prints a human-readable conformance diff — see
 [Why a delegation was rejected](#why-a-delegation-was-rejected-issue-25).
@@ -194,6 +310,7 @@ bun test tests              # full suite (includes real CB/UIA integration runs)
 bun run typecheck    # tsc --noEmit
 bun run lint         # biome check . (src, tests) — CI runs it on exactly those paths
 bun run demo         # network-free end to end; prints DEMO PASS
+bun run demo:serve   # hosted web demo on :8080 (needs GATEWAY_CB_ROOT / GATEWAY_UIA_ROOT)
 ```
 
 With sibling checkouts of the pinned revisions in place (`../contract-builder`,
@@ -291,9 +408,14 @@ trust token.
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
 | `docs/pins.json` | machine-readable dependency pins |
+| `docs/deployment.md` | hosted demo: why serverful, rebuild/redeploy, proxy gotchas, ledger lifecycle |
 | `docs/spike-cb-adapter.md` | CB outcome shapes, verified by spike |
 | `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
 | `scripts/demo.ts` | end-to-end demo |
+| `src/demoServer.ts` | hosted demo HTTP server (Issue #20) |
+| `public/` | hosted demo page (plain HTML/CSS/JS, no build step) |
+| `Dockerfile`, `docker/` | hosted demo image, build/run scripts with pins from `docs/pins.json` |
+| `tests/demoServer.test.ts` | hosted demo: routes, bounds, fail-closed paths, end-to-end |
 
 ## License
 

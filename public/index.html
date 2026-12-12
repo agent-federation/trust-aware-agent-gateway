@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Trust-aware Agent Gateway — delegation demo</title>
+    <meta
+      name="description"
+      content="Verifiable, explainable agent-to-agent delegation decisions: accepted, rejected, or needs_review, with source-labelled evidence and a hash-chained audit trail."
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip" href="#result">Skip to the result</a>
+    <header class="masthead">
+      <div class="wrap">
+        <p class="eyebrow">Agent Stack 48 · submission demo</p>
+        <h1>Trust-aware Agent Gateway</h1>
+        <p class="lede">
+          A proposed delegation is evaluated through three separate evidence domains and an explicit local
+          policy. The answer is <strong>accepted</strong>, <strong>rejected</strong> or
+          <strong>needs_review</strong>, with every check labelled by the system that produced it. No authority
+          is issued, the target agent is never invoked, and missing evidence is never treated as positive
+          evidence.
+        </p>
+        <ul class="ledgerline" aria-label="What runs behind every button">
+          <li><span class="dot" aria-hidden="true"></span>real Contract Builder build (pinned commit)</li>
+          <li><span class="dot" aria-hidden="true"></span>real UIA identity &amp; lineage proof (pinned commit)</li>
+          <li><span class="dot" aria-hidden="true"></span>frozen <code>demo.strict</code> policy v0.1</li>
+          <li><span class="dot" aria-hidden="true"></span>network-free core: the Wellknown observation is a pinned fixture</li>
+        </ul>
+      </div>
+    </header>
+
+    <main class="wrap" id="main">
+      <section class="scenarios" aria-labelledby="scenarios-title">
+        <h2 id="scenarios-title">Run a scenario</h2>
+        <p class="hint">
+          Each button sends a bounded request built from checked-in fixtures. The same three outcomes are what
+          <code>bun run demo</code> prints on the command line.
+        </p>
+        <div class="buttons" id="scenario-buttons" role="group" aria-label="Demo scenarios">
+          <p class="loading">Loading scenarios…</p>
+        </div>
+        <p class="status" id="run-status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="placeholder" id="placeholder" aria-live="polite">
+        <p class="verdict-label">Decision</p>
+        <p class="placeholder-line">
+          Pick a scenario above. The decision appears here, with the evidence each required check came from and
+          the audit record it produced.
+        </p>
+      </section>
+
+      <section id="result" class="result" aria-labelledby="result-title" hidden>
+        <div class="verdict" id="verdict" data-decision="">
+          <div class="verdict-main">
+            <p class="verdict-label">Decision</p>
+            <p class="verdict-word" id="verdict-word">—</p>
+            <p class="verdict-expected" id="verdict-expected"></p>
+          </div>
+          <div class="verdict-why">
+            <h2 id="result-title">Why this decision</h2>
+            <div id="why-human" class="human-box" hidden></div>
+            <ul id="reasons" class="reasons"></ul>
+          </div>
+        </div>
+
+        <div class="grid">
+          <article class="card card-wide">
+            <h3>Evidence checks</h3>
+            <p class="card-hint">
+              One row per check. <em>Source</em> names the system that produced the evidence; the gateway owns
+              only the status vocabulary.
+            </p>
+            <div class="table-scroll">
+              <table class="checks">
+                <caption class="visually-hidden">Evidence checks for this decision</caption>
+                <colgroup>
+                  <col class="col-check" />
+                  <col class="col-status" />
+                  <col class="col-source" />
+                  <col class="col-refs" />
+                  <col class="col-diag" />
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th scope="col">Check</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Source</th>
+                    <th scope="col">Evidence refs</th>
+                    <th scope="col">Diagnostics</th>
+                  </tr>
+                </thead>
+                <tbody id="checks-body"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card">
+            <h3>Policy rules</h3>
+            <p class="card-hint">Required rules of <code>demo.strict</code> v0.1, matched or unmet.</p>
+            <h4>Matched</h4>
+            <ul id="matched-rules" class="rulelist"></ul>
+            <h4>Unmet</h4>
+            <ul id="unmet-rules" class="rulelist"></ul>
+            <p class="muted" id="rules-empty" hidden>No policy evaluation: the request did not resolve.</p>
+          </article>
+
+          <article class="card">
+            <h3>Limitations</h3>
+            <p class="card-hint">What this decision cannot tell you.</p>
+            <ul id="limitations" class="reasons"></ul>
+            <h4>Resolution errors</h4>
+            <ul id="resolution-errors" class="reasons"></ul>
+          </article>
+
+          <article class="card card-wide">
+            <h3>Reproducibility</h3>
+            <p class="card-hint">
+              The decision id is a sha256 over the canonicalised request, checks and decision: it binds the
+              decision to its inputs. It is not a trust token.
+            </p>
+            <dl class="kv" id="reproducibility"></dl>
+            <p class="decision-id">
+              <span class="kv-key">Decision ID</span>
+              <code id="decision-id">—</code>
+              <button type="button" class="copy" id="copy-decision" hidden>Copy</button>
+            </p>
+            <p class="trust-note" id="trust-note"></p>
+          </article>
+        </div>
+      </section>
+
+      <section class="audit" aria-labelledby="audit-title">
+        <div class="audit-head">
+          <div>
+            <h2 id="audit-title">Audit trail</h2>
+            <p class="hint">
+              Every decision is appended to a JSONL ledger with a sha256 hash chain: each record carries the
+              digest of the one before it. Any edit, deletion or reordering of history breaks the chain, and
+              the verdict below is computed from the records, not stored alongside them.
+            </p>
+          </div>
+          <div class="chain" id="chain-badge" data-chain="">chain —</div>
+        </div>
+        <p class="muted" id="chain-detail"></p>
+        <div class="table-scroll">
+          <table class="checks audit-table">
+            <caption class="visually-hidden">Most recent audit records</caption>
+            <colgroup>
+              <col class="col-seq" />
+              <col class="col-recorded" />
+              <col class="col-decision" />
+              <col class="col-target" />
+              <col class="col-decision-id" />
+              <col class="col-digest" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">Seq</th>
+                <th scope="col">Recorded</th>
+                <th scope="col">Decision</th>
+                <th scope="col">Target</th>
+                <th scope="col">Decision ID</th>
+                <th scope="col">Digest</th>
+              </tr>
+            </thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+        </div>
+        <button type="button" class="ghost" id="refresh-audit">Refresh audit trail</button>
+      </section>
+
+      <section class="boundary" aria-labelledby="boundary-title">
+        <h2 id="boundary-title">What this demo does not claim</h2>
+        <ul>
+          <li>No universal trust, reputation score, or identity authority.</li>
+          <li>No grants, capabilities, or transferable authorization are created.</li>
+          <li>
+            Contract Builder checks the consistency of the declared task contract and the declared invocation
+            document; it says nothing about any agent's runtime behaviour.
+          </li>
+          <li>UIA evidence does not prove that an agent's declared behaviour matches its runtime behaviour.</li>
+          <li>
+            Wellknown liveness, ranking and record control are observations, not identity, safety or
+            authorization.
+          </li>
+          <li>
+            Trust in the demo assessor <code id="assessor">domain:demo.assessor</code> is a
+            <strong>local demo anchor</strong>, not a protocol or global trust decision.
+          </li>
+        </ul>
+        <p class="muted">
+          <code>needs_review</code> is a meaningful outcome, not an error: it says a required condition could not
+          be established and names the human who has to decide.
+        </p>
+      </section>
+    </main>
+
+    <footer class="wrap foot">
+      <p>
+        Source:
+        <a href="https://github.com/agent-federation/trust-aware-agent-gateway">trust-aware-agent-gateway</a>
+        · <a href="/.well-known/agent-card.json">agent card</a> · <code>POST /api/evaluate</code> ·
+        <code>GET /api/audit</code>
+      </p>
+    </footer>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
