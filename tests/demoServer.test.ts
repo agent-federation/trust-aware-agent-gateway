@@ -125,6 +125,7 @@ function stubDecision(overrides: Partial<DelegationDecision> = {}): DelegationDe
       targetRegistryDigest: "sha256:test-fixture",
       keyAuthorizationPolicy: "keyauth:v1",
       trustedKeyIds: "demo:evidence-key-2026-12",
+      environment: "demo",
       gatewayDomain: "domain:demo.gateway",
       note: "Trust in the demo assessor is a local demo anchor, not a protocol or global trust decision.",
     },

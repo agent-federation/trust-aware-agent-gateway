@@ -71,7 +71,12 @@ import {
   type TargetRegistry,
   TargetRegistryError,
 } from "./targetRegistry.js";
-import { isDemoKey, KEY_AUTHORIZATION_POLICY_VERSION, TRUSTED_KEYS } from "./trustRoots.js";
+import {
+  deploymentEnvironment,
+  isDemoKey,
+  KEY_AUTHORIZATION_POLICY_VERSION,
+  TRUSTED_KEYS,
+} from "./trustRoots.js";
 import type { Decision, EvidenceCheck } from "./types.js";
 
 export interface DelegationRequest {
@@ -160,6 +165,8 @@ export interface DelegationDecision {
     /** Issue #23: the key-authorization policy and the pinned key set. */
     readonly keyAuthorizationPolicy: string;
     readonly trustedKeyIds: string;
+    /** The deployment environment the key was authorized against (F-02). */
+    readonly environment: string;
     readonly gatewayDomain: string;
     readonly note: string;
   };
@@ -350,6 +357,7 @@ function reproducibilityMetadata(
     // decision. Both are pinned in code, so a verifier can re-run it.
     keyAuthorizationPolicy: KEY_AUTHORIZATION_POLICY_VERSION,
     trustedKeyIds: TRUSTED_KEYS.map((key) => key.keyId).join(", "),
+    environment: deploymentEnvironment(),
     gatewayDomain: GATEWAY_DOMAIN,
     note:
       registry === null
@@ -486,19 +494,22 @@ async function evaluateAttestation(
   established: boolean;
   verification: BundleVerification | null;
   binding: "matched" | "mismatched" | "not-checked";
+  /** Raw-bytes digest, present whenever a bundle file was read (F-03). */
+  digests: { raw: string | null };
 }> {
   if (entry.attestation !== "detached-signature") {
-    return { established: true, verification: null, binding: "not-checked" };
+    return { established: true, verification: null, binding: "not-checked", digests: { raw: null } };
   }
   const refuse = (
     diagnostic: string,
     verification: BundleVerification | null = null,
     binding: "matched" | "mismatched" | "not-checked" = "not-checked",
+    raw: string | null = null,
   ) => {
     checks.push(
       makeCheck({ check: "identity", status: "error", source: "signed-evidence", diagnostics: [diagnostic] }),
     );
-    return { established: false, verification, binding };
+    return { established: false, verification, binding, digests: { raw } };
   };
 
   const bundlePath = entry.signedBundlePath;
@@ -508,8 +519,13 @@ async function evaluateAttestation(
   }
 
   let bundle: SignedBundle;
+  // F-03: digest the RAW BYTES before parsing. If the bundle is malformed we
+  // still know exactly which malformed document was presented, so two different
+  // broken inputs cannot collapse into the same decision identity.
+  let rawDigest: string | null = null;
   try {
     const raw = readFileInsideRoot(REPO_ROOT, bundlePath);
+    rawDigest = `sha256:${createHash("sha256").update(raw).digest("hex")}`;
     bundle = parseBundle(JSON.parse(raw) as unknown);
   } catch (error) {
     const detail =
@@ -518,7 +534,12 @@ async function evaluateAttestation(
         : error instanceof Error
           ? error.message
           : String(error);
-    return refuse(`Signed bundle for ${entry.targetRef} could not be used (fail-closed): ${detail}`);
+    return refuse(
+      `Signed bundle for ${entry.targetRef} could not be used (fail-closed): ${detail}`,
+      null,
+      "not-checked",
+      rawDigest,
+    );
   }
 
   const verification = verifyBundle(bundle);
@@ -534,6 +555,8 @@ async function evaluateAttestation(
     return refuse(
       `Signature for ${entry.targetRef} is not valid: ${verification.signature.reason}.`,
       verification,
+      "not-checked",
+      rawDigest,
     );
   }
   // 2. Authorization, reported separately from the signature.
@@ -575,7 +598,7 @@ async function evaluateAttestation(
     );
   }
 
-  return { established: true, verification, binding: "matched" };
+  return { established: true, verification, binding: "matched", digests: { raw: rawDigest } };
 }
 
 function needsReviewResolution(
@@ -674,6 +697,9 @@ export async function evaluateDelegation(
   let bundleVerification: BundleVerification | null = null;
   // The context half of the answer: whether the bundle describes THIS target.
   let bundleBinding: "matched" | "mismatched" | "not-checked" = "not-checked";
+  // The raw-bytes digest of a bundle that could not be parsed (F-03), so the
+  // decision identity still names the document that was presented.
+  let failureDigest: string | null = null;
   // Set when the demo path's two representations of one target disagree; the
   // proof is withheld for the same reason as any other unestablished definition.
   let demoDefinitionDrifted = false;
@@ -842,6 +868,7 @@ export async function evaluateDelegation(
         const attestation = await evaluateAttestation(resolvedTarget, snapshot, checks);
         bundleVerification = attestation.verification;
         bundleBinding = attestation.binding;
+        failureDigest = attestation.digests.raw;
         if (attestation.established) {
           // The validated snapshot is what the proof gets — same object, no re-read.
           evidence = snapshot;
@@ -1098,22 +1125,37 @@ export async function evaluateDelegation(
 
   // Issue #23: the verification context the decision id binds.
   const signedEvidenceIdentity: SignedEvidenceIdentity | null =
-    bundleVerification === null || resolvedTarget === null
+    resolvedTarget === null
       ? null
-      : {
-          attestation: resolvedTarget.attestation,
-          targetBinding: bundleBinding,
-          bundleDigest: bundleVerification.bundleDigest,
-          payloadDigest: bundleVerification.payloadDigest,
-          keyId:
-            resolvedTarget.signedBundlePath === undefined
-              ? "none"
-              : (bundleVerification.key?.keyId ?? "unknown"),
-          policyVersion: bundleVerification.policyVersion,
-          signatureStatus: bundleVerification.signature.status,
-          authorization: bundleVerification.authorization.kind,
-          eligible: bundleVerification.eligible,
-        };
+      : bundleVerification === null
+        ? failureDigest === null
+          ? null
+          : {
+              // A bundle was named but could not be used, and we know which one.
+              attestation: resolvedTarget.attestation,
+              targetBinding: "not-checked",
+              bundleDigest: failureDigest,
+              payloadDigest: "unavailable",
+              keyId: "unparsed",
+              policyVersion: KEY_AUTHORIZATION_POLICY_VERSION,
+              signatureStatus: "unavailable",
+              authorization: "unavailable",
+              eligible: false,
+            }
+        : {
+            attestation: resolvedTarget.attestation,
+            targetBinding: bundleBinding,
+            bundleDigest: bundleVerification.bundleDigest,
+            payloadDigest: bundleVerification.payloadDigest,
+            keyId:
+              resolvedTarget.signedBundlePath === undefined
+                ? "none"
+                : (bundleVerification.key?.keyId ?? "unknown"),
+            policyVersion: bundleVerification.policyVersion,
+            signatureStatus: bundleVerification.signature.status,
+            authorization: bundleVerification.authorization.kind,
+            eligible: bundleVerification.eligible,
+          };
 
   const result = {
     decision: policy.decision,

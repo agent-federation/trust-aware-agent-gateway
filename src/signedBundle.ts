@@ -43,6 +43,8 @@ import { CanonicalizationError, canonicalizeToBytes } from "./canonical.js";
 import {
   authorizeKey,
   BUNDLE_PURPOSE,
+  type DeploymentEnvironment,
+  deploymentEnvironment,
   isDemoKey,
   KEY_AUTHORIZATION_POLICY_VERSION,
   type KeyAuthorization,
@@ -134,6 +136,8 @@ export interface BundleVerification {
   readonly key: TrustedKey | null;
   /** The policy version that was applied. Part of the decision identity. */
   readonly policyVersion: string;
+  /** The deployment environment the key was authorized against. */
+  readonly environment: DeploymentEnvironment;
 }
 
 /** sha256 over bytes, in the `sha256:<hex>` shape used throughout the repo. */
@@ -268,7 +272,10 @@ export function parseBundle(value: unknown): SignedBundle {
  * Never throws for verification outcomes — only for a key whose stored encoding
  * is corrupt, which is a build error rather than a bundle error.
  */
-export function verifyBundle(bundle: SignedBundle): BundleVerification {
+export function verifyBundle(
+  bundle: SignedBundle,
+  environment: DeploymentEnvironment = deploymentEnvironment(),
+): BundleVerification {
   let bytes: Uint8Array;
   try {
     bytes = payloadBytes(bundle.payload);
@@ -279,9 +286,10 @@ export function verifyBundle(bundle: SignedBundle): BundleVerification {
       payloadDigest: `unresolvable: ${reason}`,
       bundleDigest: sha256Hex(JSON.stringify(bundle)),
       signature: { status: "invalid", reason: `payload is not canonicalisable: ${reason}` },
-      authorization: authorizeKey(bundle.keyId, "target-evidence"),
+      authorization: authorizeKey(bundle.keyId, "target-evidence", environment),
       key: null,
       policyVersion: KEY_AUTHORIZATION_POLICY_VERSION,
+      environment,
     };
   }
 
@@ -294,7 +302,7 @@ export function verifyBundle(bundle: SignedBundle): BundleVerification {
       signature: bundle.signature,
     }),
   );
-  const authorization = authorizeKey(bundle.keyId, "target-evidence");
+  const authorization = authorizeKey(bundle.keyId, "target-evidence", environment);
   const key = authorization.kind === "unknown-key" ? null : authorization.key;
 
   const signature = verifySignature(bundle, bytes, key);
@@ -307,6 +315,7 @@ export function verifyBundle(bundle: SignedBundle): BundleVerification {
     authorization,
     key,
     policyVersion: KEY_AUTHORIZATION_POLICY_VERSION,
+    environment,
   };
 }
 

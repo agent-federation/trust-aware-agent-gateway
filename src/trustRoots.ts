@@ -33,8 +33,49 @@ export const KEY_SCOPES = [
 
 export type KeyScope = (typeof KEY_SCOPES)[number];
 
-/** Which deployment a key belongs to. See `DEMO_KEYS_ARE_NOT_PRODUCTION`. */
+/** The deployment a key belongs to. ENFORCED, not descriptive — see below. */
 export type KeyEnvironment = "demo" | "production";
+
+/**
+ * The deployment the gateway is running as.
+ *
+ * This is the input to environment enforcement: a `demo` key is only accepted in
+ * the `demo` context, so a key that exists to make the sample bundles verify can
+ * never act as a production trust anchor.
+ *
+ * HOW IT IS CHOSEN, AND ITS LIMITS
+ * It is read from `GATEWAY_ENVIRONMENT` at startup, defaulting to `demo`. That
+ * default fails SAFE for the demo (nothing breaks) but it is NOT a security
+ * boundary by itself: an operator running the production build must set
+ * `GATEWAY_ENVIRONMENT=production`, and a misconfigured production deployment
+ * that leaves the variable unset would accept demo keys. There is no signed
+ * deployment attestation tying the process to an environment — that is a
+ * deployment-control problem, out of scope for this MVP and stated here rather
+ * than implied.
+ */
+export type DeploymentEnvironment = KeyEnvironment;
+
+/** The variable that names the deployment environment. */
+export const ENVIRONMENT_VARIABLE = "GATEWAY_ENVIRONMENT";
+
+/**
+ * Reads the deployment environment.
+ *
+ * Unset or empty means `demo`; anything other than a known value throws, because
+ * a typo like `production` → `prod` silently picking a default is exactly the
+ * accidental downgrade this function exists to prevent.
+ */
+export function deploymentEnvironment(
+  value: string | undefined = process.env[ENVIRONMENT_VARIABLE],
+): DeploymentEnvironment {
+  if (value === undefined || value.trim().length === 0) return "demo";
+  const normalised = value.trim().toLowerCase();
+  if (normalised === "demo" || normalised === "production") return normalised;
+  throw new Error(
+    `${ENVIRONMENT_VARIABLE}="${value}" is not a known environment; expected "demo" or "production". ` +
+      "Refusing to guess, because a wrong guess would accept keys meant for another deployment.",
+  );
+}
 
 export interface TrustedKey {
   /** Stable identifier the bundle and the registry refer to. Never the key itself. */
@@ -107,12 +148,28 @@ export type KeyAuthorization =
   | { readonly kind: "unknown-key"; readonly reason: string };
 
 /**
- * Decides whether `keyId` may attest for `scope` in this deployment.
+ * Decides whether `keyId` may attest for `scope` in `environment`.
+ *
+ * Two independent conditions, both required:
+ *   1. the key is in the pinned set;
+ *   2. its scope includes the requested one, AND its environment equals the
+ *      deployment's.
+ *
+ * The environment check is the one that keeps a demo key out of production. It
+ * used to be a comment on a field; a field that only feeds a limitation message
+ * does not restrict anything, and reading "environment: demo" as if it did was
+ * the bug.
  *
  * @param keyId the identifier the bundle names.
  * @param scope what the signature is being used for.
+ * @param environment the deployment asking. Defaults to the process environment
+ *   so a caller cannot quietly opt into accepting demo keys.
  */
-export function authorizeKey(keyId: string, scope: KeyScope): KeyAuthorization {
+export function authorizeKey(
+  keyId: string,
+  scope: KeyScope,
+  environment: DeploymentEnvironment = deploymentEnvironment(),
+): KeyAuthorization {
   const lookup = findTrustedKey(keyId);
   if (lookup.kind === "unknown") {
     return {
@@ -128,6 +185,13 @@ export function authorizeKey(keyId: string, scope: KeyScope): KeyAuthorization {
       reason: `key "${keyId}" is not authorized for scope "${scope}" (holds: ${
         key.scopes.length === 0 ? "none" : key.scopes.join(", ")
       })`,
+    };
+  }
+  if (key.environment !== environment) {
+    return {
+      kind: "not-authorized",
+      key,
+      reason: `key "${keyId}" belongs to the "${key.environment}" environment and is not accepted in "${environment}"; a demo key is not a production trust anchor`,
     };
   }
   return { kind: "authorized", key };

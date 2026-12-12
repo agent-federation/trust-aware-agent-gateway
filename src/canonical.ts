@@ -12,9 +12,15 @@
 //     insertion order);
 //   - no insignificant whitespace;
 //   - no escaping that JSON does not require (only `"` `\` and C0 controls are
-//     escaped; characters above are emitted literally, after NFC);
-//   - number serialisation per ECMAScript `Number::toString` (RFC 8785 §3.2.2.3);
-//   - strings are NFC-normalised before encoding (RFC 8785 §3.1).
+//     escaped; every other character is emitted literally);
+//   - number serialisation per ECMAScript `Number::toString` (RFC 8785 §3.2.2.3).
+//
+// NO UNICODE NORMALISATION. §3.1 is explicit: "JCS-compliant string processing
+// does not take this into consideration. That is, all components involved in a
+// scheme depending on JCS MUST preserve Unicode string data 'as is'." An earlier
+// version of this file applied NFC and described itself as JCS — it was not, and
+// it made composed and decomposed strings collide (and, by extension, two
+// property names that differ only by normalisation form).
 //
 // Inputs that JCS cannot represent — NaN, ±Infinity, BigInt, undefined, sparse
 // arrays, class instances — are REJECTED rather than coerced. Silently encoding
@@ -75,12 +81,11 @@ function encodeNumber(value: number, at: string): string {
 }
 
 function encodeString(value: string): string {
-  // NFC first: RFC 8785 §3.1 requires the string be normalised before escaping,
-  // so a name pasted from a precomposed and a decomposed source canonicalises
-  // identically.
-  const normalised = value.normalize("NFC");
+  // No normalisation: the code points are preserved exactly as given (§3.1).
+  // Two strings that look alike but differ in normalisation form stay different,
+  // which is what lets an independent implementation reproduce our bytes.
   let out = '"';
-  for (const char of normalised) {
+  for (const char of value) {
     const code = char.codePointAt(0) ?? 0;
     if (char === '"') out += '\\"';
     else if (char === "\\") out += "\\\\";

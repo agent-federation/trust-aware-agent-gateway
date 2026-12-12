@@ -29,6 +29,7 @@ import {
 import {
   authorizeKey,
   BUNDLE_PURPOSE,
+  deploymentEnvironment,
   findTrustedKey,
   KEY_AUTHORIZATION_POLICY_VERSION,
   TRUSTED_KEYS,
@@ -170,10 +171,69 @@ describe("#23: RFC 8785 canonicalisation", () => {
     expect(canonicalizeToString({ a: [1, 2, { b: 3 }] })).toBe('{"a":[1,2,{"b":3}]}');
   });
 
-  test("strings are NFC-normalised before encoding", () => {
-    const composed = "\u00e9"; // é
+  test("strings are NOT normalised: composed and decomposed stay distinct (RFC 8785 §3.1)", () => {
+    // §3.1: "JCS-compliant string processing does not take this into
+    // consideration … MUST preserve Unicode string data as is." An earlier
+    // version of the canonicalizer applied NFC and was therefore not JCS.
+    const composed = "\u00e9"; // é as one code point
     const decomposed = "e\u0301"; // e + combining acute
-    expect(canonicalizeToString({ s: composed })).toBe(canonicalizeToString({ s: decomposed }));
+    expect(composed).not.toBe(decomposed);
+    expect(canonicalizeToString({ s: composed })).not.toBe(canonicalizeToString({ s: decomposed }));
+  });
+
+  test("property names differing only by normalization form do not collide", () => {
+    // The dangerous case: two distinct keys that NFC would merge. The canonical
+    // output must contain BOTH, so the encoded member count stays 2.
+    const canonical = canonicalizeToString({ "\u00e9": 1, "e\u0301": 2 });
+    const parsed = JSON.parse(canonical) as Record<string, unknown>;
+    expect(Object.keys(parsed)).toHaveLength(2);
+    expect(parsed["\u00e9"]).toBe(1);
+    expect(parsed["e\u0301"]).toBe(2);
+  });
+
+  test("RFC 8785 property-order test vector", () => {
+    // The ordering example from §3.2.3 of the RFC, verbatim.
+    const value = {
+      "\u20ac": "Euro Sign",
+      "\r": "Carriage Return",
+      "\ufb33": "Hebrew Letter Dalet With Dagesh",
+      "1": "One",
+      "\ud83d\ude00": "Emoji: Grinning Face",
+      "\u0080": "Control",
+      "\u00f6": "Latin Small Letter O With Diaeresis",
+    };
+    // The RFC lists the PROPERTY NAMES in sorted order (the text beside each is
+    // its meaning, not its value).
+    //
+    // Read the order from the canonical TEXT, not via JSON.parse: a JS object
+    // always enumerates integer-like keys ("1") first regardless of insertion
+    // order, which would mask a wrong ordering for exactly one of these keys.
+    const canonical = canonicalizeToString(value);
+    const order = [...canonical.matchAll(/"((?:[^"\\]|\\.)*)":/g)].map(
+      (match) => JSON.parse(`"${match[1] as string}"`) as string,
+    );
+    expect(order).toEqual(["\r", "1", "\u0080", "\u00f6", "\u20ac", "\ud83d\ude00", "\ufb33"]);
+  });
+
+  test("RFC 8785 number test vectors (Appendix B)", () => {
+    // The reference values from the RFC's Appendix B table.
+    const vectors: [number, string][] = [
+      [0, "0"],
+      [-0, "0"],
+      [5e-324, "5e-324"],
+      [-5e-324, "-5e-324"],
+      [1.7976931348623157e308, "1.7976931348623157e+308"],
+      [-1.7976931348623157e308, "-1.7976931348623157e+308"],
+      [9007199254740992, "9007199254740992"],
+      [-9007199254740992, "-9007199254740992"],
+      [295147905179352830000, "295147905179352830000"],
+      [9.999999999999997e22, "9.999999999999997e+22"],
+      [1e23, "1e+23"],
+      [1.0000000000000001e23, "1.0000000000000001e+23"],
+    ];
+    for (const [value, expected] of vectors) {
+      expect(canonicalizeToString(value), String(value)).toBe(expected);
+    }
   });
 
   test("negative zero canonicalises to zero", () => {
@@ -563,6 +623,7 @@ describe("#23: the ceiling rule is lifted by facts, not by a declared mode", () 
     },
     key: null,
     policyVersion: "keyauth:v1",
+    environment: "demo" as const,
   };
 
   test("demo path has no ceiling at all", () => {
@@ -659,4 +720,109 @@ describe("#23: the ceiling rule is lifted by facts, not by a declared mode", () 
       evaluatePolicy(checks, undefined, { maxDecision: "needs_review", reason: "unsigned" }).decision,
     ).toBe("needs_review");
   });
+});
+
+// ---- audit round 1: F-02 environment enforcement --------------------------
+
+describe("#23 F-02: a demo key is not a production trust anchor", () => {
+  test("the demo key is authorized in demo and refused in production", () => {
+    expect(authorizeKey(DEMO_KEY_ID, "target-evidence", "demo").kind).toBe("authorized");
+    const prod = authorizeKey(DEMO_KEY_ID, "target-evidence", "production");
+    expect(prod.kind).toBe("not-authorized");
+    if (prod.kind === "not-authorized") {
+      expect(prod.reason).toContain('"demo" environment');
+      expect(prod.reason).toContain("not a production trust anchor");
+    }
+  });
+
+  test("the environment variable is read strictly; a typo does not default to demo", () => {
+    expect(deploymentEnvironment(undefined)).toBe("demo");
+    expect(deploymentEnvironment("")).toBe("demo");
+    expect(deploymentEnvironment("production")).toBe("production");
+    expect(deploymentEnvironment("DEMO")).toBe("demo");
+    // A misconfiguration must fail loudly: guessing would accept the wrong keys.
+    expect(() => deploymentEnvironment("prod")).toThrow(/not a known environment/);
+  });
+
+  test("a demo key in the production environment keeps the runtime ceiling", async () => {
+    // End to end: the same bundle, the same target, only the environment differs.
+    // Nothing this build ships can lift the ceiling in production, because the
+    // only pinned key is a demo key.
+    const bundle = parseBundle(
+      JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ),
+    );
+    const inDemo = verifyBundle(bundle, "demo");
+    const inProduction = verifyBundle(bundle, "production");
+
+    // The SIGNATURE is identical in both — the bytes are the same bytes.
+    expect(inDemo.signature.status).toBe("valid");
+    expect(inProduction.signature.status).toBe("valid");
+    // The AUTHORIZATION is what differs, and only that.
+    expect(inDemo.authorization.kind).toBe("authorized");
+    expect(inProduction.authorization.kind).toBe("not-authorized");
+    expect(inDemo.eligible).toBe(true);
+    expect(inProduction.eligible).toBe(false);
+  });
+});
+
+// ---- audit round 1: F-03 the bundle is always part of the identity --------
+
+describe("#23 F-03: decision identity binds the bundle, even when it is broken", () => {
+  integrationTest(
+    "two different malformed bundles produce different decision ids",
+    async () => {
+      // The reproducibility gap this closes: a bundle that cannot be parsed used
+      // to leave no trace in the decision identity, so any two broken bundles gave
+      // the same id.
+      const brokenA = writeInRepo("fixtures/evidence/.broken-a.json", '{"payload": {"purpose": "wrong"}}');
+      const brokenB = writeInRepo(
+        "fixtures/evidence/.broken-b.json",
+        '{"payload": {"purpose": "also-wrong"}}',
+      );
+
+      const resultA = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(brokenA) }),
+      );
+      const resultB = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(brokenB) }),
+      );
+
+      // Neither is usable...
+      expect(resultA.decision).toBe("needs_review");
+      expect(resultB.decision).toBe("needs_review");
+      // ...but they are different documents, and the decisions say so.
+      expect(resultA.decisionId).not.toBe(resultB.decisionId);
+      expect(resultA.signedEvidence?.bundleDigest).toBeDefined();
+      expect(resultA.signedEvidence?.bundleDigest).not.toBe(resultB.signedEvidence?.bundleDigest);
+      // The digest covers the RAW bytes, before any parsing.
+      expect(resultA.signedEvidence?.signatureStatus).toBe("unavailable");
+    },
+    180_000,
+  );
+
+  integrationTest(
+    "the registry identity includes the bundle path",
+    async () => {
+      // Two entries identical except for the bundle path are different
+      // configurations. Their decision ids must differ even if the bundles happen
+      // to be equally unusable.
+      const brokenA = writeInRepo("fixtures/evidence/.path-a.json", "not json at all");
+      const resultA = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(brokenA) }),
+      );
+      const resultB = await evaluateDelegation(
+        request(),
+        config({
+          targetRegistryPath: signedRegistry("fixtures/evidence/demo-analysis-agent.bundle.json"),
+        }),
+      );
+      expect(resultA.decisionId).not.toBe(resultB.decisionId);
+    },
+    180_000,
+  );
 });

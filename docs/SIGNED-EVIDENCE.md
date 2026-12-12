@@ -54,9 +54,13 @@ lift. A key that is merely present is not a key that is entitled.
 ```
 
 - The signed preimage is the **RFC 8785 (JCS)** canonicalisation of `payload`
-  (`src/canonical.ts`), not `JSON.stringify`. Member order, Unicode
-  normalisation and number formatting are all fixed by the scheme, so an
-  independent verifier reaches byte-identical input.
+  (`src/canonical.ts`), not `JSON.stringify`. Member order and number
+  formatting are fixed by the scheme, and **strings are preserved exactly as
+  given** — §3.1 says JCS "MUST preserve Unicode string data as is", so no NFC
+  normalisation is applied. Two strings that differ only in normalisation form
+  stay different, and so do two property names that differ that way. The
+  implementation is checked against the RFC's own test vectors (property order
+  from §3.2.3, numbers from Appendix B).
 - `purpose` is the **domain separator**: a signature minted for this protocol
   cannot be replayed as a signature for another payload shape.
 - The evidence is **embedded**, not referenced. The document the pair
@@ -101,11 +105,25 @@ bun run scripts/sign-bundle.ts --key /tmp/key.json --evidence <doc> --out <bundl
   --targetRef … --participantId … --identityVersionId … --originVersionId …
 ```
 
-**The demo key is not a production trust root.** `demo:evidence-key-2026-12`
-exists so the sample bundle in `fixtures/evidence/` verifies end to end. Its
-private half was discarded. When a decision is verified with a demo key, the
-decision's `limitations` say so explicitly — it must never read as a production
-anchor that quietly went green.
+**The demo key is not a production trust root — and this is now enforced, not
+described.** `demo:evidence-key-2026-12` exists so the sample bundle in
+`fixtures/evidence/` verifies end to end. Its private half was discarded.
+
+A key carries an `environment` (`demo` | `production`), and `authorizeKey()`
+refuses a key whose environment does not match the deployment's. The deployment
+environment is read once from `GATEWAY_ENVIRONMENT` (default `demo`), and an
+unknown value **throws** rather than defaulting — a typo like `prod` must not
+silently pick a default that accepts the wrong keys. So in a production
+deployment the demo key verifies cryptographically and is still refused
+authorization: the signature is valid, the key is not entitled, and the runtime
+ceiling stays.
+
+**The limit of this control, stated plainly.** The environment is a deployment
+setting, not a cryptographic fact. Nothing ties the running process to an
+environment: a production deployment that forgets to set
+`GATEWAY_ENVIRONMENT=production` would be treated as `demo` and would accept demo
+keys. Closing that requires signed deployment attestation, which is out of scope
+here. Treat the variable as required configuration, not as an optional nicety.
 
 ### If a key must be retired
 

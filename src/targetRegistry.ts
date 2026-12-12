@@ -312,6 +312,10 @@ export function targetRegistryIdentity(version: string, targets: readonly Runtim
     originVersionId: target.originVersionId,
     evidenceFixturePath: target.evidenceFixturePath,
     evidenceDigest: target.evidenceDigest ?? null,
+    // Issue #23 / audit F-03: which bundle the entry pointed at is part of the
+    // registry's identity. Two entries differing only by bundle are different
+    // configurations, and their decisions must not share an id.
+    signedBundlePath: target.signedBundlePath ?? null,
     description: target.description,
     wellknownHandle: target.wellknownHandle ?? null,
     attestation: target.attestation,

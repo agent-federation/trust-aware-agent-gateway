@@ -76,6 +76,7 @@ function fakeDecision(
       targetRegistryDigest: "sha256:test-fixture",
       keyAuthorizationPolicy: "keyauth:v1",
       trustedKeyIds: "demo:evidence-key-2026-12",
+      environment: "demo",
       gatewayDomain: "domain:demo.gateway",
       note: "n",
     },
