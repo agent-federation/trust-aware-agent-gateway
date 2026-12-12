@@ -913,7 +913,7 @@ describe("#45 round 3 F-05: an unestablishable definition is not a violation", (
       const notEvaluated = result.checks.find((check) =>
         check.diagnostics
           .join(" ")
-          .includes("Not evaluated: the target definition could not be established."),
+          .includes("no unambiguous target definition was established"),
       );
       expect(notEvaluated).toBeDefined();
       // The contract check did run (it is independent of the target definition).
@@ -969,6 +969,113 @@ describe("#45 round 3 F-06: demo drift is refused end to end", () => {
       const result = await evaluateDelegation(request(), config());
       expect(result.decision).toBe("accepted");
       expect(result.checks.find((check) => check.source === "target-registry")).toBeUndefined();
+    },
+    120_000,
+  );
+});
+
+// ---- audit round 4: F-05 covers every path, F-06 drift withholds proof ----
+
+describe("#45 round 4: no proof without an established definition, on any path", () => {
+  /** No check may come from the UIA adapter: that is the proof having run. */
+  function expectProofNotRun(result: { checks: readonly { source: string }[] }) {
+    expect(result.checks.filter((check) => check.source === "uia-refimpl")).toHaveLength(0);
+  }
+
+  integrationTest(
+    "an absent runtime target does not run the proof, and is not rejected",
+    async () => {
+      // The registry validates; the requested ref is simply not in it.
+      const file = writeRuntimeRegistry(registryWith([entry({ targetRef: "target:only.this.one" })]));
+      const result = await evaluateDelegation(
+        { ...request(), targetRef: "target:demo.analysis-agent" },
+        config({ targetRegistryPath: file }),
+      );
+
+      expect(result.decision).toBe("needs_review");
+      expect(result.decision).not.toBe("rejected");
+      expectProofNotRun(result);
+      const reason = result.checks.find((check) =>
+        check.diagnostics.join(" ").includes("no target entry could be resolved"),
+      );
+      expect(reason?.status).toBe("error");
+      expect(reason?.source).toBe("target-registry");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "an unreadable evidence document does not run the proof, and is not rejected",
+    async () => {
+      // The path exists and is inside the root, but is not a valid evidence
+      // document: readTargetEvidence throws.
+      const relative = `fixtures/targets/.broken-${String(Date.now())}.json`;
+      const absolute = path.join(REPO_ROOT, relative);
+      writeFileSync(absolute, "{ not an evidence document");
+      temporaryDirs.push(absolute);
+
+      const file = writeRuntimeRegistry(registryWith([entry({ evidenceFixturePath: relative })]));
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: file }));
+
+      expect(result.decision).toBe("needs_review");
+      expect(result.decision).not.toBe("rejected");
+      expectProofNotRun(result);
+      const reason = result.checks.find((check) =>
+        check.diagnostics.join(" ").includes("target evidence could not be read"),
+      );
+      expect(reason?.status).toBe("error");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "one established definition runs the proof exactly as before",
+    async () => {
+      // The positive precondition must not over-trigger: a healthy runtime entry
+      // still gets its proof.
+      const file = writeRuntimeRegistry(registryWith([entry()]));
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: file }));
+      expect(result.checks.some((check) => check.source === "uia-refimpl")).toBe(true);
+      expect(result.decision).toBe("needs_review"); // capped by the runtime ceiling
+    },
+    120_000,
+  );
+});
+
+describe("#45 round 4 F-06: demo drift alone withholds the proof", () => {
+  integrationTest(
+    "a drifted wellknownHandle — which does NOT disturb the evidence — still skips the proof",
+    async () => {
+      // The previous test drifted identityVersionId, which ALSO triggers the
+      // definition/evidence check, so it proved nothing about the drift guard.
+      // A handle-only drift leaves the evidence binding intact: if the proof is
+      // skipped here, it is the drift guard that stopped it.
+      const drifted = {
+        ...BUILT_IN_TARGET_REGISTRY,
+        targets: BUILT_IN_TARGET_REGISTRY.targets.map((target) =>
+          target.targetRef === "target:demo.analysis-agent"
+            ? { ...target, wellknownHandle: "@drifted/handle" }
+            : target,
+        ),
+      };
+
+      const result = await evaluateDelegation(request(), config({ builtInTargetRegistryOverride: drifted }));
+
+      // Drift detected...
+      const driftCheck = result.checks.find((check) =>
+        check.diagnostics.join(" ").includes("assembled from two definitions"),
+      );
+      expect(driftCheck?.status).toBe("error");
+      expect(driftCheck?.diagnostics.join(" ")).toContain("wellknownHandle");
+      // ...and no proof was run: no UIA checks, explicit not-evaluated reason.
+      expect(result.checks.filter((check) => check.source === "uia-refimpl")).toHaveLength(0);
+      expect(
+        result.checks.some((check) =>
+          check.diagnostics.join(" ").includes("static and built-in definitions disagree"),
+        ),
+      ).toBe(true);
+      expect(result.decision).toBe("needs_review");
+      expect(result.decision).not.toBe("rejected");
     },
     120_000,
   );

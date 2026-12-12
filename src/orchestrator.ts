@@ -438,6 +438,9 @@ export async function evaluateDelegation(
   // mixed with the static registry (which is consulted on the demo path only).
   let targetRegistry: TargetRegistry | null = null;
   let resolvedTarget: RuntimeTargetEntry | null = null;
+  // Set when the demo path's two representations of one target disagree; the
+  // proof is withheld for the same reason as any other unestablished definition.
+  let demoDefinitionDrifted = false;
   const runtimePath = config.targetRegistryPath;
 
   if (runtimePath !== undefined) {
@@ -490,6 +493,7 @@ export async function evaluateDelegation(
     if (resolvedTarget === null) {
       // In the static registry but not in the built-in one: a real drift, and
       // not something to paper over by evaluating with half the metadata.
+      demoDefinitionDrifted = true;
       checks.push(
         makeCheck({
           check: "identity",
@@ -503,6 +507,11 @@ export async function evaluateDelegation(
     } else if (demoTarget !== null) {
       const drift = targetDefinitionDrift(demoTarget, resolvedTarget);
       if (drift !== null) {
+        // F-06: drift is the same epistemic failure as a registry/evidence
+        // mismatch — two definitions of one target — so it also withholds the
+        // proof. Setting only an error check would leave UIA running against
+        // whichever copy happened to be resolved.
+        demoDefinitionDrifted = true;
         checks.push(
           makeCheck({
             check: "identity",
@@ -535,10 +544,39 @@ export async function evaluateDelegation(
     descriptors: [],
     assessments: [],
   };
-  // Set when the gateway cannot establish which target it would be evaluating.
-  // The pipeline stops before the proof: no evaluation of an unknown thing.
-  let targetDefinitionUnusable = false;
-  if (resolvedTarget !== null) {
+  // Issue #45 F-05 (round 4): the invariant is broader than one mismatch branch —
+  // the proof may run ONLY when one unambiguous target definition has been
+  // established. So this is a positive precondition, not a flag set on one
+  // failure path: it starts false and is set true exactly when an entry exists,
+  // its evidence was read, and the two agree. Every other way of failing to get
+  // there (no entry, unreadable evidence, contradictory evidence, demo drift)
+  // leaves it false, and the proof is skipped with an explicit reason.
+  let targetDefinitionEstablished = false;
+  if (demoDefinitionDrifted) {
+    checks.push(
+      makeCheck({
+        check: "identity",
+        status: "error",
+        source: "target-registry",
+        diagnostics: [
+          "Not evaluated: the demo target's static and built-in definitions disagree, so no single target definition was established.",
+        ],
+      }),
+    );
+  } else if (resolvedTarget === null) {
+    // Already reported by the resolution block above (unknown ref / unreadable
+    // registry); record the consequence here so the reason is on the decision.
+    checks.push(
+      makeCheck({
+        check: "identity",
+        status: "error",
+        source: "target-registry",
+        diagnostics: [
+          "Not evaluated: no target entry could be resolved, so there is no target definition to evaluate.",
+        ],
+      }),
+    );
+  } else {
     try {
       const snapshot = readTargetEvidence(REPO_ROOT, resolvedTarget);
       const disagreement = targetEvidenceDisagreement(resolvedTarget, snapshot);
@@ -560,10 +598,10 @@ export async function evaluateDelegation(
             ],
           }),
         );
-        targetDefinitionUnusable = true;
       } else {
         // The validated snapshot is what the proof gets — same object, no re-read.
         evidence = snapshot;
+        targetDefinitionEstablished = true;
       }
     } catch (error) {
       checks.push(
@@ -572,7 +610,7 @@ export async function evaluateDelegation(
           status: "error",
           source: "target-registry",
           diagnostics: [
-            `Target evidence could not be read (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
+            `Not evaluated: the target evidence could not be read (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
           ],
         }),
       );
@@ -679,56 +717,61 @@ export async function evaluateDelegation(
   // result about a target nobody agreed on. The identity/provenance placeholders
   // below keep the policy's required checks unestablishable (never `ok`), so the
   // outcome is a fail-closed needs_review with an explicit diagnostic.
-  const uiaOutcome: UiaProofOutcome = targetDefinitionUnusable
-    ? {
-        identity: makeCheck({
-          check: "identity",
-          status: "error",
-          source: "target-registry",
-          diagnostics: ["Not evaluated: the target definition could not be established."],
-        }),
-        provenance: makeCheck({
-          check: "provenance",
-          status: "error",
-          source: "target-registry",
-          diagnostics: ["Not evaluated: the target definition could not be established."],
-        }),
-      }
-    : await evaluateUiaProof(
-        {
-          // Audit F-01: the binding under evaluation is the RESOLVED entry's —
-          // on the runtime path, the runtime entry's, never the static registry's.
-          binding: resolvedTarget
-            ? {
-                participantId: resolvedTarget.participantId,
-                identityVersionId: resolvedTarget.identityVersionId,
-              }
-            : evidence.binding,
-          // The snapshot was checked against the registry entry's originVersionId
-          // above; equal by construction here. The registry entry is authoritative,
-          // so the value handed to the proof is the one the registry declares.
-          originVersionId: resolvedTarget?.originVersionId ?? evidence.originVersionId,
-          descriptors: evidence.descriptors,
-          assessments: evidence.assessments,
-          ...(acceptanceRecords.length === 0
-            ? {}
-            : {
-                acceptanceRecords: acceptanceRecords.map((entry) => ({
-                  record: entry.record,
-                  lifecycleState: entry.lifecycleState,
-                })),
-                reviewContextScope: localAcceptance?.contextScope ?? REVIEW_CONTEXT_SCOPE,
-                localAcceptance,
-              }),
-        },
-        REPO_ROOT,
-        {
-          ...(uiaRoot === undefined ? {} : { uiaRoot }),
-          // With an unreadable registry the list is empty on purpose: no assessor may
-          // vouch, so no claim can be established and the proof cannot pass.
-          trustedAssessors: assessorRegistry === null ? [] : trustedAssessorIds(assessorRegistry),
-        } satisfies UiaAdapterConfig,
-      );
+  const uiaOutcome: UiaProofOutcome =
+    targetDefinitionEstablished === false
+      ? {
+          identity: makeCheck({
+            check: "identity",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              "Not evaluated: no unambiguous target definition was established, so no proof was run.",
+            ],
+          }),
+          provenance: makeCheck({
+            check: "provenance",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              "Not evaluated: no unambiguous target definition was established, so no proof was run.",
+            ],
+          }),
+        }
+      : await evaluateUiaProof(
+          {
+            // Audit F-01: the binding under evaluation is the RESOLVED entry's —
+            // on the runtime path, the runtime entry's, never the static registry's.
+            binding: resolvedTarget
+              ? {
+                  participantId: resolvedTarget.participantId,
+                  identityVersionId: resolvedTarget.identityVersionId,
+                }
+              : evidence.binding,
+            // The snapshot was checked against the registry entry's originVersionId
+            // above; equal by construction here. The registry entry is authoritative,
+            // so the value handed to the proof is the one the registry declares.
+            originVersionId: resolvedTarget?.originVersionId ?? evidence.originVersionId,
+            descriptors: evidence.descriptors,
+            assessments: evidence.assessments,
+            ...(acceptanceRecords.length === 0
+              ? {}
+              : {
+                  acceptanceRecords: acceptanceRecords.map((entry) => ({
+                    record: entry.record,
+                    lifecycleState: entry.lifecycleState,
+                  })),
+                  reviewContextScope: localAcceptance?.contextScope ?? REVIEW_CONTEXT_SCOPE,
+                  localAcceptance,
+                }),
+          },
+          REPO_ROOT,
+          {
+            ...(uiaRoot === undefined ? {} : { uiaRoot }),
+            // With an unreadable registry the list is empty on purpose: no assessor may
+            // vouch, so no claim can be established and the proof cannot pass.
+            trustedAssessors: assessorRegistry === null ? [] : trustedAssessorIds(assessorRegistry),
+          } satisfies UiaAdapterConfig,
+        );
   checks.push(uiaOutcome.identity, uiaOutcome.provenance);
 
   // R4 (optional): fixture-backed Wellknown discovery/observation context.
