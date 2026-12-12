@@ -66,6 +66,15 @@ const TARGET_REGISTRY: readonly TargetEntry[] = [
     wellknownHandle: "@demo/analysis-agent",
   },
   {
+    targetRef: "target:demo.analysis-agent-partial",
+    participantId: "participant:demo.analysis-agent",
+    identityVersionId: "idv:demo.analysis-agent@1",
+    originVersionId: "idv:demo.analysis-agent@origin",
+    evidenceFixturePath: "fixtures/targets/demo-analysis-agent-partial.json",
+    description: "Same target with partially verified claims (needs_review, human-review-upgradable).",
+    wellknownHandle: "@demo/analysis-agent",
+  },
+  {
     targetRef: "target:demo.mismatched-agent",
     participantId: "participant:demo.other-agent",
     identityVersionId: "idv:demo.other-agent@1",
@@ -75,7 +84,7 @@ const TARGET_REGISTRY: readonly TargetEntry[] = [
   },
 ];
 
-const POLICY_REGISTRY: readonly PolicyProfileEntry[] = [{ policyProfile: "demo.strict", revision: "v0" }];
+const POLICY_REGISTRY: readonly PolicyProfileEntry[] = [{ policyProfile: "demo.strict", revision: "v0.1" }];
 
 export class RegistryResolutionError extends Error {
   constructor(

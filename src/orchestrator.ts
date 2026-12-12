@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { runContractCheck } from "./adapters/cbAdapter.js";
-import { evaluateUiaProof } from "./adapters/uiaAdapter.js";
+import { defaultUiaRoot, evaluateUiaProof, loadUia, type UiaAdapterConfig } from "./adapters/uiaAdapter.js";
 import {
   evaluateWellknownObservation,
   type WellknownEvaluationInput,
@@ -28,6 +28,7 @@ import {
   resolveTaskRef,
   TRUSTED_ASSESSOR,
 } from "./registry.js";
+import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } from "./reviews.js";
 import type { Decision, EvidenceCheck } from "./types.js";
 
 export interface DelegationRequest {
@@ -75,6 +76,8 @@ export interface OrchestratorConfig {
   readonly uiaRoot?: string;
   /** Overrides the fixture bundle path for Wellknown observations. */
   readonly wellknownFixturePath?: string;
+  /** Path to an append-only JSONL operator review store (human review loop). */
+  readonly reviewStorePath?: string;
   /** Wall-clock now in ms; injectable for deterministic tests. */
   readonly now?: number;
 }
@@ -165,7 +168,7 @@ export async function evaluateDelegation(
   config: OrchestratorConfig = {},
 ): Promise<DelegationDecision> {
   const evaluatedAt = new Date(config.now ?? Date.now()).toISOString();
-  const errors: string[] = [];
+  const _errors: string[] = [];
 
   let task;
   let target;
@@ -213,6 +216,32 @@ export async function evaluateDelegation(
   };
   const uiaRoot =
     config.uiaRoot ?? (await import("./adapters/uiaAdapter.js")).defaultUiaRoot(REPO_ROOT) ?? undefined;
+  // Human review loop (Issue #18): recorded operator verdicts on this target
+  // are passed as UIA LocalAcceptanceRecords. They may satisfy an
+  // *insufficient* provenance rule; they never override failed/error checks.
+  let acceptanceRecords: StoredAcceptanceRecord[] = [];
+  if (config.reviewStorePath !== undefined && target !== undefined) {
+    try {
+      const store = new FileReviewStore(config.reviewStorePath);
+      acceptanceRecords = store
+        .list()
+        .filter(
+          (entry) =>
+            String((entry.record as Record<string, unknown>).subject_version_id) === target.identityVersionId,
+        );
+    } catch (error) {
+      checks.push(
+        (await import("./evidence.js")).makeCheck({
+          check: "provenance",
+          status: "error",
+          source: "operator-review",
+          diagnostics: [
+            `Review store could not be read (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
+          ],
+        }),
+      );
+    }
+  }
   const uiaOutcome = await evaluateUiaProof(
     {
       binding: target
@@ -221,9 +250,18 @@ export async function evaluateDelegation(
       originVersionId: evidence.originVersionId,
       descriptors: evidence.descriptors,
       assessments: evidence.assessments,
+      ...(acceptanceRecords.length === 0
+        ? {}
+        : {
+            acceptanceRecords: acceptanceRecords.map((entry) => ({
+              record: entry.record,
+              lifecycleState: entry.lifecycleState,
+            })),
+            reviewContextScope: REVIEW_CONTEXT_SCOPE,
+          }),
     },
     REPO_ROOT,
-    uiaRoot === undefined ? {} : { uiaRoot },
+    uiaRoot === undefined ? {} : ({ uiaRoot } satisfies UiaAdapterConfig),
   );
   checks.push(uiaOutcome.identity, uiaOutcome.provenance);
 
@@ -264,4 +302,4 @@ export async function evaluateDelegation(
   };
 }
 
-export { REPO_ROOT as ORCHESTRATOR_REPO_ROOT };
+export { defaultUiaRoot, loadUia, REPO_ROOT as ORCHESTRATOR_REPO_ROOT };

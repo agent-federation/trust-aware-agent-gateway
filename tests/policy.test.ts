@@ -329,7 +329,7 @@ describe("local registries", () => {
     expect(resolveTargetRef("target:demo.analysis-agent").identityVersionId).toBe(
       "idv:demo.analysis-agent@1",
     );
-    expect(resolvePolicyProfile("demo.strict").revision).toBe("v0");
+    expect(resolvePolicyProfile("demo.strict").revision).toBe("v0.1");
   });
 
   test("unknown refs fail closed with a typed error", () => {

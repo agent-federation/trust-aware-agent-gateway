@@ -26,7 +26,7 @@ import type { EvidenceCheck } from "../types.js";
 export const UIA_SOURCE = "uia-refimpl";
 
 /** Minimal runtime surface of the UIA library used by this adapter. */
-interface UiaModule {
+export interface UiaModule {
   validateIdentityVersionDescriptor(value: unknown): UiaResult;
   validateContinuityAssessment(value: unknown): UiaResult;
   buildLineageGraph(registry: UiaRegistry): UiaGraph;
@@ -58,6 +58,21 @@ interface UiaModule {
       readonly trust: Readonly<Record<string, never>>;
     },
   ): UiaBindingResult;
+  isAcceptable(
+    record: unknown,
+    state: string,
+    query: {
+      readonly accepting_domain: string;
+      readonly context_scope: string;
+      readonly subject_version_id: string;
+    },
+    ctx: {
+      readonly basis: string;
+      readonly declared: Readonly<Record<string, never>>;
+      readonly trust: Readonly<Record<string, never>>;
+    },
+    policy?: { readonly isApplicable: (input: unknown) => boolean },
+  ): UiaResult;
 }
 
 interface UiaResult {
@@ -145,6 +160,15 @@ export interface UiaProofRequest {
   readonly descriptors: readonly unknown[];
   /** Untrusted presented assessment records (JSON fixtures). */
   readonly assessments: readonly unknown[];
+  /**
+   * Operator-recorded UIA LocalAcceptanceRecords (human review loop, Issue
+   * #18). May satisfy an *insufficient* provenance rule when grounding
+   * assessments are present; never overrides a demonstrable violation
+   * (`failed`) or a tooling `error`.
+   */
+  readonly acceptanceRecords?: readonly { readonly record: unknown; readonly lifecycleState: string }[];
+  /** The local context scope the acceptance records must match. */
+  readonly reviewContextScope?: string;
 }
 
 export interface UiaProofOutcome {
@@ -304,107 +328,65 @@ export async function evaluateUiaProof(
     { basis: "published_at", declared: {}, trust: {} },
   );
 
-  if (bindingResult.eligible === true) {
-    return {
-      identity: makeCheck({
-        ...baseIdentity,
-        status: "ok",
-        diagnostics: [],
-        evidenceRefs: identityRefs,
-      }),
-      provenance: makeCheck({
-        check: "provenance",
-        status: "ok",
-        source: UIA_SOURCE,
-        diagnostics: graphFacts,
-        evidenceRefs: [
-          ...assessments.map((_, index) => `assessment:${index}`),
-          `origin:${request.originVersionId}`,
-        ],
-      }),
-    };
-  }
-  if ("kind" in bindingResult && bindingResult.kind === "MECHANISM") {
-    return {
-      identity: makeCheck({
-        ...baseIdentity,
-        status: "ok",
-        diagnostics: [],
-        evidenceRefs: identityRefs,
-      }),
-      provenance: makeCheck({
-        check: "provenance",
-        status: "error",
-        source: UIA_SOURCE,
-        diagnostics: [`UIA mechanism failure: ${bindingResult.error.message}`, ...graphFacts],
-        evidenceRefs: ["binding-evaluation"],
-      }),
-    };
-  }
-  if ("kind" in bindingResult && bindingResult.kind === "CONTESTED") {
-    // Unreachable in v0 (no conflictPredicate); kept fail-closed for future profiles.
-    return {
-      identity: makeCheck({
-        ...baseIdentity,
-        status: "ok",
-        diagnostics: [],
-        evidenceRefs: identityRefs,
-      }),
-      provenance: makeCheck({
-        check: "provenance",
-        status: "insufficient",
-        source: UIA_SOURCE,
-        diagnostics: ["Assessments contested under an explicitly configured conflict rule.", ...graphFacts],
-        evidenceRefs: ["binding-evaluation"],
-      }),
-    };
-  }
-  if ("code" in bindingResult && bindingResult.code === "CYCLE_DETECTED") {
-    return {
-      identity: makeCheck({
-        ...baseIdentity,
-        status: "ok",
-        diagnostics: [],
-        evidenceRefs: identityRefs,
-      }),
-      provenance: makeCheck({
-        check: "provenance",
-        status: "failed",
-        source: UIA_SOURCE,
-        diagnostics: ["CYCLE_DETECTED breaks the required lineage proof.", ...graphFacts],
-        evidenceRefs: ["binding-evaluation"],
-      }),
-    };
-  }
-  if (
-    "code" in bindingResult &&
-    (bindingResult.code === "ERR_NO_TRAVERSAL_PATH" ||
-      bindingResult.code === "ERR_AUTHORITY_BINDING_MISMATCH")
-  ) {
-    return {
-      identity: makeCheck({
-        ...baseIdentity,
-        status: "ok",
-        diagnostics: [],
-        evidenceRefs: identityRefs,
-      }),
-      provenance: makeCheck({
-        check: "provenance",
-        status: "insufficient",
-        source: UIA_SOURCE,
-        diagnostics: [`Required proof cannot be established: ${bindingResult.code}`, ...graphFacts],
-        evidenceRefs: ["binding-evaluation"],
-      }),
-    };
-  }
-  return {
-    identity: makeCheck({
+  const identityOk = (): EvidenceCheck =>
+    makeCheck({
       ...baseIdentity,
       status: "ok",
       diagnostics: [],
       evidenceRefs: identityRefs,
-    }),
-    provenance: makeCheck({
+    });
+
+  let provenance: EvidenceCheck;
+  if (bindingResult.eligible === true) {
+    provenance = makeCheck({
+      check: "provenance",
+      status: "ok",
+      source: UIA_SOURCE,
+      diagnostics: graphFacts,
+      evidenceRefs: [
+        ...assessments.map((_, index) => `assessment:${index}`),
+        `origin:${request.originVersionId}`,
+      ],
+    });
+  } else if ("kind" in bindingResult && bindingResult.kind === "MECHANISM") {
+    provenance = makeCheck({
+      check: "provenance",
+      status: "error",
+      source: UIA_SOURCE,
+      diagnostics: [`UIA mechanism failure: ${bindingResult.error.message}`, ...graphFacts],
+      evidenceRefs: ["binding-evaluation"],
+    });
+  } else if ("kind" in bindingResult && bindingResult.kind === "CONTESTED") {
+    // Unreachable in v0 (no conflictPredicate); kept fail-closed for future profiles.
+    provenance = makeCheck({
+      check: "provenance",
+      status: "insufficient",
+      source: UIA_SOURCE,
+      diagnostics: ["Assessments contested under an explicitly configured conflict rule.", ...graphFacts],
+      evidenceRefs: ["binding-evaluation"],
+    });
+  } else if ("code" in bindingResult && bindingResult.code === "CYCLE_DETECTED") {
+    provenance = makeCheck({
+      check: "provenance",
+      status: "failed",
+      source: UIA_SOURCE,
+      diagnostics: ["CYCLE_DETECTED breaks the required lineage proof.", ...graphFacts],
+      evidenceRefs: ["binding-evaluation"],
+    });
+  } else if (
+    "code" in bindingResult &&
+    (bindingResult.code === "ERR_NO_TRAVERSAL_PATH" ||
+      bindingResult.code === "ERR_AUTHORITY_BINDING_MISMATCH")
+  ) {
+    provenance = makeCheck({
+      check: "provenance",
+      status: "insufficient",
+      source: UIA_SOURCE,
+      diagnostics: [`Required proof cannot be established: ${bindingResult.code}`, ...graphFacts],
+      evidenceRefs: ["binding-evaluation"],
+    });
+  } else {
+    provenance = makeCheck({
       check: "provenance",
       status: "insufficient",
       source: UIA_SOURCE,
@@ -413,6 +395,88 @@ export async function evaluateUiaProof(
         ...graphFacts,
       ],
       evidenceRefs: ["binding-evaluation"],
-    }),
-  };
+    });
+  }
+
+  // Human review loop (Issue #18): an applicable operator acceptance record
+  // may satisfy an *insufficient* provenance rule — never a demonstrable
+  // violation (`failed`) or a tooling `error`. Grounding assessments must be
+  // present among the validated assessment records; applicability comes from
+  // the real UIA isAcceptable under an explicit gateway policy.
+  if (provenance.status === "insufficient" && (request.acceptanceRecords?.length ?? 0) > 0) {
+    const assessmentIds = new Set(
+      assessments.map((assessment) => String((assessment as Record<string, unknown>).assessment_id)),
+    );
+    const scope = request.reviewContextScope ?? "delegation:evaluate_delegation:v0";
+    const upgradeNotes: string[] = [];
+    for (const entry of request.acceptanceRecords ?? []) {
+      const record = entry.record as Record<string, unknown> | null;
+      if (record === null || typeof record !== "object") continue;
+      // Gateway-side grounding check: every grounding assessment id must be a
+      // validated assessment record in this evaluation.
+      const grounding = Array.isArray(record.grounding_assessments)
+        ? (record.grounding_assessments as unknown[]).map(String)
+        : [];
+      const grounded = grounding.length > 0 && grounding.every((id) => assessmentIds.has(id));
+      if (!grounded) {
+        upgradeNotes.push(
+          `Acceptance ${String(record.acceptance_id)} ignored: grounding assessments are not present in this evaluation.`,
+        );
+        continue;
+      }
+      // Explicit gateway-local applicability policy: an ACTIVE operator record
+      // is applicable while its lifecycle state is ACTIVE; revocation is a
+      // separate lifecycle event handled by the state below.
+      const applicability = uia.isAcceptable(
+        record,
+        entry.lifecycleState,
+        {
+          accepting_domain: String(record.accepting_domain),
+          context_scope: scope,
+          subject_version_id: request.binding.identityVersionId,
+        },
+        { basis: "published_at", declared: {}, trust: {} },
+        { isApplicable: () => entry.lifecycleState === "ACTIVE" },
+      );
+      if (!applicability.ok) {
+        upgradeNotes.push(
+          `Acceptance ${String(record.acceptance_id)} could not be evaluated: ${applicability.error?.message ?? "unknown"}`,
+        );
+        continue;
+      }
+      const result = applicability.value as { status: string; reason?: string };
+      if (result.status === "APPLICABLE") {
+        provenance = makeCheck({
+          check: "provenance",
+          status: "ok",
+          source: UIA_SOURCE,
+          diagnostics: [
+            `Provenance satisfied by applicable operator acceptance record ${String(record.acceptance_id)} (source: operator-review, policy ${String(record.policy_rule_ref)}).`,
+            "Operator acceptance supplements missing assessment evidence; it never overrides a demonstrable violation.",
+            ...graphFacts,
+          ],
+          evidenceRefs: [
+            `acceptance:${String(record.acceptance_id)}`,
+            "operator-review",
+            "binding-evaluation",
+          ],
+        });
+        break;
+      }
+      upgradeNotes.push(
+        `Acceptance ${String(record.acceptance_id)} is ${result.status}${result.reason === undefined ? "" : ` (${result.reason})`}; it is not positive evidence.`,
+      );
+    }
+    if (provenance.status !== "ok" && upgradeNotes.length > 0) {
+      provenance = makeCheck({
+        check: provenance.check,
+        status: provenance.status,
+        source: provenance.source,
+        diagnostics: [...provenance.diagnostics, ...upgradeNotes],
+        evidenceRefs: provenance.evidenceRefs,
+      });
+    }
+  }
+
+  return { identity: identityOk(), provenance };
 }
