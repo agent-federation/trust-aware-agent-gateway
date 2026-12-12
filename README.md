@@ -124,7 +124,7 @@ says `error` instead of a startup that says why.
 | Route | What it does |
 |---|---|
 | `GET /` | the page (`public/`) |
-| `POST /api/evaluate` | `{taskRef, targetRef, invocations, policyProfile, includeWellknownObservation?}` → the full `evaluateDelegation` result. Unknown fields are rejected (no path, shell or config input over HTTP); the body is capped; the evaluation is time-boxed; a crash is `503`, never an accept. Unknown registry IDs are forwarded so they become the same `needs_review` + `resolutionErrors` the orchestrator produces everywhere else. |
+| `POST /api/evaluate` | `{taskRef, targetRef, invocations, policyProfile, includeWellknownObservation?}` → the full `evaluateDelegation` result. Unknown fields are rejected (no path, shell or config input over HTTP); the body is capped; the evaluation is time-boxed; a crash is `503`, never an accept. Unknown registry IDs are forwarded so they become the same `needs_review` + `resolutionErrors` the orchestrator produces everywhere else. **At most 4 evaluations run at once** (each spawns a real CB process and a temp workspace); a request over that is refused with `429` + `Retry-After` before it starts anything. |
 | `GET /api/audit?limit=N` | the last N ledger records (newest first) + the recomputed `chain VERIFIED/BROKEN` verdict |
 | `GET /api/scenarios` | the three button definitions and the local registry IDs |
 | `GET /.well-known/agent-card.json` | the agent card |
@@ -132,6 +132,16 @@ says `error` instead of a startup that says why.
 
 Cross-origin API calls are refused (same-origin only), the page ships with a
 `default-src 'none'` content security policy, and responses are `no-store`.
+
+**What reaches the ledger, and when.** The evaluator is never handed a ledger:
+the server appends a decision itself, after the decision has been computed and
+proven returnable and immediately before it is sent. So a request that times
+out, crashes or overflows leaves no record, a late completion cannot append
+one, and a refused (`429`) request never starts an evaluation at all. If the
+append itself fails the request answers `503 persistence_failed` rather than
+report a decision nobody can find later. This holds for **every** outcome,
+including a `needs_review` produced by an unknown registry reference — that is
+a decision too, and it is audited like any other.
 
 ### Deploy it (Docker)
 

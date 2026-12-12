@@ -36,6 +36,17 @@ export const MAX_INVOCATION_ID_LENGTH = 64;
 export const MAX_INVOCATION_KIND_LENGTH = 64;
 /** One evaluation runs a real CB build; it is time-boxed rather than trusted to return. */
 export const EVALUATION_TIMEOUT_MS = 45_000;
+/**
+ * Hard ceiling on evaluations running at once. Every evaluation spawns a real
+ * Contract Builder process and copies a workspace, so this is a resource limit,
+ * not a cosmetic counter: a request over it is refused that never starts
+ * anything. The default is deliberately small — the demo is single-tenant from
+ * a judge's point of view, and a real CB run costs hundreds of milliseconds of
+ * CPU and a process slot.
+ */
+export const MAX_CONCURRENT_EVALUATIONS = 4;
+/** How long a refused request is told to wait, for the Retry-After header. */
+export const BUSY_RETRY_AFTER_SECONDS = 5;
 /** Serialised results are small; anything larger is a bug, not a payload. */
 export const MAX_RESULT_BYTES = 512 * 1024;
 export const DEFAULT_AUDIT_TAIL = 20;
@@ -113,6 +124,8 @@ export interface DemoServerOptions {
   readonly uiaRoot?: string;
   readonly now?: number;
   readonly evaluationTimeoutMs?: number;
+  /** Maximum evaluations running at once; requests over it get 429. */
+  readonly maxConcurrentEvaluations?: number;
   readonly checkoutCacheDir?: string;
 }
 
@@ -188,8 +201,9 @@ export function failure(
   code: string,
   message: string,
   details: Record<string, unknown> = {},
+  headers: Record<string, string> = {},
 ): HttpResult {
-  return json(status, { error: { code, message, ...details } });
+  return json(status, { error: { code, message, ...details } }, headers);
 }
 
 /**
@@ -369,10 +383,21 @@ export function readAuditView(ledgerPath: string, tail: number): AuditView {
 }
 
 export interface DemoServerDeps {
+  /**
+   * Evaluates one request. Must not persist: the server appends the returned
+   * decision to the ledger itself, so a decision that never reaches the client
+   * never reaches the ledger either.
+   */
   readonly evaluate?: (
     request: DelegationRequest,
-    config: { now: number; auditLedgerPath: string; cbRepoRoot: string; uiaRoot: string },
+    config: { now: number; cbRepoRoot: string; uiaRoot: string },
   ) => Promise<DelegationDecision>;
+  /**
+   * Persists one decision the server is about to return. Injectable so tests can
+   * prove that persistence happens exactly once, and only for returned
+   * decisions. Defaults to appending through a FileAuditLedger.
+   */
+  readonly persist?: (decision: DelegationDecision, ledgerPath: string) => void;
   readonly auditView?: (ledgerPath: string, tail: number) => AuditView;
 }
 
@@ -439,9 +464,55 @@ export function createHandler(
   const evaluate = deps.evaluate ?? evaluateDelegation;
   const auditView = deps.auditView ?? readAuditView;
   const timeoutMs = options.evaluationTimeoutMs ?? EVALUATION_TIMEOUT_MS;
-  // In-flight evaluations are counted so the page can say when the single CB
-  // workspace slot is busy instead of timing out silently.
+  const maxConcurrent = Math.max(1, options.maxConcurrentEvaluations ?? MAX_CONCURRENT_EVALUATIONS);
+  const persist =
+    deps.persist ??
+    ((decision: DelegationDecision, target: string): void => {
+      new FileAuditLedger(target).append(decision);
+    });
+
+  // Admission control: `inFlight` counts evaluations that have a lock, and the
+  // lock is held for the whole evaluation including its cleanup — so the limit
+  // caps real resource consumption (child processes, temp workspaces, CPU), not
+  // just a number shown on the page.
   let inFlight = 0;
+  const withSlot = async <T>(work: () => Promise<T>): Promise<T | null> => {
+    if (inFlight >= maxConcurrent) {
+      return null;
+    }
+    inFlight += 1;
+    try {
+      return await work();
+    } finally {
+      inFlight -= 1;
+    }
+  };
+
+  /** Time-boxes an evaluation. The slot is released only by this promise. */
+  const deadline = (work: () => Promise<DelegationDecision>): Promise<DelegationDecision> =>
+    new Promise<DelegationDecision>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error("evaluation exceeded the demo budget"));
+      }, timeoutMs);
+      timer.unref?.();
+      work().then(
+        (decision) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(decision);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
 
   const toResponse = (result: HttpResult): Response =>
     new Response(result.body, { status: result.status, headers: result.headers });
@@ -472,37 +543,78 @@ export function createHandler(
       );
     }
 
-    inFlight += 1;
-    try {
-      const decision = await Promise.race([
-        evaluate(validated.request, {
-          now: options.now ?? DEMO_NOW,
-          auditLedgerPath: ledgerPath,
-          cbRepoRoot: options.cbRepoRoot,
-          uiaRoot: options.uiaRoot,
-        }),
-        new Promise<never>((_resolve, reject) => {
-          setTimeout(() => {
-            reject(new Error("evaluation exceeded the demo budget"));
-          }, timeoutMs).unref?.();
-        }),
-      ]);
+    const outcome = await withSlot(async () => {
+      let decision: DelegationDecision;
+      try {
+        // Persistence is deliberately NOT passed to the evaluator. The decision
+        // is appended below, after it has been rendered and proven returnable,
+        // so a request that times out, crashes or overflows cannot leave a
+        // record behind, and a late completion can never append anything.
+        decision = await deadline(() =>
+          evaluate(validated.request, {
+            now: options.now ?? DEMO_NOW,
+            cbRepoRoot: options.cbRepoRoot,
+            uiaRoot: options.uiaRoot,
+          }),
+        );
+      } catch (error) {
+        // A crashed or timed-out evaluation is reported as an unestablishable
+        // result, never as an accept.
+        return {
+          kind: "failed" as const,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
       const bodyJson = JSON.stringify({ decision });
       if (bodyJson.length > MAX_RESULT_BYTES) {
-        return toResponse(failure(500, "result_too_large", "Decision document exceeds the demo budget."));
+        return { kind: "too_large" as const };
       }
-      return toResponse({ status: 200, body: bodyJson, headers: JSON_HEADERS });
-    } catch (error) {
-      // A crashed evaluation is reported as an unestablishable result, never as
-      // an accept: the page shows it in the same amber "needs review" family.
+      // From here the response is built; the only remaining failure would be
+      // writing the ledger, which must not lose the decision silently: if the
+      // append throws, the request fails closed instead of lying.
+      try {
+        persist(decision, ledgerPath);
+      } catch (error) {
+        return {
+          kind: "persist_failed" as const,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      return { kind: "ok" as const, body: bodyJson };
+    });
+
+    if (outcome === null) {
       return toResponse(
-        failure(503, "evaluation_failed", error instanceof Error ? error.message : String(error), {
-          note: "No decision was reached and nothing was appended to the audit ledger.",
+        failure(
+          429,
+          "too_many_requests",
+          `At most ${String(maxConcurrent)} evaluations run at once; retry shortly.`,
+          {
+            limit: maxConcurrent,
+            in_flight: inFlight,
+          },
+          { "retry-after": String(BUSY_RETRY_AFTER_SECONDS) },
+        ),
+      );
+    }
+    if (outcome.kind === "ok") {
+      return toResponse({ status: 200, body: outcome.body, headers: JSON_HEADERS });
+    }
+    if (outcome.kind === "too_large") {
+      return toResponse(failure(500, "result_too_large", "Decision document exceeds the demo budget."));
+    }
+    if (outcome.kind === "persist_failed") {
+      return toResponse(
+        failure(503, "persistence_failed", outcome.message, {
+          note: "The decision was computed but could not be recorded, so it is not reported as one.",
         }),
       );
-    } finally {
-      inFlight -= 1;
     }
+    return toResponse(
+      failure(503, "evaluation_failed", outcome.message, {
+        note: "No decision was reached and nothing was appended to the audit ledger.",
+      }),
+    );
   }
 
   async function handle(request: Request): Promise<Response> {

@@ -96,6 +96,23 @@ Two things that cost an hour the first time and are worth knowing:
    previous config. Rewrite the file through the same inode
    (`cat new > /opt/caddy/Caddyfile`) and then `caddy reload`.
 
+## Resource limits and the ledger contract
+
+- **Concurrency:** at most `MAX_CONCURRENT_EVALUATIONS` (4) evaluations run at
+  once. The slot covers the whole evaluation including cleanup, so the limit
+  caps real child processes and temp workspaces, not a counter. Over the limit
+  the server answers `429` with `Retry-After` and starts nothing.
+- **Persistence:** the server appends a decision to the ledger itself, after
+  the evaluation succeeded and the response was proven returnable, immediately
+  before sending it. The evaluator never receives a ledger path. A timed-out
+  or failed request writes nothing, and a late completion cannot write
+  anything; a refused `429` never evaluates. A ledger write failure answers
+  `503 persistence_failed` instead of returning a decision that is not in the
+  ledger.
+- This applies to every completed decision, including a `needs_review` caused
+  by an unknown registry reference (`resolutionErrors` are recorded on the
+  record).
+
 ## Health and checks
 
 ```bash

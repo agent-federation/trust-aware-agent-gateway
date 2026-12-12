@@ -185,14 +185,16 @@ export async function evaluateDelegation(
     target = resolveTargetRef(request.targetRef);
     policyProfile = resolvePolicyProfile(request.policyProfile);
   } catch (error) {
-    if (error instanceof RegistryResolutionError) {
-      return needsReviewResolution(request, [error.message], evaluatedAt);
-    }
-    return needsReviewResolution(
-      request,
-      [error instanceof Error ? error.message : String(error)],
-      evaluatedAt,
-    );
+    // A resolution failure is still a completed decision, so it follows the
+    // same audit contract as every other outcome: an operator reading the
+    // ledger must see the unknown reference that was refused.
+    const resolutionError =
+      error instanceof RegistryResolutionError
+        ? error.message
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    return persistDecision(needsReviewResolution(request, [resolutionError], evaluatedAt), config);
   }
 
   void policyProfile; // demo.strict v0 is the only registered profile; checked above.
@@ -307,12 +309,21 @@ export async function evaluateDelegation(
     limitations: [...policy.limitations],
     reproducibility: reproducibilityMetadata(),
   };
+  return persistDecision(result, config);
+}
+
+/**
+ * The one place a decision reaches the ledger. Every completed decision goes
+ * through it, including a registry-resolution failure, so "the ledger records
+ * every decision the gateway returned" holds for all outcomes.
+ */
+function persistDecision(decision: DelegationDecision, config: OrchestratorConfig): DelegationDecision {
   if (config.auditLedger !== undefined) {
-    config.auditLedger.append(result);
+    config.auditLedger.append(decision);
   } else if (config.auditLedgerPath !== undefined) {
-    new FileAuditLedger(config.auditLedgerPath).append(result);
+    new FileAuditLedger(config.auditLedgerPath).append(decision);
   }
-  return result;
+  return decision;
 }
 
 export { defaultUiaRoot, loadUia, REPO_ROOT as ORCHESTRATOR_REPO_ROOT };

@@ -30,6 +30,7 @@ import {
   resolveAdapterRoots,
 } from "../src/demoServer.js";
 import type { DelegationDecision, DelegationRequest } from "../src/orchestrator.js";
+import { evaluateDelegation } from "../src/orchestrator.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const TMP = mkdtempSync(path.join(tmpdir(), "tagw-demo-server-"));
@@ -54,7 +55,7 @@ const OPTIONS: DemoServerOptions & { cbRepoRoot: string; uiaRoot: string } = {
   auditLedgerPath: "", // replaced per test
 };
 
-function handlerWith(overrides: Partial<typeof OPTIONS> = {}, deps = {}) {
+function handlerWith(overrides: Partial<typeof OPTIONS> = {}, deps: DemoServerDeps = {}) {
   const options = { ...OPTIONS, auditLedgerPath: tempLedgerPath(), ...overrides };
   return { handler: createHandler(options, deps), options };
 }
@@ -276,10 +277,13 @@ describe("demo server: POST /api/evaluate transport", () => {
       },
     );
     await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    // Persistence is not passed to the evaluator: the server appends the
+    // decision itself, after it has proven the decision returnable (finding F-02).
+    expect("auditLedgerPath" in (capture.value ?? {})).toBe(false);
     expect(capture.value?.now).toBe(DEMO_NOW);
     expect(capture.value?.cbRepoRoot).toBe(OPTIONS.cbRepoRoot);
     expect(capture.value?.uiaRoot).toBe(OPTIONS.uiaRoot);
-    expect(capture.value?.auditLedgerPath).toBe(options.auditLedgerPath);
+    expect(options.auditLedgerPath).toBeString();
   });
 
   test("refuses bodies over the cap without reading them all", async () => {
@@ -516,5 +520,260 @@ describe("hosted demo: published links", () => {
     expect(card.url).not.toContain("github.com");
     const host = new URL(card.url).host;
     expect(readme).toContain(host);
+  });
+});
+
+// ---- audit follow-up: F-01, F-02, F-03 ------------------------------------
+
+describe("demo server: F-01 concurrent evaluation bound", () => {
+  /**
+   * An evaluator that blocks until the test releases it, tracking how many ran
+   * at once. Releases are queued: with more than one evaluation in flight a
+   * single `release` slot would drop one of the waiters and hang the test.
+   */
+  function controlledEvaluator() {
+    const waiters: (() => void)[] = [];
+    const gate = { concurrent: 0, started: 0, maxSeen: 0 };
+    const evaluate = async (): Promise<DelegationDecision> => {
+      gate.started += 1;
+      gate.concurrent += 1;
+      gate.maxSeen = Math.max(gate.maxSeen, gate.concurrent);
+      try {
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+        return stubDecision();
+      } finally {
+        gate.concurrent -= 1;
+      }
+    };
+    /** Releases every waiting evaluation and returns how many were waiting. */
+    const releaseAll = (): number => {
+      const pending = waiters.splice(0, waiters.length);
+      for (const resolve of pending) resolve();
+      return pending.length;
+    };
+    return { gate, evaluate, releaseAll };
+  }
+
+  test("a request over the limit is refused with 429 + Retry-After and never starts work", async () => {
+    const { gate, evaluate, releaseAll } = controlledEvaluator();
+    const { handler } = handlerWith({ maxConcurrentEvaluations: 1 }, { evaluate });
+
+    const first = handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    // Let the first request take its slot.
+    await Bun.sleep(5);
+
+    const refused = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("retry-after")).toBeString();
+    const body = (await refused.json()) as { error: { code: string; limit: number; in_flight: number } };
+    expect(body.error.code).toBe("too_many_requests");
+    expect(body.error.limit).toBe(1);
+    expect(body.error.in_flight).toBe(1);
+    // The refused request started no evaluation: the resource limit, not a counter.
+    expect(gate.started).toBe(1);
+
+    releaseAll();
+    expect((await first).status).toBe(200);
+    // With the slot free again, the next request is served.
+    const after = handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    await Bun.sleep(5);
+    releaseAll();
+    expect((await after).status).toBe(200);
+    expect(gate.maxSeen).toBe(1);
+  });
+
+  test("the bound holds under a burst: no more than N evaluations ever run together", async () => {
+    const { gate, evaluate, releaseAll } = controlledEvaluator();
+    const { handler } = handlerWith({ maxConcurrentEvaluations: 2 }, { evaluate });
+    const requests = Array.from({ length: 6 }, () => handler(evaluateBody(DEMO_SCENARIOS[0].request)));
+    await Bun.sleep(10);
+    expect(gate.started).toBe(2);
+    // Release the two that hold slots; the refused requests never reach the
+    // evaluator, so exactly two evaluations ever start.
+    expect(releaseAll()).toBe(2);
+    const statuses = (await Promise.all(requests)).map((response) => response.status);
+    expect(statuses.filter((status) => status === 200)).toHaveLength(2);
+    expect(statuses.filter((status) => status === 429)).toHaveLength(4);
+    expect(gate.maxSeen).toBeLessThanOrEqual(2);
+    // A 429 is a refusal, never a decision: nothing was persisted for it.
+    expect(readAuditView(tempLedgerPath(), 5).records).toBe(0);
+  });
+
+  test("the slot is released even when the evaluation throws", async () => {
+    let calls = 0;
+    const { handler } = handlerWith(
+      { maxConcurrentEvaluations: 1 },
+      {
+        evaluate: async () => {
+          calls += 1;
+          if (calls === 1) throw new Error("boom");
+          return stubDecision();
+        },
+      },
+    );
+    expect((await handler(evaluateBody(DEMO_SCENARIOS[0].request))).status).toBe(503);
+    expect((await handler(evaluateBody(DEMO_SCENARIOS[0].request))).status).toBe(200);
+    expect(calls).toBe(2);
+  });
+});
+
+describe("demo server: F-02 timeout and persistence semantics", () => {
+  test("an evaluation that completes after the HTTP timeout appends nothing", async () => {
+    // Assigned inside the evaluator, so TS would narrow a plain `let` to null.
+    const box: { release: (() => void) | null } = { release: null };
+    let completed = false;
+    const persisted: string[] = [];
+    const { handler, options } = handlerWith(
+      { evaluationTimeoutMs: 30 },
+      {
+        // Completes long after the server has answered 503.
+        evaluate: async () => {
+          await new Promise<void>((resolve) => {
+            box.release = resolve;
+          });
+          completed = true;
+          return stubDecision();
+        },
+        persist: (decision) => persisted.push(decision.decisionId),
+      },
+    );
+
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe("evaluation_failed");
+
+    // The late completion now happens; it must not reach the ledger.
+    box.release?.();
+    await Bun.sleep(20);
+    expect(completed).toBe(true);
+    expect(persisted).toHaveLength(0);
+    expect(readAuditView(options.auditLedgerPath, 5).records).toBe(0);
+  });
+
+  test("a returned decision is persisted exactly once, by the server", async () => {
+    const persisted: string[] = [];
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision(),
+        persist: (decision) => persisted.push(decision.decisionId),
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(200);
+    expect(persisted).toEqual([stubDecision().decisionId]);
+  });
+
+  test("the evaluator is never handed a ledger path it could write to", async () => {
+    let sawLedger = true;
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async (_request, config) => {
+          sawLedger = "auditLedgerPath" in config || "auditLedger" in config;
+          return stubDecision();
+        },
+      },
+    );
+    expect((await handler(evaluateBody(DEMO_SCENARIOS[0].request))).status).toBe(200);
+    expect(sawLedger).toBe(false);
+  });
+
+  test("a persistence failure fails the request closed instead of reporting an unrecorded decision", async () => {
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision(),
+        persist: () => {
+          throw new Error("disk full");
+        },
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("persistence_failed");
+    expect(body.error.message).toContain("disk full");
+  });
+
+  test("a decision that cannot be returned (too large) is not recorded either", async () => {
+    const persisted: string[] = [];
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision({ limitations: ["x".repeat(700_000)] }),
+        persist: (decision) => persisted.push(decision.decisionId),
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(500);
+    expect(persisted).toHaveLength(0);
+  });
+});
+
+describe("demo server: F-03 unresolved references reach the audit ledger", () => {
+  test("a resolution-failure decision appears in the ledger and the chain stays VERIFIED", async () => {
+    const ledgerPath = tempLedgerPath();
+    const handler = createHandler(
+      {
+        // Resolution fails before any adapter is consulted, so no CB/UIA
+        // checkout is needed for this path.
+        cbRepoRoot: "/pins/contract-builder",
+        uiaRoot: "/pins/uia",
+        auditLedgerPath: ledgerPath,
+      },
+      {},
+    );
+    const response = await handler(
+      evaluateBody({ ...DEMO_SCENARIOS[0].request, taskRef: "task:not.registered" }),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { decision: DelegationDecision };
+    // Still needs_review, not an error.
+    expect(body.decision.decision).toBe("needs_review");
+    expect(body.decision.resolutionErrors.join(" ")).toContain("task:not.registered");
+
+    const audit = (await (await handler(request("/api/audit"))).json()) as {
+      chain: string;
+      records: number;
+      records_shown: { decision: string; taskRef: string; decisionId: string }[];
+    };
+    expect(audit.chain).toBe("VERIFIED");
+    expect(audit.records).toBe(1);
+    expect(audit.records_shown[0]?.decision).toBe("needs_review");
+    expect(audit.records_shown[0]?.taskRef).toBe("task:not.registered");
+    expect(audit.records_shown[0]?.decisionId).toBe(body.decision.decisionId);
+
+    // A second unresolved reference chains onto the first: the ledger stays one
+    // append-only history across all outcomes.
+    const second = await handler(
+      evaluateBody({ ...DEMO_SCENARIOS[0].request, policyProfile: "demo.unknown-policy" }),
+    );
+    expect(second.status).toBe(200);
+    const after = (await (await handler(request("/api/audit"))).json()) as { chain: string; records: number };
+    expect(after.records).toBe(2);
+    expect(after.chain).toBe("VERIFIED");
+  });
+
+  test("orchestrator: an unresolved-reference decision is audited, with the same digest chain", async () => {
+    const ledgerPath = tempLedgerPath();
+    const decision = await evaluateDelegation(
+      {
+        taskRef: "task:nope",
+        targetRef: "target:demo.analysis-agent",
+        invocations: [],
+        policyProfile: "demo.strict",
+      },
+      { now: DEMO_NOW, auditLedgerPath: ledgerPath },
+    );
+    expect(decision.decision).toBe("needs_review");
+    expect(decision.policy).toBeNull();
+    const records = new FileAuditLedger(ledgerPath).list();
+    expect(records).toHaveLength(1);
+    expect(records[0]?.decision).toBe("needs_review");
+    expect(records[0]?.resolutionErrors[0]).toContain("Unknown task_ref");
+    expect(verifyChain(records).valid).toBe(true);
   });
 });
