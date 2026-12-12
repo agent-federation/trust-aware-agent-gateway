@@ -19,6 +19,7 @@ import {
   type WellknownFixtureSource,
   type WellknownObservationFixture,
 } from "./adapters/wellknownAdapter.js";
+import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -78,6 +79,10 @@ export interface OrchestratorConfig {
   readonly wellknownFixturePath?: string;
   /** Path to an append-only JSONL operator review store (human review loop). */
   readonly reviewStorePath?: string;
+  /** Path to an append-only JSONL audit ledger (Issue #17). */
+  readonly auditLedgerPath?: string;
+  /** Injectable ledger for tests; defaults to a FileAuditLedger when a path is given. */
+  readonly auditLedger?: AuditLedger;
   /** Wall-clock now in ms; injectable for deterministic tests. */
   readonly now?: number;
 }
@@ -285,7 +290,7 @@ export async function evaluateDelegation(
   }
 
   const policy = evaluatePolicy(checks);
-  return {
+  const result = {
     decision: policy.decision,
     decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt),
     evaluatedAt,
@@ -300,6 +305,12 @@ export async function evaluateDelegation(
     limitations: [...policy.limitations],
     reproducibility: reproducibilityMetadata(),
   };
+  if (config.auditLedger !== undefined) {
+    config.auditLedger.append(result);
+  } else if (config.auditLedgerPath !== undefined) {
+    new FileAuditLedger(config.auditLedgerPath).append(result);
+  }
+  return result;
 }
 
 export { defaultUiaRoot, loadUia, REPO_ROOT as ORCHESTRATOR_REPO_ROOT };

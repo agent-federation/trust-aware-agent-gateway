@@ -136,6 +136,14 @@ approval; their specifications and repositories remain unchanged.
   not runtime identity) are observations, not identity, safety or authorization.
 - No target agent is invoked; no Wellknown network calls in the core demo.
 
+## Audit trail
+
+Every decision is appendable to an append-only JSONL ledger with a sha256 hash
+chain (`src/audit.ts`): per-record digests linked through `prevDigest`, so any
+edit, deletion or reordering of history is detectable by `verifyChain`. The
+demo writes `data/audit-demo.jsonl` and verifies the chain on every run. The
+ledger records decisions; it never mutates them.
+
 ## Evidence provenance
 
 Every check in a decision carries: source label, adapter/source revision where

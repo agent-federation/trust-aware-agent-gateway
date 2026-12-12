@@ -39,7 +39,7 @@ describe("evaluateDelegation (end-to-end, real CB + UIA)", () => {
     );
     expect(result.decision).toBe("accepted");
     expect(result.policy?.profile).toBe("demo.strict");
-    expect(result.policy?.policyRevision).toBe("v0");
+    expect(result.policy?.policyRevision).toBe("v0.1");
     const statuses = Object.fromEntries(result.checks.map((check) => [check.check, check.status]));
     expect(statuses.contract).toBe("ok");
     expect(statuses.identity).toBe("ok");

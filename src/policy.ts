@@ -14,7 +14,7 @@ import type { Decision, EvidenceCheck, EvidenceStatus } from "./types.js";
 import { isUnestablishableStatus } from "./types.js";
 
 export const POLICY_PROFILE = "demo.strict";
-export const POLICY_REVISION = "v0";
+export const POLICY_REVISION = "v0.1";
 
 /**
  * Required checks for demo.strict v0, in evaluation order. The order is
