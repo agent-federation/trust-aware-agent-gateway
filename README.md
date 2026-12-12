@@ -11,6 +11,7 @@ invokes the target agent, and never collapses evidence into a trust score.
 - Issue #2 — MVP Architecture v0.2
 - Issue #5 — Implementation Authorization, Slices 1–3
 - Issue #9 — Implementation Authorization, Slices 4–6
+- Issue #19 — CI: full suite with pinned CB/UIA checkouts, dispatch-only live smoke
 
 ## What it does
 
@@ -91,11 +92,30 @@ exactly the degradation behavior the policy was designed for.
 
 ## Checks
 
+[![CI](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml)
+
 ```bash
 bun test             # full suite (includes real CB/UIA integration runs)
-bun run typecheck
-bun run lint
+bun run typecheck    # tsc --noEmit
+bun run lint         # biome check .
+bun run demo         # network-free end to end; prints DEMO PASS
 ```
+
+With sibling checkouts of the pinned revisions in place (`../contract-builder`,
+`../uia`, or `GATEWAY_CB_ROOT` / `GATEWAY_UIA_ROOT`), `bun test` runs the
+integration tests against the real engine and the real library. Without them
+those tests **skip** rather than pass, and `bun run demo` fails:
+
+```
+test.skip in 2 files: ... [27 skipped]
+```
+
+A run with skips is a partial run. On every push and pull request,
+`.github/workflows/ci.yml` checks out both pinned revisions into the runner
+workspace, points the adapters at them and runs the suite, the typecheck, the
+lint and the demo without skips. The live Wellknown smoke is a separate,
+**manual-only** job (`workflow_dispatch`) — it is the only check that needs the
+network, so it never gates a push.
 
 ## Pinned revisions
 

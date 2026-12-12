@@ -1,0 +1,210 @@
+name: CI
+
+# Two jobs, two different promises:
+#
+#   check      — the full suite on every push and pull request. The CB and UIA
+#                integration tests run against REAL checkouts of the pinned
+#                revisions, so a decision is exercised against the real engine
+#                and the real library, not against stubs. Never on a schedule.
+#   live-smoke — a manual dispatch only. It talks to the public Wellknown HTTP
+#                API, and the core demo must stay network-free, so the network
+#                never gates a push. Any live outcome is a PASS there; the job
+#                fails only when the frozen invariant is violated.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same ref supersedes the in-flight run instead of queueing
+# behind it. Live smoke is never superseded: each dispatch is a fresh probe.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  BUN_VERSION: 1.4.2
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The gateway loads UIA in-process from GATEWAY_UIA_ROOT and spawns the CB
+    # CLI with GATEWAY_CB_ROOT as its cwd. Both are pinned checkouts checked out
+    # as siblings of the repository below; a step that sets its own `env:` must
+    # repeat them, because env is not merged across levels.
+    env:
+      GATEWAY_CB_ROOT: ${{ github.workspace }}/contract-builder
+      GATEWAY_UIA_ROOT: ${{ github.workspace }}/uia
+    steps:
+      - name: Check out the gateway
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      # docs/pins.json is the single source of truth for both revisions: read it
+      # once, check nothing else drifted with it, and export the SHAs so the
+      # checkout and cache steps below cannot disagree with the pair recorded.
+      - name: Read pinned CB/UIA revisions
+        id: pins
+        run: |
+          set -euo pipefail
+          read -r cb_sha uia_sha < <(
+            bun -e '
+              const pins = await Bun.file("docs/pins.json").json();
+              const sha = (name) => `${pins[name]?.sha ?? ""}`;
+              console.log(`${sha("contract-builder")} ${sha("uia")}`);
+            '
+          )
+          for sha in "$cb_sha" "$uia_sha"; do
+            if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::docs/pins.json must pin a full 40-hex commit SHA, got '$sha'"
+              exit 1
+            fi
+          done
+          echo "cb-sha=$cb_sha" >> "$GITHUB_OUTPUT"
+          echo "uia-sha=$uia_sha" >> "$GITHUB_OUTPUT"
+          echo "CB=$cb_sha UIA=$uia_sha"
+
+      # keyed on the pair of pins: one entry per revision pair, so the cache
+      # never holds a checkout the current docs/pins.json does not name.
+      - name: Cache pinned sibling checkouts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ github.workspace }}/contract-builder
+            ${{ github.workspace }}/uia
+          key: pins-${{ runner.os }}-${{ steps.pins.outputs.cb-sha }}-${{ steps.pins.outputs.uia-sha }}
+
+      # actions/checkout cleans its target directory and then fetches, so a
+      # restored checkout is not free; it is still preferred to a fetch of the
+      # whole pinned repository on every run. Either way HEAD has to be the pin,
+      # which the step after each checkout asserts.
+      - name: Check out Contract Builder at the pinned revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: agent-federation/contract-builder
+          ref: ${{ steps.pins.outputs.cb-sha }}
+          path: contract-builder
+          persist-credentials: false
+
+      - name: Verify Contract Builder checkout
+        run: |
+          set -euo pipefail
+          head="$(git -C "$GATEWAY_CB_ROOT" rev-parse HEAD)"
+          if [[ "$head" != "$PINS_CB_SHA" ]]; then
+            echo "::error::contract-builder HEAD $head != pinned $PINS_CB_SHA"
+            exit 1
+          fi
+          test -f "$GATEWAY_CB_ROOT/spec/build.ts"
+          echo "contract-builder @ $head (spec/build.ts present)"
+        env:
+          PINS_CB_SHA: ${{ steps.pins.outputs.cb-sha }}
+
+      - name: Check out UIA at the pinned revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: agent-federation/uia
+          ref: ${{ steps.pins.outputs.uia-sha }}
+          path: uia
+          persist-credentials: false
+
+      - name: Verify UIA checkout
+        run: |
+          set -euo pipefail
+          head="$(git -C "$GATEWAY_UIA_ROOT" rev-parse HEAD)"
+          if [[ "$head" != "$PINS_UIA_SHA" ]]; then
+            echo "::error::uia HEAD $head != pinned $PINS_UIA_SHA"
+            exit 1
+          fi
+          test -f "$GATEWAY_UIA_ROOT/src/index.ts"
+          echo "uia @ $head (src/index.ts present)"
+        env:
+          PINS_UIA_SHA: ${{ steps.pins.outputs.uia-sha }}
+
+      # An empty root would silently fall back to a path walk, so the suite
+      # would skip and the job would still be green: fail here instead.
+      - name: Assert the adapter roots are set
+        run: |
+          set -euo pipefail
+          for name in GATEWAY_CB_ROOT GATEWAY_UIA_ROOT; do
+            value="${!name:-}"
+            if [[ -z "$value" || ! -d "$value" ]]; then
+              echo "::error::$name is not a directory: '$value'"
+              exit 1
+            fi
+          done
+          echo "CB=$GATEWAY_CB_ROOT"
+          echo "UIA=$GATEWAY_UIA_ROOT"
+
+      - name: Cache Bun install cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Runs before anything that would skip: the integration suite reports a
+      # missing checkout as a skip, and a green run full of skips is not a pass.
+      - name: Tests
+        run: bun test
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Lint and format
+        run: bunx biome check .
+
+      # Network-free end-to-end run through the real CB and UIA checkouts; the
+      # step passes only when the demo prints its own PASS line.
+      - name: Demo
+        run: |
+          set -euo pipefail
+          output="$(bun run demo)"
+          printf '%s\n' "$output"
+          grep -q 'DEMO PASS' <<<"$output"
+          echo "::notice::demo reported DEMO PASS"
+
+  # Manual only: a bounded, read-only live read of the public Wellknown API.
+  # Any live outcome (live, unavailable, garbage) is a PASS by design. The job
+  # fails only when the frozen invariant breaks — a live observation must never
+  # flip a decision — or the smoke does not run at all.
+  live-smoke:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the gateway
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Live Wellknown smoke (bounded read, 2 requests max)
+        run: bun run smoke:wellknown
+        env:
+          GATEWAY_WELLKNOWN_LIVE: "1"

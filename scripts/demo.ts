@@ -4,12 +4,21 @@
 // real UIA proof, fixture-backed Wellknown, frozen policy. No target agent is
 // invoked; no authority is issued; no network is used.
 
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { FileAuditLedger, verifyChain } from '../src/audit.js';
 import { evaluateDelegation, type DelegationDecision } from '../src/orchestrator.js';
 
 // The Wellknown fixture bundle is pinned to one observation instant; the demo
 // evaluates at that instant so freshness is deterministic and reproducible.
 const DEMO_NOW = 1_700_000_000_000;
+
+// Paths are resolved next to this script, so the demo behaves the same from any
+// working directory. AUDIT_LEDGER_PATH lets a throwaway run (e.g. a smoke) keep
+// data/ untouched.
+const REPO_ROOT = path.resolve(import.meta.dir, '..');
+const AUDIT_LEDGER_PATH =
+  process.env.AUDIT_LEDGER_PATH ?? path.join(REPO_ROOT, 'data', 'audit-demo.jsonl');
 
 const VALID_INVOCATIONS = [
   { id: 'INVOKE-001', payload_kind: 'dataset-ref', relations: { target_task: 'TASK-ANALYSIS' } },
@@ -35,7 +44,11 @@ function summarize(result: DelegationDecision): Record<string, unknown> {
 
 async function main(): Promise<void> {
   console.log('=== Trust-aware Agent Gateway demo (demo.strict v0.1) ===\n');
-  const auditPath = 'data/audit-demo.jsonl';
+  const auditPath = AUDIT_LEDGER_PATH;
+  // Every run demonstrates one fresh chain: the demo must not depend on, or
+  // grow, a ledger left behind by a previous run.
+  mkdirSync(path.dirname(auditPath), { recursive: true });
+  writeFileSync(auditPath, '');
 
   console.log('Scenario 1: valid delegation (expected: accepted)');
   const accepted = await evaluateDelegation(
@@ -74,14 +87,17 @@ async function main(): Promise<void> {
   );
   console.log(JSON.stringify(summarize(needsReview), null, 2), '\n');
 
-  const ledger = new FileAuditLedger(auditPath);
-  const chainVerdict = verifyChain(ledger.list());
-  console.log(
-    `Audit trail: ${String(ledger.list().length)} decision(s) appended to ${auditPath}; chain ${chainVerdict.valid ? 'VERIFIED' : 'BROKEN'}.\n`,
-  );
   const decisions = [accepted.decision, rejected.decision, needsReview.decision];
+  const records = new FileAuditLedger(auditPath).list();
+  const chainVerdict = verifyChain(records);
+  console.log(
+    `Audit trail: ${String(records.length)} decision(s) appended to ${auditPath}; chain ${
+      chainVerdict.valid ? 'VERIFIED' : `BROKEN (${chainVerdict.reason} at seq ${String(chainVerdict.firstBadSeq)})`
+    }.\n`,
+  );
   const expected = ['accepted', 'rejected', 'needs_review'];
-  const ok = decisions.every((decision, index) => decision === expected[index]) && chainVerdict.valid;
+  const decisionsMatch = decisions.every((decision, index) => decision === expected[index]);
+  const ok = decisionsMatch && chainVerdict.valid && records.length === decisions.length;
   console.log(ok ? 'DEMO PASS: all three outcomes demonstrated.' : 'DEMO FAIL: unexpected decisions.');
   if (!ok) {
     process.exitCode = 1;

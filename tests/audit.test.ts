@@ -15,7 +15,6 @@ import {
 import { type DelegationDecision, evaluateDelegation } from "../src/orchestrator.js";
 
 const DEMO_NOW = 1_700_000_000_000;
-const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CB_ROOT = process.env.GATEWAY_CB_ROOT;
 const UIA_ROOT = process.env.GATEWAY_UIA_ROOT;
 
