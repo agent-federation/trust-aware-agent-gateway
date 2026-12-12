@@ -55,7 +55,9 @@ project twice and diffing what CB reported in each run.
   invocation id taken from CB's JSON pointer; for CB's rule diagnostics
   (`pointer: ""`) the id is matched as a whole token in the message and the
   index is withheld when the match is ambiguous. Diagnostics without a code are
-  reported under `unclassified` and never grouped as rules.
+  reported under `unclassified` and never grouped as rules; one at error
+  severity makes the comparison `inconclusive` (it is an unattributable
+  failure, and its absence from the reference cannot be established).
 - **Output**: `DelegationDecision.conformance?: { outcome, reason, baselineRef,
   baselineDescription, baselineFixturePath, proposed, baseline, diffs,
   conformant, digest, limitations, source, version }`, present only when it was
@@ -68,7 +70,10 @@ project twice and diffing what CB reported in each run.
   in the audit ledger's decision fields. A run that produces no build result on
   either side yields `outcome: "unavailable"`, never an empty diff, and a
   workspace that cannot be materialized is an adapter `error` outcome, not an
-  exception that would abort the evaluation.
+  exception that would abort the evaluation. A workspace that cannot be
+  *removed* is reported as `cleanupError` on the run and as a conformance
+  limitation; it never changes the outcome or the decision, and it is never
+  discarded silently.
 
 CB diagnostics keep two representations: the frozen `EvidenceCheck.diagnostics`
 (`string[]`, unchanged) and, on the run result, the structured entries the diff

@@ -126,7 +126,15 @@ What it is, and is not:
 - **Uncoded diagnostics are preserved, not classified.** A diagnostic CB emits
   without a code (a bare string, or an entry with no `code`) goes to
   `unclassified` with its message and location and is never grouped under an
-  invented code or turned into a `rule_appeared` delta.
+  invented code or turned into a `rule_appeared` delta. An uncoded diagnostic at
+  **error** severity is also an unattributable failure: it cannot be shown
+  absent from the reference example, so it makes the comparison `inconclusive`
+  rather than letting an empty coded diff read as conformance. Uncoded warnings
+  are context and do not block the comparison.
+- **A leaked temp workspace is visible.** If the controlled workspace cannot be
+  removed after a run, the outcome stands (cleanup is not evidence about the
+  contract) and the failure is reported — as `cleanupError` on the run and as a
+  limitation in the explanation — instead of being swallowed.
 - **No new tool, no auto-fix.** The CB CLI validates and reports; the gateway
   does not rewrite the invocation for you. Conformance rides on the existing
   `evaluate_delegation` response as an optional field.

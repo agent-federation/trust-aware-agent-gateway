@@ -38,6 +38,14 @@ export interface CbAdapterConfig {
   readonly run?: (command: CbRunCommand) => Promise<CbRunOutput>;
   /** Additional CLI arguments appended verbatim (e.g. to force a usage error in tests). */
   readonly extraArgs?: readonly string[];
+  /**
+   * Injectable workspace factory for tests (a cleanup failure is otherwise
+   * impossible to trigger deterministically without breaking the temp dir).
+   */
+  readonly materialize?: (request: ContractCheckRequest) => Promise<{
+    readonly workspaceDir: string;
+    readonly cleanup: () => Promise<void>;
+  }>;
 }
 
 export interface CbRunCommand {
@@ -74,6 +82,12 @@ export interface CbRunResult {
   readonly diagnostics: readonly CbDiagnosticEntry[];
   /** CB's input digest for a completed build; null otherwise. */
   readonly inputDigest: string | null;
+  /**
+   * Why the controlled temp workspace could not be removed, when it could not.
+   * It is not evidence about the contract and does not change the outcome; it
+   * is reported so a leaked workspace is visible instead of silent.
+   */
+  readonly cleanupError: string | null;
 }
 
 export interface ContractCheckRequest {
@@ -251,7 +265,7 @@ export async function runCbEvaluation(
   // partially created workspace.
   let workspace: { readonly workspaceDir: string; readonly cleanup: () => Promise<void> };
   try {
-    workspace = await materializeWorkspace(request);
+    workspace = await (config.materialize ?? materializeWorkspace)(request);
   } catch (error) {
     return {
       outcome: {
@@ -261,8 +275,12 @@ export async function runCbEvaluation(
       },
       diagnostics: [],
       inputDigest: null,
+      cleanupError: null,
     };
   }
+  // Assigned by the body; cleanup runs after it and may report on the result.
+  let result: CbRunResult;
+  let cleanupError: string | null = null;
   try {
     const output = await runner({
       file: config.bunBinary ?? "bun",
@@ -282,26 +300,30 @@ export async function runCbEvaluation(
       timeoutMs,
     });
     const outcome = classifyCbOutput(output);
-    return {
+    result = {
       outcome,
       diagnostics: outcome.kind === "failed" ? outcome.entries : [],
       inputDigest: inputDigestOf(outcome),
+      cleanupError: null,
     };
   } catch (error) {
-    return {
+    result = {
       outcome: { kind: "error", reason: error instanceof Error ? error.message : String(error), raw: null },
       diagnostics: [],
       inputDigest: null,
+      cleanupError: null,
     };
-  } finally {
-    // Cleanup must never turn a classified outcome into an exception.
-    try {
-      await workspace.cleanup();
-    } catch {
-      // The workspace is under the OS temp dir; a failed removal is not
-      // evidence about the contract and must not mask a result.
-    }
   }
+  // Cleanup must neither throw past a classified outcome nor be swallowed: the
+  // outcome stands, and a failed removal is reported on the run.
+  try {
+    await workspace.cleanup();
+  } catch (error) {
+    cleanupError = `Controlled temp workspace could not be removed: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+  return cleanupError === null ? result : { ...result, cleanupError };
 }
 
 /** CB's identity digest for a completed build; it is CB's build identity, not evidence. */

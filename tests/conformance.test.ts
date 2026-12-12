@@ -10,7 +10,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { CbRunResult } from "../src/adapters/cbAdapter.js";
-import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
+import { defaultCbRepoRoot, materializeWorkspace } from "../src/adapters/cbAdapter.js";
 import { parseDiagnostic, profileRuleOf, renderIndex } from "../src/adapters/cbDiagnostics.js";
 import {
   type ConformanceDelta,
@@ -118,6 +118,7 @@ function cbResult(diagnostics: readonly unknown[]): CbRunResult {
       : { kind: "ok", identity: document.identity, raw: document },
     diagnostics: failed ? entries : [],
     inputDigest: "sha256:simulated",
+    cleanupError: null,
   };
 }
 
@@ -137,7 +138,7 @@ function rawRun(
       ? { kind: "ok", identity: null, raw }
       : { kind: "failed", identity: null, diagnostics: entries.map((entry) => entry.message), entries, raw };
   return captureConformanceRun(
-    { outcome, diagnostics: outcome.kind === "failed" ? entries : [], inputDigest: null },
+    { outcome, diagnostics: outcome.kind === "failed" ? entries : [], inputDigest: null, cleanupError: null },
     invocations,
   );
 }
@@ -451,6 +452,65 @@ describe("an unsuccessful run never reads as conformance (audit P1)", () => {
     expect(diff.reason).toContain("baseline");
   });
 
+  test("non-zero exit with an unclassified error and no coded deltas is inconclusive", () => {
+    // Audit follow-up #1: an error CB cannot attribute to a code must not let an
+    // empty coded diff read as conformance.
+    const uncoded = rawRun(MISMATCH, {
+      exitCode: 1,
+      blockedBy: "errors",
+      diagnostics: [
+        { severity: "error", file: "invocation.yml", pointer: "/invocations/0", message: "opaque" },
+      ],
+    });
+    expect(uncoded.status).toBe("blocked");
+    const diff = diffConformance(uncoded, simulated(REFERENCE, []));
+    expect(diff.diffs).toEqual([]);
+    expect(diff.outcome).toBe("inconclusive");
+    expect(diff.conformant).toBe(false);
+    if (diff.outcome !== "inconclusive") return;
+    expect(diff.reason).toContain("without a CB code");
+    expect(diff.reason).toContain("not a pass");
+    // Preserved with its location, and not invented into a rule.
+    expect(diff.proposed.unclassified).toEqual([
+      { severity: "error", file: "invocation.yml", pointer: "/invocations/0", message: "opaque" },
+    ]);
+    expect(diff.proposed.codes).toEqual([]);
+  });
+
+  test("blockedBy with an unclassified error is inconclusive, not conformant", () => {
+    const uncoded = rawRun(MISMATCH, {
+      exitCode: 1,
+      blockedBy: "diagnostics",
+      diagnostics: [{ severity: "error", code: undefined, message: "no code from the engine" }],
+    });
+    const diff = diffConformance(uncoded, simulated(REFERENCE, []));
+    expect(diff.outcome).toBe("inconclusive");
+    expect(diff.conformant).toBe(false);
+  });
+
+  test("an unclassified diagnostic at non-error severity does not block the comparison", () => {
+    // Only an ERROR is an unattributable failure; a warning is context.
+    const warned = rawRun(MISMATCH, {
+      exitCode: 1,
+      blockedBy: "errors",
+      diagnostics: [{ severity: "warning", message: "deprecated field" }, { ...RULE_DIAGNOSTIC }],
+    });
+    const diff = diffConformance(warned, simulated(REFERENCE, []));
+    expect(diff.outcome).toBe("compared");
+    expect(diff.diffs.map((delta) => delta.kind)).toEqual(["rule_appeared"]);
+    expect(diff.conformant).toBe(false);
+    expect(diff.proposed.unclassified).toEqual([
+      { severity: "warning", file: null, pointer: null, message: "deprecated field" },
+    ]);
+  });
+
+  test("a successful comparison with no unclassified errors keeps conformant: true", () => {
+    const clean = diffConformance(simulated(REFERENCE, []), simulated(REFERENCE, []));
+    expect(clean.outcome).toBe("compared");
+    expect(clean.conformant).toBe(true);
+    expect(clean.proposed.unclassified).toEqual([]);
+  });
+
   test("a successful empty diff stays distinguishable from an unexplained failure", () => {
     const clean = diffConformance(simulated(REFERENCE, []), simulated(REFERENCE, []));
     const unexplained = diffConformance(
@@ -475,12 +535,39 @@ describe("an unsuccessful run never reads as conformance (audit P1)", () => {
     expect(run.status).toBe("blocked");
   });
 
+  test("a workspace cleanup failure is reported as a limitation, not swallowed (audit follow-up #2)", async () => {
+    // The explanation must surface it and must NOT fail: the verdict and the
+    // decision it is attached to stay as computed.
+    const explanation = await explainConformance(
+      { taskRef: "task:demo.analysis", repoRoot: REPO_ROOT, invocations: MISMATCH },
+      {
+        cbRepoRoot: CB_REPO_ROOT ?? "/dev/null",
+        timeoutMs: 60_000,
+        materialize: async (request: Parameters<typeof materializeWorkspace>[0]) => {
+          const real = await materializeWorkspace(request);
+          return {
+            workspaceDir: real.workspaceDir,
+            cleanup: async () => {
+              await real.cleanup();
+              throw new Error("injected cleanup failure");
+            },
+          };
+        },
+      },
+    );
+    expect(explanation.outcome).toBe("compared");
+    expect(
+      explanation.limitations.filter((line) => line.includes("could not be removed")).length,
+    ).toBeGreaterThan(0);
+  });
+
   test("a run without a build result is inconclusive", () => {
     const noResult = captureConformanceRun(
       {
         outcome: { kind: "error", reason: "CB stdout is not a single JSON document", raw: null },
         diagnostics: [],
         inputDigest: null,
+        cleanupError: null,
       },
       REFERENCE,
     );

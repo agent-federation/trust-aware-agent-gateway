@@ -359,6 +359,100 @@ describe("runCbEvaluation (Issue #25 seam)", () => {
     expect([...after].filter((entry) => !before.has(entry))).toEqual([]);
   });
 
+  test("a cleanup failure is reported on the run, never silently discarded (audit follow-up #2)", async () => {
+    const run = await runCbEvaluation(
+      {
+        contractFixturePath: "fixtures/contracts/demo-analysis",
+        repoRoot: REPO_ROOT,
+        invocations: VALID_INVOCATIONS,
+      },
+      {
+        cbRepoRoot: CB_REPO_ROOT ?? "/dev/null",
+        timeoutMs: 60_000,
+        materialize: async () => ({
+          workspaceDir: "/tmp/tagw-injected",
+          cleanup: async () => {
+            throw new Error("EACCES: cannot remove workspace");
+          },
+        }),
+        run: async () => ({
+          exitCode: 1,
+          stdout: JSON.stringify({
+            exitCode: 1,
+            blockedBy: "errors",
+            identity: null,
+            diagnostics: [
+              { severity: "error", code: "ERR_SCHEMA", file: "invocation.yml", pointer: "", message: "m" },
+            ],
+          }),
+          stderr: "",
+          timedOut: false,
+        }),
+      },
+    );
+    // The outcome stands (cleanup is not evidence), and the failure is visible.
+    expect(run.outcome.kind).toBe("failed");
+    expect(run.cleanupError).toContain("could not be removed");
+    expect(run.cleanupError).toContain("EACCES");
+  });
+
+  test("a cleanup failure does not change a successful outcome", async () => {
+    const run = await runCbEvaluation(
+      {
+        contractFixturePath: "fixtures/contracts/demo-analysis",
+        repoRoot: REPO_ROOT,
+        invocations: VALID_INVOCATIONS,
+      },
+      {
+        cbRepoRoot: CB_REPO_ROOT ?? "/dev/null",
+        timeoutMs: 60_000,
+        materialize: async () => ({
+          workspaceDir: "/tmp/tagw-injected",
+          cleanup: async () => {
+            throw new Error("EBUSY");
+          },
+        }),
+        run: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            exitCode: 0,
+            blockedBy: null,
+            identity: { inputDigest: "sha256:x" },
+            diagnostics: [],
+          }),
+          stderr: "",
+          timedOut: false,
+        }),
+      },
+    );
+    expect(run.outcome.kind).toBe("ok");
+    expect(run.inputDigest).toBe("sha256:x");
+    expect(run.cleanupError).toContain("EBUSY");
+    // The evidence check the decision uses is unaffected.
+    expect(contractCheckFromRun(run, "x").status).toBe("ok");
+  });
+
+  test("no cleanup failure -> cleanupError is null", async () => {
+    const run = await runCbEvaluation(
+      {
+        contractFixturePath: "fixtures/contracts/demo-analysis",
+        repoRoot: REPO_ROOT,
+        invocations: VALID_INVOCATIONS,
+      },
+      {
+        cbRepoRoot: CB_REPO_ROOT ?? "/dev/null",
+        materialize: async () => ({ workspaceDir: "/tmp/tagw-injected", cleanup: async () => {} }),
+        run: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ exitCode: 0, blockedBy: null, identity: null, diagnostics: [] }),
+          stderr: "",
+          timedOut: false,
+        }),
+      },
+    );
+    expect(run.cleanupError).toBeNull();
+  });
+
   test("a spawn exception -> error outcome, no digest, no entries", async () => {
     const run = await runCbEvaluation(
       {

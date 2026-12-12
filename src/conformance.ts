@@ -433,6 +433,16 @@ function findingsOf(run: ConformanceRun, code: string): readonly ConformanceFind
     .sort(compareFindings);
 }
 
+/** A severity CB uses for something that did not block a build but is not clean either. */
+function isErrorSeverity(entry: CbDiagnosticEntry | ConformanceSummary["unclassified"][number]): boolean {
+  return entry.severity.toLowerCase() === "error";
+}
+
+/** Uncoded diagnostics CB reported at error severity: a failure nothing can be attributed to. */
+function unclassifiedErrors(run: ConformanceRun): readonly CbDiagnosticEntry[] {
+  return run.diagnostics.filter((entry) => isUnclassified(entry) && isErrorSeverity(entry));
+}
+
 function unclassifiedOf(run: ConformanceRun): ConformanceSummary["unclassified"] {
   return run.diagnostics
     .filter(isUnclassified)
@@ -619,6 +629,18 @@ function inconclusiveReason(proposed: ConformanceRun, baseline: ConformanceRun):
         "an unexplained failure cannot be compared, and it is not a pass."
       );
     }
+    // An uncoded ERROR cannot be attributed to a rule, so it can never be shown
+    // to be absent from the reference example either. It makes the comparison
+    // inconclusive rather than letting an empty coded diff read as conformance.
+    const uncoded = unclassifiedErrors(run);
+    if (uncoded.length > 0) {
+      return (
+        `The ${label(run, side)} run reports ${String(uncoded.length)} diagnostic(s) at error severity ` +
+        "without a CB code, so they cannot be attributed to a rule or compared with the other run: " +
+        `${uncoded.map((entry) => JSON.stringify(entry.message)).join(", ")}. ` +
+        "An unattributable failure is not a pass."
+      );
+    }
   }
   return null;
 }
@@ -637,9 +659,11 @@ export function diffConformance(proposedRun: ConformanceRun, baselineRun: Confor
   const limitations: string[] = [];
   const unclassified = unclassifiedOf(proposedRun);
   if (unclassified.length > 0) {
+    const errors = unclassifiedErrors(proposedRun).length;
     limitations.push(
       `${String(unclassified.length)} diagnostic(s) from CB carry no code and are preserved under ` +
-        "`unclassified`; they are not attributed to a rule.",
+        "`unclassified`; they are not attributed to a rule." +
+        (errors > 0 ? ` ${String(errors)} of them are errors, which makes the comparison inconclusive.` : ""),
     );
   }
 
@@ -723,6 +747,8 @@ export interface ConformanceConfig {
   readonly timeoutMs?: number;
   /** Injectable runner for tests; defaults to a real process spawn. */
   readonly run?: CbAdapterConfig["run"];
+  /** Injectable workspace factory for tests. */
+  readonly materialize?: CbAdapterConfig["materialize"];
 }
 
 export interface ConformanceRequest {
@@ -770,6 +796,7 @@ function adapterConfig(config: ConformanceConfig): CbAdapterConfig {
     ...(config.cbEntry === undefined ? {} : { cbEntry: config.cbEntry }),
     ...(config.timeoutMs === undefined ? {} : { timeoutMs: config.timeoutMs }),
     ...(config.run === undefined ? {} : { run: config.run }),
+    ...(config.materialize === undefined ? {} : { materialize: config.materialize }),
   };
 }
 
@@ -850,6 +877,15 @@ export async function explainConformance(
   }
 
   const diff = diffConformance(proposed.captured, reference.captured);
+  // A workspace that could not be removed is not evidence about the contract,
+  // but it must not disappear: it is reported, and it does not change the
+  // verdict or the decision.
+  const cleanupLimitations = [
+    ["proposed", proposed.run.cleanupError],
+    ["baseline", reference.run.cleanupError],
+  ]
+    .filter(([, error]) => typeof error === "string")
+    .map(([side, error]) => `${String(side)} run: ${String(error)}`);
   return {
     outcome: diff.outcome,
     reason: diff.outcome === "inconclusive" ? diff.reason : null,
@@ -861,7 +897,7 @@ export async function explainConformance(
     diffs: diff.diffs,
     conformant: diff.conformant,
     digest: conformanceDigest(diff),
-    limitations: diff.limitations,
+    limitations: [...diff.limitations, ...cleanupLimitations],
     source: CONFORMANCE_SOURCE,
     version: CONFORMANCE_VERSION,
   };
