@@ -124,7 +124,7 @@ says `error` instead of a startup that says why.
 | Route | What it does |
 |---|---|
 | `GET /` | the page (`public/`) |
-| `POST /api/evaluate` | `{taskRef, targetRef, invocations, policyProfile, includeWellknownObservation?}` → the full `evaluateDelegation` result. Unknown fields are rejected (no path, shell or config input over HTTP); the body is capped; the evaluation is time-boxed; a crash is `503`, never an accept. Unknown registry IDs are forwarded so they become the same `needs_review` + `resolutionErrors` the orchestrator produces everywhere else. **At most 4 evaluations run at once** (each spawns a real CB process and a temp workspace); a request over that is refused with `429` + `Retry-After` before it starts anything. |
+| `POST /api/evaluate` | `{taskRef, targetRef, invocations, policyProfile, includeWellknownObservation?}` → the full `evaluateDelegation` result. Unknown fields are rejected (no path, shell or config input over HTTP); the body is capped; the evaluation is time-boxed; a crash is `503`, never an accept. Unknown registry IDs are forwarded so they become the same `needs_review` + `resolutionErrors` the orchestrator produces everywhere else. **At most 4 evaluations run at once** (each spawns a real CB process and a temp workspace); a request over that is refused with `429` + `Retry-After` before it starts anything. The slot belongs to the evaluation, not to the HTTP request: a request that hits the time budget frees nothing, because its evaluation is still running. |
 | `GET /api/audit?limit=N` | the last N ledger records (newest first) + the recomputed `chain VERIFIED/BROKEN` verdict |
 | `GET /api/scenarios` | the three button definitions and the local registry IDs |
 | `GET /.well-known/agent-card.json` | the agent card |
@@ -139,7 +139,19 @@ proven returnable and immediately before it is sent. So a request that times
 out, crashes or overflows leaves no record, a late completion cannot append
 one, and a refused (`429`) request never starts an evaluation at all. If the
 append itself fails the request answers `503 persistence_failed` rather than
-report a decision nobody can find later. This holds for **every** outcome,
+report a decision nobody can find later.
+
+**Timeouts and slots.** The evaluation budget stops the *response* from waiting;
+it does not stop the evaluation and it does not release its slot. A timed-out
+evaluation keeps running (and keeps occupying one of the four slots) until it
+finishes on its own, so repeated timeouts cannot push the number of live
+evaluations past the limit. Its eventual result is never rendered, so it is
+never persisted. The `503` says so and reports the number still running.
+
+**No host internals.** HTTP responses carry stable categories, never an
+exception message: internal errors can name absolute paths (a temp workspace,
+the ledger, a pinned checkout). The audit view names the ledger logically, not
+by path. Details go to the server log. This holds for **every** outcome,
 including a `needs_review` produced by an unknown registry reference — that is
 a decision too, and it is audited like any other.
 

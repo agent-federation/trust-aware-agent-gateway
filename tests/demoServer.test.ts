@@ -331,7 +331,9 @@ describe("demo server: POST /api/evaluate transport", () => {
     expect(response.status).toBe(503);
     const body = (await response.json()) as { error: { code: string; message: string } };
     expect(body.error.code).toBe("evaluation_failed");
-    expect(body.error.message).toContain("CB workspace exhausted");
+    // The internal message can carry absolute paths; the client gets a category.
+    expect(body.error.message).not.toContain("CB workspace exhausted");
+    expect(body.error.message).not.toContain("/");
     expect(readAuditView(ledgerPath, 5).records).toBe(0);
   });
 
@@ -695,7 +697,10 @@ describe("demo server: F-02 timeout and persistence semantics", () => {
     expect(response.status).toBe(503);
     const body = (await response.json()) as { error: { code: string; message: string } };
     expect(body.error.code).toBe("persistence_failed");
-    expect(body.error.message).toContain("disk full");
+    // Still fails closed, but without echoing the internal error (an OS error
+    // here names the ledger's absolute path).
+    expect(body.error.message).not.toContain("disk full");
+    expect(body.error.message).not.toContain("/");
   });
 
   test("a decision that cannot be returned (too large) is not recorded either", async () => {
@@ -775,5 +780,185 @@ describe("demo server: F-03 unresolved references reach the audit ledger", () =>
     expect(records[0]?.decision).toBe("needs_review");
     expect(records[0]?.resolutionErrors[0]).toContain("Unknown task_ref");
     expect(verifyChain(records).valid).toBe(true);
+  });
+});
+
+describe("demo server: F-01 timeout interaction — a slot outlives the HTTP request", () => {
+  /**
+   * An evaluator that knows how many evaluations are actually running at once
+   * *inside the evaluator* — the ground truth the bound must hold against,
+   * independent of any server-side counter and independently of the HTTP
+   * response having been sent.
+   */
+  function slowEvaluator(msPerEvaluation: number) {
+    const state = { running: 0, maxRunning: 0, started: 0, finished: 0 };
+    const pending: (() => void)[] = [];
+    const evaluate = async (): Promise<DelegationDecision> => {
+      state.started += 1;
+      state.running += 1;
+      state.maxRunning = Math.max(state.maxRunning, state.running);
+      try {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, msPerEvaluation);
+          pending.push(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        return stubDecision();
+      } finally {
+        state.running -= 1;
+        state.finished += 1;
+      }
+    };
+    /** Lets every evaluation still running finish immediately. */
+    const releaseAll = (): number => {
+      const waiting = pending.splice(0, pending.length);
+      for (const release of waiting) release();
+      return waiting.length;
+    };
+    return { state, evaluate, releaseAll };
+  }
+
+  test("evaluations that outlive the HTTP timeout keep their slots: the bound still holds", async () => {
+    // Every evaluation takes far longer than the budget, so every request times
+    // out while its evaluation keeps running in the background.
+    const { state, evaluate, releaseAll } = slowEvaluator(10_000);
+    const { handler } = handlerWith({ maxConcurrentEvaluations: 2, evaluationTimeoutMs: 25 }, { evaluate });
+
+    const first = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    const second = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(first.status).toBe(503);
+    expect(second.status).toBe(503);
+    // Both timed out, but both evaluations are STILL running and hold their slots.
+    expect(state.running).toBe(2);
+
+    // The old bug: the slots were freed on timeout, so this third request would
+    // start a third evaluation. Now it must be refused without starting one.
+    const third = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(third.status).toBe(429);
+    expect(state.started).toBe(2);
+    expect(state.running).toBe(2);
+    expect(state.maxRunning).toBe(2);
+
+    // Releasing the background work frees the slots; the bound never moved.
+    expect(releaseAll()).toBe(2);
+    await Bun.sleep(20);
+    expect(state.running).toBe(0);
+    expect(state.finished).toBe(2);
+    expect(state.maxRunning).toBeLessThanOrEqual(2);
+  });
+
+  test("a burst of timeouts never pushes live evaluations past the limit", async () => {
+    const { state, evaluate, releaseAll } = slowEvaluator(10_000);
+    const { handler } = handlerWith({ maxConcurrentEvaluations: 3, evaluationTimeoutMs: 20 }, { evaluate });
+
+    // 10 concurrent requests against a limit of 3, all timing out.
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () => handler(evaluateBody(DEMO_SCENARIOS[0].request))),
+    );
+    const statuses = responses.map((response) => response.status);
+    expect(statuses.filter((status) => status === 503)).toHaveLength(3);
+    expect(statuses.filter((status) => status === 429)).toHaveLength(7);
+    // The invariant the finding is about: at no point did more than 3
+    // evaluations actually run.
+    expect(state.started).toBe(3);
+    expect(state.running).toBe(3);
+    expect(state.maxRunning).toBe(3);
+
+    // And while they finish, further requests stay refused until slots free up.
+    const during = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(during.status).toBe(429);
+    releaseAll();
+    await Bun.sleep(20);
+    expect(state.running).toBe(0);
+    expect(state.maxRunning).toBe(3);
+  });
+
+  test("nothing a timed-out evaluation eventually returns reaches the ledger", async () => {
+    const ledgerPath = tempLedgerPath();
+    const slow = async (): Promise<DelegationDecision> => {
+      await Bun.sleep(80);
+      return stubDecision();
+    };
+    const { handler } = handlerWith(
+      { auditLedgerPath: ledgerPath, evaluationTimeoutMs: 10 },
+      { evaluate: slow },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error: { message: string; note: string } };
+    expect(body.error.message).not.toContain("/");
+    expect(body.error.note).toContain("nothing was appended");
+
+    await Bun.sleep(150); // the evaluation has now completed
+    expect(readAuditView(ledgerPath, 5).records).toBe(0);
+  });
+
+  test("the timeout response tells the client the slot is still occupied", async () => {
+    const { evaluate, releaseAll } = slowEvaluator(10_000);
+    const { handler } = handlerWith({ maxConcurrentEvaluations: 2, evaluationTimeoutMs: 20 }, { evaluate });
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error: { code: string; in_flight: number } };
+    expect(body.error.code).toBe("evaluation_failed");
+    expect(body.error.in_flight).toBe(1);
+    releaseAll();
+    await Bun.sleep(10);
+  });
+});
+
+describe("demo server: no host internals in responses", () => {
+  test("the audit response names the ledger logically, never by path", async () => {
+    const ledgerPath = tempLedgerPath();
+    const { handler } = handlerWith({ auditLedgerPath: ledgerPath });
+    const response = await handler(request("/api/audit"));
+    const text = await response.text();
+    expect(text).not.toContain(ledgerPath);
+    expect(text).not.toContain("/tmp/");
+    const body = JSON.parse(text) as { ledger: string; path?: string };
+    expect(body.path).toBeUndefined();
+    expect(body.ledger).toBeString();
+
+    // Driven end-to-end through the real evaluator too: one decision, then the view.
+    const real = createHandler({
+      cbRepoRoot: "/nonexistent",
+      uiaRoot: "/nonexistent",
+      auditLedgerPath: ledgerPath,
+    });
+    await real(evaluateBody({ ...DEMO_SCENARIOS[0].request, taskRef: "task:unknown" }));
+    const realText = await (await real(request("/api/audit"))).text();
+    expect(realText).not.toContain(ledgerPath);
+    expect(realText).toContain('"chain":"VERIFIED"');
+  });
+
+  test("error responses never carry a stack or a host path", async () => {
+    const ledgerPath = tempLedgerPath();
+    const { handler } = handlerWith(
+      { auditLedgerPath: ledgerPath },
+      {
+        evaluate: async () => {
+          throw new Error(`ENOENT: open '${ledgerPath}' failed`);
+        },
+        persist: () => {
+          throw new Error(`EACCES: open '${ledgerPath}' failed`);
+        },
+      },
+    );
+    // An arbitrary unknown route, a malformed encoding and a failing evaluation
+    // all answer with a category and no internals.
+    const bodies: string[] = [];
+    for (const target of ["/%E0%A4%A", "/no/such/route", "/../etc/passwd"]) {
+      const response = await handler(request(target));
+      bodies.push(await response.text());
+    }
+    const evaluate = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    bodies.push(await evaluate.text());
+    for (const text of bodies) {
+      expect(text).not.toContain(ledgerPath);
+      expect(text).not.toContain("/tmp/");
+      expect(text).not.toContain("ENOENT");
+      expect(text).not.toContain("EACCES");
+    }
   });
 });

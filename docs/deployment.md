@@ -102,6 +102,16 @@ Two things that cost an hour the first time and are worth knowing:
   once. The slot covers the whole evaluation including cleanup, so the limit
   caps real child processes and temp workspaces, not a counter. Over the limit
   the server answers `429` with `Retry-After` and starts nothing.
+- **Timeouts do not free slots.** The evaluation budget only stops the HTTP
+  response from waiting. A timed-out evaluation keeps running and keeps its
+  slot until it settles; only then is the slot released. Repeated timeouts
+  therefore cannot exceed the limit — the `503` response reports `in_flight` so
+  an operator can see the occupancy. This is deliberate: Bun/Node cannot
+  preemptively cancel a running evaluation, and the honest bound is on
+  evaluations that are actually alive, not on requests that are.
+- **No internals in responses.** Clients get fixed error categories; exception
+  messages (which can carry absolute paths) go to the container log. The audit
+  view names the ledger logically.
 - **Persistence:** the server appends a decision to the ledger itself, after
   the evaluation succeeded and the response was proven returnable, immediately
   before sending it. The evaluator never receives a ledger path. A timed-out

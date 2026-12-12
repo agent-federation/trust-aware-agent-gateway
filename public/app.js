@@ -318,9 +318,10 @@ async function loadAudit() {
   const badge = $("chain-badge");
   badge.dataset.chain = body.chain;
   badge.textContent = `chain ${body.chain}`;
+  // The server reports a logical ledger name, never the host path.
   $("chain-detail").textContent =
-    `${body.records} record(s) in ${body.path} · ${body.chainDetail}` +
-    (body.in_flight > 0 ? ` · ${body.in_flight} evaluation(s) in flight` : "");
+    `${body.records} record(s) in the ${body.ledger} · ${body.chainDetail}` +
+    (body.in_flight > 0 ? ` · ${body.in_flight} evaluation(s) running` : "");
   const tbody = $("audit-body");
   clear(tbody);
   if (!body.records_shown || body.records_shown.length === 0) {

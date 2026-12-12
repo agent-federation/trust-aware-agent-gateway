@@ -54,6 +54,52 @@ export const MAX_AUDIT_TAIL = 100;
 export const MAX_DECISION_ID_LENGTH = 128;
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
+
+/** Marks a deadline rejection so the reason shown to a client is exact. */
+class EvaluationTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EvaluationTimeoutError";
+  }
+}
+
+/**
+ * What a client is told when something failed. An internal exception message
+ * can carry absolute filesystem paths (a temp workspace, the ledger, a pinned
+ * checkout), which must not be disclosed to whoever can reach the demo: the
+ * HTTP response gets a stable category, the detail goes to the server log.
+ */
+export function publicReason(error: unknown): string {
+  if (error instanceof EvaluationTimeoutError) {
+    return "the evaluation exceeded the demo budget";
+  }
+  return "the evaluation failed internally; no decision was reached";
+}
+
+/**
+ * What a client is told about the ledger. The absolute path the ledger lives at
+ * is host detail — it names directories, sometimes a user's home — so it is
+ * replaced by a stable logical name; operators read the real path in the server
+ * log and in `docs/deployment.md`.
+ */
+export const LEDGER_LOGICAL_NAME = "gateway decision ledger (append-only JSONL, sha256 chain)";
+
+export interface LedgerView extends Omit<AuditView, "path" | "chainDetail" | "records_shown"> {
+  readonly ledger: string;
+  readonly chainDetail: string;
+  readonly records_shown: readonly unknown[];
+}
+
+export function ledgerView(audit: AuditView): LedgerView {
+  return {
+    ledger: LEDGER_LOGICAL_NAME,
+    chain: audit.chain,
+    verified: audit.verified,
+    records: audit.records,
+    chainDetail: audit.chainDetail,
+    records_shown: audit.records_shown,
+  };
+}
 const PUBLIC_DIR = path.join(REPO_ROOT, "public");
 const AGENT_CARD_PATH = path.join(REPO_ROOT, ".well-known", "agent-card.json");
 
@@ -364,7 +410,8 @@ export function readAuditView(ledgerPath: string, tail: number): AuditView {
       chain: "BROKEN",
       verified: false,
       records: 0,
-      chainDetail: `Ledger could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      // A read error names a path; the page gets the category, the log the detail.
+      chainDetail: `Ledger could not be read (${error instanceof Error ? error.name : typeof error}).`,
       records_shown: [],
     };
   }
@@ -471,48 +518,83 @@ export function createHandler(
       new FileAuditLedger(target).append(decision);
     });
 
-  // Admission control: `inFlight` counts evaluations that have a lock, and the
-  // lock is held for the whole evaluation including its cleanup — so the limit
-  // caps real resource consumption (child processes, temp workspaces, CPU), not
-  // just a number shown on the page.
+  // Admission control. A slot represents an evaluation that is actually
+  // consuming resources (a CB child process, a temp workspace, the UIA call),
+  // and it is released ONLY when the evaluation itself settles — never when the
+  // HTTP deadline fires. Otherwise a timed-out request would free its slot while
+  // its evaluation still runs, and repeated timeouts would push the number of
+  // live evaluations past the limit.
   let inFlight = 0;
-  const withSlot = async <T>(work: () => Promise<T>): Promise<T | null> => {
+
+  /**
+   * Starts one evaluation and takes a slot for it.
+   *
+   * Returns `null` when every slot is busy (nothing was started). Otherwise the
+   * caller gets a waiter that settles with the evaluation's outcome; the slot
+   * is released by the evaluation's own settlement, whatever happens to the
+   * caller. `settled` tells the caller whether its waiter had already resolved.
+   */
+  function admit(
+    request: DelegationRequest,
+  ): { readonly waiter: Promise<DelegationDecision>; readonly inFlight: () => number } | null {
     if (inFlight >= maxConcurrent) {
       return null;
     }
     inFlight += 1;
-    try {
-      return await work();
-    } finally {
-      inFlight -= 1;
-    }
-  };
+    const evaluation = evaluate(request, {
+      now: options.now ?? DEMO_NOW,
+      cbRepoRoot: options.cbRepoRoot,
+      uiaRoot: options.uiaRoot,
+    });
+    // The slot is released here, attached to the evaluation — not to the HTTP
+    // request. `finally` on this chain runs even when nobody is waiting any
+    // more, and after cleanup inside the evaluation has finished.
+    void evaluation
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        inFlight -= 1;
+      });
+    return { waiter: evaluation, inFlight: () => inFlight };
+  }
 
-  /** Time-boxes an evaluation. The slot is released only by this promise. */
-  const deadline = (work: () => Promise<DelegationDecision>): Promise<DelegationDecision> =>
-    new Promise<DelegationDecision>((resolve, reject) => {
+  /**
+   * Stops waiting for an evaluation after the budget. The evaluation keeps its
+   * slot and keeps running; the HTTP side simply stops waiting for it, so no
+   * result can be rendered and therefore nothing can be persisted.
+   */
+  const withDeadline = <T>(
+    waiter: Promise<T>,
+  ): { readonly promise: Promise<T>; readonly timedOut: () => boolean } => {
+    let timedOut = false;
+    const promise = new Promise<T>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error("evaluation exceeded the demo budget"));
+        timedOut = true;
+        reject(new EvaluationTimeoutError(`evaluation exceeded the ${String(timeoutMs)} ms budget`));
       }, timeoutMs);
       timer.unref?.();
-      work().then(
-        (decision) => {
+      waiter.then(
+        (value) => {
+          clearTimeout(timer);
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
-          resolve(decision);
+          resolve(value);
         },
         (error: unknown) => {
+          clearTimeout(timer);
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
           reject(error instanceof Error ? error : new Error(String(error)));
         },
       );
     });
+    return { promise, timedOut: () => timedOut };
+  };
 
   const toResponse = (result: HttpResult): Response =>
     new Response(result.body, { status: result.status, headers: result.headers });
@@ -543,78 +625,65 @@ export function createHandler(
       );
     }
 
-    const outcome = await withSlot(async () => {
-      let decision: DelegationDecision;
-      try {
-        // Persistence is deliberately NOT passed to the evaluator. The decision
-        // is appended below, after it has been rendered and proven returnable,
-        // so a request that times out, crashes or overflows cannot leave a
-        // record behind, and a late completion can never append anything.
-        decision = await deadline(() =>
-          evaluate(validated.request, {
-            now: options.now ?? DEMO_NOW,
-            cbRepoRoot: options.cbRepoRoot,
-            uiaRoot: options.uiaRoot,
-          }),
-        );
-      } catch (error) {
-        // A crashed or timed-out evaluation is reported as an unestablishable
-        // result, never as an accept.
-        return {
-          kind: "failed" as const,
-          message: error instanceof Error ? error.message : String(error),
-        };
-      }
-      const bodyJson = JSON.stringify({ decision });
-      if (bodyJson.length > MAX_RESULT_BYTES) {
-        return { kind: "too_large" as const };
-      }
-      // From here the response is built; the only remaining failure would be
-      // writing the ledger, which must not lose the decision silently: if the
-      // append throws, the request fails closed instead of lying.
-      try {
-        persist(decision, ledgerPath);
-      } catch (error) {
-        return {
-          kind: "persist_failed" as const,
-          message: error instanceof Error ? error.message : String(error),
-        };
-      }
-      return { kind: "ok" as const, body: bodyJson };
-    });
-
-    if (outcome === null) {
+    // Admission first: a refused request starts nothing at all.
+    const admitted = admit(validated.request);
+    if (admitted === null) {
       return toResponse(
         failure(
           429,
           "too_many_requests",
           `At most ${String(maxConcurrent)} evaluations run at once; retry shortly.`,
-          {
-            limit: maxConcurrent,
-            in_flight: inFlight,
-          },
+          { limit: maxConcurrent, in_flight: inFlight },
           { "retry-after": String(BUSY_RETRY_AFTER_SECONDS) },
         ),
       );
     }
-    if (outcome.kind === "ok") {
-      return toResponse({ status: 200, body: outcome.body, headers: JSON_HEADERS });
+
+    const bounded = withDeadline(admitted.waiter);
+    let decision: DelegationDecision;
+    try {
+      decision = await bounded.promise;
+    } catch (error) {
+      // A crashed or timed-out evaluation is reported as an unestablishable
+      // result, never as an accept. A timed-out evaluation still holds its slot
+      // and still runs; nothing about it can reach the ledger, because only a
+      // decision returned here is ever persisted.
+      return toResponse(
+        failure(
+          503,
+          "evaluation_failed",
+          publicReason(error),
+          bounded.timedOut()
+            ? {
+                note: "The evaluation exceeded the budget and keeps occupying its slot until it finishes on its own. No decision was reached and nothing was appended to the audit ledger.",
+                in_flight: admitted.inFlight(),
+              }
+            : {
+                note: "No decision was reached and nothing was appended to the audit ledger.",
+                in_flight: admitted.inFlight(),
+              },
+        ),
+      );
     }
-    if (outcome.kind === "too_large") {
+
+    const bodyJson = JSON.stringify({ decision });
+    if (bodyJson.length > MAX_RESULT_BYTES) {
       return toResponse(failure(500, "result_too_large", "Decision document exceeds the demo budget."));
     }
-    if (outcome.kind === "persist_failed") {
+    // Persistence is deliberately NOT passed to the evaluator: the decision is
+    // appended here, after it has been rendered and proven returnable, so a
+    // request that times out, crashes or overflows cannot leave a record
+    // behind, and a late completion can never append anything.
+    try {
+      persist(decision, ledgerPath);
+    } catch (error) {
       return toResponse(
-        failure(503, "persistence_failed", outcome.message, {
+        failure(503, "persistence_failed", publicReason(error), {
           note: "The decision was computed but could not be recorded, so it is not reported as one.",
         }),
       );
     }
-    return toResponse(
-      failure(503, "evaluation_failed", outcome.message, {
-        note: "No decision was reached and nothing was appended to the audit ledger.",
-      }),
-    );
+    return toResponse({ status: 200, body: bodyJson, headers: JSON_HEADERS });
   }
 
   async function handle(request: Request): Promise<Response> {
@@ -713,7 +782,7 @@ export function createHandler(
             ),
           );
         }
-        return toResponse(json(200, { ...auditView(ledgerPath, tail), in_flight: inFlight }));
+        return toResponse(json(200, { ...ledgerView(auditView(ledgerPath, tail)), in_flight: inFlight }));
       }
       if (route === "/.well-known/agent-card.json") {
         if (method !== "GET") {
@@ -731,9 +800,8 @@ export function createHandler(
       }
       return toResponse(failure(404, "not_found", "No such route."));
     } catch (error) {
-      return toResponse(
-        failure(500, "internal_error", error instanceof Error ? error.message : String(error)),
-      );
+      console.error(`[demo] unhandled route error: ${error instanceof Error ? error.stack : String(error)}`);
+      return toResponse(failure(500, "internal_error", "the request could not be handled"));
     }
   }
 
