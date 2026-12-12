@@ -497,6 +497,13 @@ export function newRequestId(): string {
  * up to the value's closing quote — sibling keys in the same JSON object stay
  * readable. Escaped quotes inside the value are consumed correctly.
  */
+/**
+ * JSON-serialized headers: `"authorization": "…"` and its double-escaped form
+ * `\"authorization\": \"…\"` are redacted value-only — sibling keys in the same
+ * JSON object stay readable, escaped quotes inside values are consumed.
+ */
+const ESCAPED_JSON_AUTHORIZATION_PATTERN =
+  /((?:\\)+"authorization(?:\\+)"\s*:\s*(?:\\+)"(?:\\.|[^"\\])*?(?:\\+)")/g;
 const JSON_AUTHORIZATION_PATTERN = /("authorization"\s*:\s*")(?:\\.|[^"\\\n])*"/gi;
 /** Plain-text header form: the whole rest of the line is the field's value. */
 const AUTHORIZATION_PATTERN = /(authorization\s*[:=][^\n]*)/gi;
@@ -505,7 +512,8 @@ const CREDENTIAL_PATTERN =
 
 function redact(text: string): string {
   return text
-    .replace(JSON_AUTHORIZATION_PATTERN, '$1[REDACTED]"')
+    .replace(ESCAPED_JSON_AUTHORIZATION_PATTERN, '\\"authorization\\": \\"[REDACTED]\\"')
+    .replace(JSON_AUTHORIZATION_PATTERN, '"authorization":"[REDACTED]"')
     .replace(AUTHORIZATION_PATTERN, "authorization=[REDACTED]")
     .replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
 }

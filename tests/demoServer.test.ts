@@ -1298,7 +1298,7 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     // Sibling headers stay readable, in the message itself and serialized.
     expect(jsonHeaders.message).toContain('"x-trace-id": "trace-42"');
     expect(jsonHeaders.message).toContain('"accept": "text/html"');
-    expect(jsonHeaders.message).toContain('"authorization": "[REDACTED]"');
+    expect(jsonHeaders.message).toContain('"authorization":"[REDACTED]"');
 
     const jsonBasic = exceptionDetail(
       new Error('{"Authorization": "Basic dXNlcjpwYXNz", "x-request-id": "rid-9"}'),
@@ -1306,10 +1306,8 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     const basicLogged = JSON.stringify({ exception: jsonBasic });
     expect(basicLogged).not.toContain("dXNlcjpwYXNz");
     expect(jsonBasic.message).toContain('"x-request-id": "rid-9"');
-    expect(jsonBasic.message).toContain('"Authorization": "[REDACTED]"');
+    expect(jsonBasic.message).toContain('"authorization":"[REDACTED]"');
 
-    // A JSON object holding several headers: every authorization is redacted,
-    // everything else survives; escaped quotes inside the value are consumed.
     // A JSON object holding several headers: every authorization is redacted,
     // everything else survives; escaped quotes inside the value are consumed.
     const headerJson = JSON.stringify({
@@ -1327,6 +1325,28 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     expect(multiLogged).not.toContain("5f7b1a4c");
     expect(multiMessage).toContain("text/html");
     expect((multiMessage.match(/\[REDACTED\]/g) ?? []).length).toBe(2);
+    // Double-escaped JSON (a JSON string embedded in a JSON string): the key
+    // carries backslash-escaped quotes and so does the value; the credential
+    // is still removed whole and siblings survive.
+    const escaped = exceptionDetail(
+      new Error(String.raw`body {\"a\":\"1\", \"authorization\": \"Bearer sk-escaped-777\", \"b\":\"2\"}`),
+    );
+    const escapedLogged = JSON.stringify({ exception: escaped });
+    expect(escapedLogged).not.toContain("sk-escaped-777");
+    expect(escaped.message).toContain(String.raw`\"a\":\"1\"`);
+    expect(escaped.message).toContain(String.raw`\"b\":\"2\"`);
+    expect(escaped.message).toContain("[REDACTED]");
+
+    const escapedAws = exceptionDetail(
+      new Error(
+        String.raw`{\"authorization\": \"AWS4-HMAC-SHA256 Credential=AKID/x, Signature=sig9\", \"c\":\"3\"}`,
+      ),
+    );
+    const escapedAwsLogged = JSON.stringify({ exception: escapedAws });
+    expect(escapedAwsLogged).not.toContain("AKID/x");
+    expect(escapedAwsLogged).not.toContain("sig9");
+    expect(escapedAws.message).toContain(String.raw`\"c\":\"3\"`);
+
     // API keys / tokens / passwords / secrets keep their existing behaviour.
     const mixed = exceptionDetail(new Error("api_key=abc123 token=tok-9 password=pw-7 secret=s-5"));
     expect(JSON.stringify(mixed)).toContain("api_key=[REDACTED]");
