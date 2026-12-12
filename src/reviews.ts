@@ -173,7 +173,12 @@ export interface LifecycleEventInput {
   readonly effectiveAt: number;
 }
 
-/** Builds and validates a UIA §9.3 lifecycle event via the pinned library. */
+/**
+ * Builds and validates a UIA §9.3 lifecycle event via the pinned library.
+ * Returns the **validated** UIA event (`validated.value`), not the raw input:
+ * downstream `applyLifecycle` must consume exactly what the boundary accepted,
+ * so a coercible-but-invalid input can never reach the transition engine.
+ */
 export function buildLifecycleEvent(
   input: LifecycleEventInput,
   uia: UiaModule,
@@ -192,7 +197,7 @@ export function buildLifecycleEvent(
       `Lifecycle event rejected by UIA boundary validation: ${validated.error?.message ?? "unknown"}`,
     );
   }
-  return { event: event as Record<string, unknown>, newState: input.newState };
+  return { event: validated.value as Record<string, unknown>, newState: input.newState };
 }
 
 /**

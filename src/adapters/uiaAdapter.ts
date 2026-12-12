@@ -476,18 +476,33 @@ export function applyAcceptanceUpgrade(
   const upgradeNotes: string[] = [];
   let upgraded: EvidenceCheck | null = null;
   const profile = ctx.profile;
+  // Issue #24 audit: the grounding policy is explicitly consumed. Only the
+  // registered variant is supported; any other value (e.g. a future or
+  // hand-written profile document) fails closed — no record may upgrade,
+  // because its grounding was never evaluated under a known rule.
+  const groundingPolicy = profile?.groundingPolicy ?? "ALL_GROUNDED_IN_EVALUATION";
+  const groundingPolicySupported = groundingPolicy === "ALL_GROUNDED_IN_EVALUATION";
+  if (!groundingPolicySupported) {
+    upgradeNotes.push(
+      `Grounding policy ${groundingPolicy} is not supported by this gateway; acceptance records are not evaluated (fail-closed).`,
+    );
+  }
   for (const entry of records) {
     const record = entry.record as Record<string, unknown> | null;
     if (record === null || typeof record !== "object") continue;
-    // Gateway-side grounding check (profile rule ALL_GROUNDED_IN_EVALUATION,
-    // also the demo.strict v0 rule): every grounding assessment id must be a
-    // validated assessment record in this evaluation, and the list must be
-    // non-empty. An empty grounding never upgrades.
+    // Gateway-side grounding check (rule ALL_GROUNDED_IN_EVALUATION, also the
+    // demo.strict v0 rule): every grounding assessment id must be a validated
+    // assessment record in this evaluation, and the list must be non-empty.
+    // An empty grounding never upgrades.
     const grounding = Array.isArray(record.grounding_assessments)
       ? (record.grounding_assessments as unknown[]).map(String)
       : [];
-    const grounded = grounding.length > 0 && grounding.every((id) => ctx.assessmentIds.has(id));
+    const grounded =
+      groundingPolicySupported && grounding.length > 0 && grounding.every((id) => ctx.assessmentIds.has(id));
     if (!grounded) {
+      if (!groundingPolicySupported) {
+        continue;
+      }
       upgradeNotes.push(
         `Acceptance ${String(record.acceptance_id)} ignored: grounding assessments are not present in this evaluation.`,
       );

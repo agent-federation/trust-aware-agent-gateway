@@ -27,7 +27,9 @@ import { evaluateDelegation } from "../src/orchestrator.js";
 import { LOCAL_ACCEPTANCE_PROFILE, resolvePolicyProfile } from "../src/registry.js";
 import {
   applyAcceptanceLifecycle,
+  buildLifecycleEvent,
   FileReviewStore,
+  lifecyclePolicyFor,
   MemoryReviewStore,
   recordOperatorReview,
   revokeAcceptance,
@@ -361,10 +363,193 @@ describe("profile-driven provenance path over the real UIA (Issue #24)", () => {
       }
     },
   );
+
+  test.skipIf(!UIA_AVAILABLE)("REJECTED verdict can never upgrade provenance (audit)", async () => {
+    const uia = await loadUia(REPO_ROOT, uiaConfig());
+    const result = await evaluateUiaProof(
+      {
+        ...partialRequest(),
+        acceptanceRecords: [
+          await operatorRecord(uia, { verdict: "REJECTED", grounding: ["assess:demo.assessor:partial"] }),
+        ],
+        reviewContextScope: profile.contextScope,
+        localAcceptance: profile,
+      },
+      REPO_ROOT,
+      uiaConfig(),
+    );
+    expect(result.provenance.status).toBe("insufficient");
+    expect(
+      result.provenance.diagnostics.some((line) => line.includes("NOT_APPLICABLE (DECISION_REJECTED)")),
+    ).toBe(true);
+  });
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "UIA errors fail closed: an errored applicability result is never positive (audit)",
+    async () => {
+      const uia = await loadUia(REPO_ROOT, uiaConfig());
+      const record = (await operatorRecord(uia, { grounding: ["assess:demo.assessor:partial"] })).record;
+      const stubFailingUia = {
+        isAcceptable: () => ({ ok: false, error: { message: "E_UNKNOWN_BOUNDARY_REJECTED: boom" } }),
+      } as unknown as UiaModule;
+      const base = makeCheck({
+        check: "provenance",
+        status: "insufficient",
+        source: "uia-refimpl",
+        diagnostics: ["required proof not satisfied"],
+      });
+      const result = applyAcceptanceUpgrade(base, [{ record, lifecycleState: "ACTIVE" }], {
+        uia: stubFailingUia,
+        identityVersionId: BOUND_VERSION,
+        assessmentIds: new Set(["assess:demo.assessor:partial"]),
+        scope: profile.contextScope,
+        profile,
+      });
+      expect(result.status).toBe("insufficient");
+      expect(result.diagnostics.some((line) => line.includes("could not be evaluated"))).toBe(true);
+    },
+  );
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "an unsupported grounding policy fails closed: no record may upgrade (audit)",
+    async () => {
+      const uia = await loadUia(REPO_ROOT, uiaConfig());
+      const record = (await operatorRecord(uia, { grounding: ["assess:demo.assessor:partial"] })).record;
+      const base = makeCheck({
+        check: "provenance",
+        status: "insufficient",
+        source: "uia-refimpl",
+        diagnostics: ["required proof not satisfied"],
+      });
+      const forgedProfile = {
+        ...profile,
+        groundingPolicy: "ANY_SINGLE_GROUNDED",
+      } as unknown as typeof profile;
+      const result = applyAcceptanceUpgrade(base, [{ record, lifecycleState: "ACTIVE" }], {
+        uia,
+        identityVersionId: BOUND_VERSION,
+        assessmentIds: new Set(["assess:demo.assessor:partial"]),
+        scope: profile.contextScope,
+        profile: forgedProfile,
+      });
+      expect(result.status).toBe("insufficient");
+      expect(result.diagnostics.some((line) => line.includes("not supported"))).toBe(true);
+    },
+  );
 });
 
 describe("lifecycle through the pinned UIA library (Issue #24)", () => {
   const profile = LOCAL_ACCEPTANCE_PROFILE;
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "buildLifecycleEvent returns the UIA-validated event, not the raw input (audit)",
+    async () => {
+      const uia = await loadUia(REPO_ROOT, uiaConfig());
+      const built = buildLifecycleEvent(
+        {
+          acceptanceId: "acceptance:operator:test",
+          newState: "REVOKED",
+          transitionReason: "audit: validated event boundary",
+          evidenceRefs: ["evidence:audit"],
+          effectiveAt: REVIEW_AT,
+        },
+        uia,
+      );
+      // The validated value is the frozen, UIA-owned copy: it re-validates at
+      // the boundary and is not the caller's raw object.
+      const revalidated = uia.createLocalAcceptanceLifecycleEvent(built.event);
+      expect(revalidated.ok).toBe(true);
+      expect((built.event as Record<string, unknown>).transition_reason).toBe(
+        "audit: validated event boundary",
+      );
+      expect(Object.isFrozen(built.event)).toBe(true);
+      // And applyLifecycle receives exactly the validated event: it accepts
+      // it without a mechanism failure (event must reference the record's
+      // own acceptance id, per UIA).
+      const record = recordOperatorReview(
+        {
+          targetRef: "t",
+          identityVersionId: BOUND_VERSION,
+          verdict: "ACCEPTED",
+          decidedBy: "operator:demo.human",
+          decidedAt: REVIEW_AT,
+          groundingAssessmentIds: ["a1"],
+          justification: "approved",
+        },
+        uia,
+        new MemoryReviewStore(),
+      );
+      const builtForRecord = buildLifecycleEvent(
+        {
+          acceptanceId: record.acceptanceId,
+          newState: "REVOKED",
+          transitionReason: "audit: validated event boundary",
+          evidenceRefs: ["evidence:audit"],
+          effectiveAt: REVIEW_AT,
+        },
+        uia,
+      );
+      const result = uia.applyLifecycle(
+        record.record,
+        builtForRecord.event,
+        "ACTIVE",
+        { basis: profile.temporalBasis, declared: {}, trust: {} },
+        lifecyclePolicyFor(profile),
+      );
+      expect(result.ok).toBe(true);
+      expect((result.value as { status: string }).status).toBe("TRANSITIONED");
+    },
+  );
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "a corrupt latest entry fails closed and never falls back to an earlier ACTIVE entry (audit)",
+    async () => {
+      const uia = await loadUia(REPO_ROOT, uiaConfig());
+      const valid = (await operatorRecord(uia, { grounding: ["assess:demo.assessor:partial"] })).record;
+      const corrupt = {
+        ...(valid as Record<string, unknown>),
+        acceptance_id: (valid as Record<string, unknown>).acceptance_id,
+        grounding_assessments: "not-an-array",
+      } as Record<string, unknown>;
+      // The orchestrator passes one entry per acceptance id (latest wins);
+      // model that contract directly: only the corrupt entry is evaluated.
+      const result = await evaluateUiaProof(
+        {
+          ...partialRequest(),
+          acceptanceRecords: [{ record: corrupt, lifecycleState: "ACTIVE" }],
+          reviewContextScope: profile.contextScope,
+          localAcceptance: profile,
+        },
+        REPO_ROOT,
+        uiaConfig(),
+      );
+      expect(result.provenance.status).toBe("insufficient");
+      // And when only the valid-but-superseded entry is present alongside a
+      // corrupt latest one under the same acceptance id, the upgrade loop
+      // records the corrupt one and never resurrects the superseded state.
+      const superseded = applyAcceptanceUpgrade(
+        makeCheck({
+          check: "provenance",
+          status: "insufficient",
+          source: "uia-refimpl",
+          diagnostics: ["required proof not satisfied"],
+        }),
+        [
+          { record: valid, lifecycleState: "REVOKED" },
+          { record: corrupt, lifecycleState: "REVOKED" },
+        ],
+        {
+          uia,
+          identityVersionId: BOUND_VERSION,
+          assessmentIds: new Set(["assess:demo.assessor:partial"]),
+          scope: profile.contextScope,
+          profile,
+        },
+      );
+      expect(superseded.status).toBe("insufficient");
+      expect(superseded.diagnostics.some((line) => line.includes("grounding assessments"))).toBe(true);
+    },
+  );
 
   test.skipIf(!UIA_AVAILABLE)("revokeAcceptance moves the latest entry to REVOKED, verifiably", async () => {
     const uia = await loadUia(REPO_ROOT, uiaConfig());

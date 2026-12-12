@@ -144,7 +144,7 @@ tool.
 | `SUSPENDED` | not applicable (hardcoded) | not applicable — documented conservative choice; suspension pauses until explicit `REINSTATED` |
 | `REVOKED` / `EXPIRED` | not applicable | terminal, never applicable; transitions via UIA `applyLifecycle` under the profile's transition table |
 | Temporal basis | `published_at` | `DECIDED_AT` (the record's `decided_at`) |
-| Grounding policy | every grounding id present in the evaluation, non-empty | same rule, named `ALL_GROUNDED_IN_EVALUATION` |
+| Grounding policy | every grounding id present in the evaluation, non-empty | same rule, named `ALL_GROUNDED_IN_EVALUATION`; the only supported variant — any other value in profile data fails closed (records are never evaluated, never upgrade) |
 | Upgrade allowed | `insufficient` → `ok` only | `insufficient` → `ok` only; never overrides `failed`/`error`/`unavailable` |
 | `POLICY_REQUIRED` / `NOT_APPLICABLE` | never positive evidence | never positive evidence, on any layer; `POLICY_REQUIRED` keeps the decision at `needs_review` — a missing applicability policy never makes the profile softer |
 

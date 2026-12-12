@@ -120,7 +120,15 @@ async function main(): Promise<void> {
     (await import('../src/adapters/uiaAdapter.js')).defaultUiaRoot(REPO_ROOT);
   const profileOutcomes: string[] = [];
   let scenarios4and5ok = true;
-  if (typeof uiaRoot === 'string') {
+  if (typeof uiaRoot !== 'string') {
+    // The five-scenario demo is the acceptance run: without the pinned UIA
+    // checkout scenarios 4-5 cannot run, and a skipped scenario must never
+    // count as DEMO PASS.
+    console.error('DEMO FAIL: no UIA checkout found; scenarios 4-5 cannot be demonstrated.');
+    process.exitCode = 1;
+    return;
+  }
+  {
     const { loadUia } = await import('../src/adapters/uiaAdapter.js');
     const { FileReviewStore, recordOperatorReview, revokeAcceptance } = await import('../src/reviews.js');
     const { LOCAL_ACCEPTANCE_PROFILE } = await import('../src/registry.js');
@@ -172,10 +180,11 @@ async function main(): Promise<void> {
     // The profile scenarios append two audited decisions; record them so the
     // final audit-count check below stays exact.
     profileOutcomes.push(upgraded.decision, revoked.decision);
-    scenarios4and5ok = upgraded.decision === 'accepted' && revoked.decision === 'needs_review';
-  } else {
-    console.log('Scenario 4/5 (demo.strict.local_acceptance): SKIPPED — no UIA checkout found.\n');
-    // scenarios without the UIA checkout cannot demonstrate the profile.
+    scenarios4and5ok =
+      upgraded.decision === 'accepted' &&
+      upgraded.policyProfile === 'demo.strict.local_acceptance' &&
+      revoked.decision === 'needs_review' &&
+      revoked.policyProfile === 'demo.strict.local_acceptance';
   }
 
   const decisions = [accepted.decision, rejected.decision, needsReview.decision];
