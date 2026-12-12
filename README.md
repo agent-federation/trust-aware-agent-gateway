@@ -351,9 +351,13 @@ approval; their specifications and repositories remain unchanged.
 - **Who may vouch is data, not code** (Issue #22). The trusted assessors come
   from [`fixtures/assessors.json`](fixtures/assessors.json): each entry states
   its `trustBasis`, who added it and whether its assessments are signed at all.
-  The evaluation hands exactly those ids to UIA as `trusted_assessors`, and every
-  decision records the registry it was read from plus the list it used — so a
-  decision can be reproduced against a specific registry revision.
+  The evaluation hands exactly those ids to UIA as `trusted_assessors`. Ids are
+  canonicalised (case-folded, NFKC) before every comparison and before they
+  reach UIA, so one domain has one identity and self-attestation cannot be
+  spelled around. Every decision records the registry, its **content digest**
+  and the list it used, and that digest is part of the decision id: a decision
+  cannot be reproduced against a different trust configuration, even one whose
+  id list is identical.
 - The one registered assessor, `domain:demo.assessor`, is a **local demo
   anchor** with unsigned fixture evidence. Trusting it is a demo assumption
   recorded in that file, not a protocol or global trust decision.

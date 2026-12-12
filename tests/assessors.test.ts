@@ -14,6 +14,7 @@ import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
 import {
   ASSESSOR_REGISTRY_VERSION,
   AssessorRegistryError,
+  canonicalDomainId,
   forbiddenAssessorIds,
   loadAssessorRegistry,
   parseAssessorRegistry,
@@ -296,5 +297,251 @@ describe("assessor registry: what the demo serves matches what it enforces", () 
     expect(body.trustBasis.trustedAssessors).toEqual(trustedAssessorIds(registry));
     expect(body.trustBasis.assessorRegistry).toBe("fixtures/assessors.json");
     expect(body.trustBasis.note).toContain("not a protocol or global trust decision");
+  });
+});
+
+// ---- audit round 1: F-01 (case bypass) and F-02 (digest not bound) --------
+
+describe("assessor registry: F-01 self-attestation cannot be bypassed by spelling", () => {
+  const GATEWAY_SPELLINGS = [
+    "domain:DEMO.GATEWAY",
+    "domain:Demo.Gateway",
+    "domain:demo.Gateway",
+    "domain:DEMO.gateway",
+    "  domain:demo.gateway  ",
+  ];
+
+  test("every casing of the gateway's own domain is refused", () => {
+    for (const id of GATEWAY_SPELLINGS) {
+      // Refused either as a malformed id (padding) or as self-attestation —
+      // never accepted.
+      expect(() => parseAssessorRegistry(registryWith([entry({ id })])), id).toThrow(
+        /its own assessor|not a domain id/,
+      );
+    }
+  });
+
+  test("a canonicalisation-stable spelling is refused specifically as self-attestation", () => {
+    // These pass the format check, so canonical comparison is the only thing
+    // standing between them and a registered gateway.
+    for (const id of ["domain:DEMO.GATEWAY", "domain:Demo.Gateway", "domain:demo.Gateway"]) {
+      const problems = validateAssessorEntry(entry({ id }), "assessors[0]");
+      expect(problems.join(" "), id).toContain("its own assessor");
+      expect(problems.join(" "), id).not.toContain("not a domain id");
+    }
+  });
+
+  test("every casing of a target's participant id is refused", () => {
+    for (const id of [
+      "participant:DEMO.ANALYSIS-AGENT",
+      "Participant:demo.analysis-agent",
+      "participant:Demo.Analysis-Agent",
+    ]) {
+      expect(() => parseAssessorRegistry(registryWith([entry({ id })])), id).toThrow(
+        /target must never attest itself|not a domain id/,
+      );
+    }
+  });
+
+  test("the canonical form is what the registry and evaluation expose", () => {
+    const registry = parseAssessorRegistry(registryWith([entry({ id: "domain:Reviewer.Example" })]));
+    // One identity for one domain: what UIA is given is canonical.
+    expect(trustedAssessorIds(registry)).toEqual(["domain:reviewer.example"]);
+    expect(canonicalDomainId("Domain:Reviewer.Example")).toBe("domain:reviewer.example");
+  });
+
+  test("two spellings of one domain are one assessor, not two", () => {
+    expect(() =>
+      parseAssessorRegistry(
+        registryWith([entry({ id: "domain:dup.example" }), entry({ id: "domain:DUP.example" })]),
+      ),
+    ).toThrow(/declared twice/);
+  });
+
+  test("the forbidden set is canonical too, so its own comparisons cannot drift", () => {
+    for (const id of forbiddenAssessorIds()) {
+      expect(id).toBe(canonicalDomainId(id));
+    }
+  });
+
+  test("a legitimately different domain is still accepted", () => {
+    // Guards against over-correction: canonicalisation must not reject
+    // neighbours of the gateway's domain.
+    const registry = parseAssessorRegistry(
+      registryWith([entry({ id: "domain:demo.gateway-other" }), entry({ id: "domain:demo.assessors" })]),
+    );
+    expect(trustedAssessorIds(registry)).toEqual(["domain:demo.gateway-other", "domain:demo.assessors"]);
+  });
+});
+
+describe("assessor registry: F-02 the decision is bound to the registry's content", () => {
+  integrationTest("the registry carries a content digest that changes with any entry field", async () => {
+    const base = loadAssessorRegistry(REPO_ROOT);
+    expect(base.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    // Same ids, different trust basis: the id list cannot tell these apart.
+    const rewritten = parseAssessorRegistry(
+      registryWith([entry({ id: "domain:demo.assessor", trustBasis: "A different, longer trust story." })]),
+    );
+    expect(trustedAssessorIds(rewritten)).toEqual(["domain:demo.assessor"]);
+    expect(rewritten.digest).not.toBe(base.digest);
+
+    // A key appearing changes it too.
+    const keyed = parseAssessorRegistry(
+      registryWith([
+        entry({ id: "domain:demo.assessor", attestation: "detached-signature", publicKey: "ed25519:abc" }),
+      ]),
+    );
+    expect(keyed.digest).not.toBe(base.digest);
+    expect(keyed.digest).not.toBe(rewritten.digest);
+  });
+
+  integrationTest("the same registry always yields the same digest, whatever the field order", async () => {
+    const first = parseAssessorRegistry(registryWith([entry({ id: "domain:x.example" })]));
+    const second = parseAssessorRegistry(registryWith([entry({ id: "domain:x.example" })]));
+    expect(first.digest).toBe(second.digest);
+    // Key order inside an entry must not matter: build the same entry with its
+    // keys in reverse order.
+    const reversedEntry = Object.fromEntries(Object.entries(entry({ id: "domain:x.example" })).reverse());
+    expect(parseAssessorRegistry(registryWith([reversedEntry])).digest).toBe(first.digest);
+  });
+
+  integrationTest(
+    "changing the registry changes the decision id, with request and checks identical",
+    async () => {
+      const request = {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: VALID,
+        policyProfile: "demo.strict",
+      };
+      const base = {
+        now: DEMO_NOW,
+        ...(CB_ROOT === null ? {} : { cbRepoRoot: CB_ROOT }),
+        ...(UIA_ROOT === null ? {} : { uiaRoot: UIA_ROOT }),
+      };
+
+      // Decision A under the checked-in registry.
+      const first = await evaluateDelegation(request, base);
+      expect(first.decision).toBe("accepted");
+
+      // Decision B: the SAME ids, so the same checks and the same verdict, but the
+      // registry's content differs (a rewritten trust basis).
+      const rewritten = writeRegistry(
+        registryWith([
+          entry({
+            id: "domain:demo.assessor",
+            kind: "demo-anchor",
+            trustBasis: "Rewritten trust basis: same id, different story about why it counts.",
+            addedBy: "test",
+          }),
+        ]),
+      );
+      const second = await evaluateDelegation(request, { ...base, assessorRegistryPath: rewritten });
+      expect(second.decision).toBe(first.decision);
+
+      // Proof that nothing else changed: same checks, same verdict.
+      expect(JSON.stringify(second.checks)).toBe(JSON.stringify(first.checks));
+      expect(second.reproducibility.assessorRegistryDigest).not.toBe(
+        first.reproducibility.assessorRegistryDigest,
+      );
+      // ...and the ids still differ. This is the finding, inverted.
+      expect(second.decisionId).not.toBe(first.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a decision made without a readable registry is bound to 'no registry'",
+    async () => {
+      const broken = writeRegistry("{ not json");
+      const result = await evaluateDelegation(
+        {
+          taskRef: "task:demo.analysis",
+          targetRef: "target:demo.analysis-agent",
+          invocations: VALID,
+          policyProfile: "demo.strict",
+        },
+        {
+          now: DEMO_NOW,
+          ...(CB_ROOT === null ? {} : { cbRepoRoot: CB_ROOT }),
+          ...(UIA_ROOT === null ? {} : { uiaRoot: UIA_ROOT }),
+          assessorRegistryPath: broken,
+        },
+      );
+      expect(result.reproducibility.assessorRegistryDigest).toBeNull();
+      // A full registry and a missing one can never produce the same id.
+      const healthy = await evaluateDelegation(
+        {
+          taskRef: "task:demo.analysis",
+          targetRef: "target:demo.analysis-agent",
+          invocations: VALID,
+          policyProfile: "demo.strict",
+        },
+        {
+          now: DEMO_NOW,
+          ...(CB_ROOT === null ? {} : { cbRepoRoot: CB_ROOT }),
+          ...(UIA_ROOT === null ? {} : { uiaRoot: UIA_ROOT }),
+        },
+      );
+      expect(healthy.decisionId).not.toBe(result.decisionId);
+    },
+    120_000,
+  );
+
+  test("the decision id material is explicit about the trust basis it binds", async () => {
+    const { decisionIdFromMaterial } = await import("../src/orchestrator.js");
+    const base = {
+      checks: [],
+      decision: "accepted" as const,
+      evaluatedAt: "2023-11-14T22:13:20.000Z",
+      request: {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: VALID,
+        policyProfile: "demo.strict",
+      },
+    };
+    const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
+    const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });
+    const without = decisionIdFromMaterial({ ...base, trustBasis: null });
+    expect(new Set([withA, withB, without]).size).toBe(3);
+    // Deterministic: same material, same id.
+    expect(decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" })).toBe(withA);
+  });
+});
+
+describe("assessor registry: schema precision (audit notes)", () => {
+  test("attestation modes have explicit, enforced semantics", () => {
+    // none: an unsigned assessor cannot publish a key.
+    expect(() =>
+      parseAssessorRegistry(registryWith([entry({ attestation: "none", publicKey: "k" })])),
+    ).toThrow(/no key to publish/);
+    // detached-signature: a key is mandatory.
+    expect(() =>
+      parseAssessorRegistry(registryWith([entry({ attestation: "detached-signature", publicKey: null })])),
+    ).toThrow(/names no publicKey/);
+    // credential: the key may live in the credential, so null is allowed.
+    expect(() =>
+      parseAssessorRegistry(registryWith([entry({ attestation: "credential", publicKey: null })])),
+    ).not.toThrow();
+    expect(() =>
+      parseAssessorRegistry(registryWith([entry({ attestation: "credential", publicKey: "ed25519:abc" })])),
+    ).not.toThrow();
+  });
+
+  test("unknown fields are refused, so a typo cannot silently drop a guarantee", () => {
+    // `trustBasiss` looks like a trust basis and is not one.
+    expect(() => parseAssessorRegistry(registryWith([entry({ trustBasiss: "oops" })]))).toThrow(
+      /unknown field "trustBasiss"/,
+    );
+    // A field a future schema might add is refused until this code knows it.
+    expect(() => parseAssessorRegistry(registryWith([entry({ revokedAt: "2026-01-01" })]))).toThrow(
+      /unknown field "revokedAt"/,
+    );
+  });
+
+  test("the checked-in registry passes the stricter schema", () => {
+    expect(() => loadAssessorRegistry(REPO_ROOT)).not.toThrow();
   });
 });

@@ -71,6 +71,7 @@ function fakeDecision(
       trustedAssessor: "domain:demo.assessor",
       trustedAssessors: ["domain:demo.assessor"],
       assessorRegistry: "fixtures/assessors.json",
+      assessorRegistryDigest: "sha256:test-fixture",
       gatewayDomain: "domain:demo.gateway",
       note: "n",
     },

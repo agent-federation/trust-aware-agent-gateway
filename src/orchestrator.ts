@@ -100,6 +100,11 @@ export interface DelegationDecision {
     readonly trustedAssessors: readonly string[];
     /** Registry the list was read from, repo-relative. */
     readonly assessorRegistry: string;
+    /**
+     * sha256 of the registry's content — what the decision id is bound to.
+     * Null when the registry could not be read (no trust configuration).
+     */
+    readonly assessorRegistryDigest: string | null;
     readonly gatewayDomain: string;
     readonly note: string;
   };
@@ -169,16 +174,42 @@ function canonicalize(value: unknown): string {
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(",")}}`;
 }
 
+/**
+ * The material a decision id binds. `trustBasis` is the assessor registry's
+ * CONTENT digest, not its path (audit F-02): the same path holds different
+ * trust configuration after an edit, and a rewrite of an entry's trust basis or
+ * key can leave the id list identical. Including the digest means two decisions
+ * made under different registries can never share an id.
+ */
+export interface DecisionIdMaterial {
+  readonly checks: readonly EvidenceCheck[];
+  readonly decision: Decision;
+  readonly evaluatedAt: string;
+  readonly request: DelegationRequest;
+  readonly trustBasis: string | null;
+}
+
+export function decisionIdFromMaterial(material: DecisionIdMaterial): string {
+  const digest = createHash("sha256").update(canonicalize(material)).digest("hex");
+  return `decision:sha256:${digest.slice(0, 16)}`;
+}
+
 function decisionIdFor(
   request: DelegationRequest,
   checks: readonly EvidenceCheck[],
   decision: Decision,
   evaluatedAt: string,
+  registry: AssessorRegistry | null,
 ): string {
-  const digest = createHash("sha256")
-    .update(canonicalize({ checks, decision, evaluatedAt, request }))
-    .digest("hex");
-  return `decision:sha256:${digest.slice(0, 16)}`;
+  return decisionIdFromMaterial({
+    checks,
+    decision,
+    evaluatedAt,
+    request,
+    // A decision that could not read the registry still binds "no registry":
+    // null is a value, not an omission.
+    trustBasis: registry?.digest ?? null,
+  });
 }
 
 function reproducibilityMetadata(registry: AssessorRegistry | null): DelegationDecision["reproducibility"] {
@@ -193,6 +224,7 @@ function reproducibilityMetadata(registry: AssessorRegistry | null): DelegationD
     trustedAssessor: registry === null ? "unresolved" : trustedAssessorIds(registry).join(", "),
     trustedAssessors: registry === null ? [] : trustedAssessorIds(registry),
     assessorRegistry: registry?.source ?? "unresolved",
+    assessorRegistryDigest: registry?.digest ?? null,
     gatewayDomain: GATEWAY_DOMAIN,
     note:
       registry === null
@@ -208,7 +240,8 @@ function needsReviewResolution(
 ): DelegationDecision {
   return {
     decision: "needs_review",
-    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt),
+    // Resolution failed before the registry was read; the id says so explicitly.
+    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt, null),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -412,7 +445,7 @@ export async function evaluateDelegation(
 
   const result = {
     decision: policy.decision,
-    decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt),
+    decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt, assessorRegistry),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,

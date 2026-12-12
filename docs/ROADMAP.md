@@ -39,13 +39,20 @@ repo trustworthy to judges at a glance.
 
 ## Tier 2 — medium effort, protocol-deepening
 
-### 6. Second assessor / assessor registry — **done (#22)**
-The registry exists: `fixtures/assessors.json`, validating `trustBasis`,
-`addedBy`, attestation mode and key, refusing self-attestation and failing
-closed if unreadable. The evaluation reads its ids as `trusted_assessors`.
-Remaining: a **second** assessor with real (even if only locally signed)
-evidence, so the demo shows a decision that depends on *which* assessor vouched
-rather than on one fixed anchor.
+### 6. Second assessor / assessor registry — **mechanism done (#22); trust system still open**
+What exists is the *mechanism*: `fixtures/assessors.json` with validated
+`trustBasis`/`addedBy`/attestation/key, canonical (case-folded) ids, refused
+self-attestation, a content digest bound into the decision id, and fail-closed
+loading. The evaluation reads its ids as `trusted_assessors`.
+
+That is **not** an independent trust system yet, and should not be read as one:
+there is exactly one registered assessor, it is the demo anchor, and its
+evidence is unsigned (`attestation: "none"`). The registry makes the assumption
+visible and auditable; it does not make it true.
+
+Still open here: a **second** assessor with real (even if only locally signed)
+evidence, so a decision visibly depends on *which* assessor vouched rather than
+on one fixed anchor. That needs #23 for the evidence side.
 
 ### 7. Signed evidence bundles
 Sign the target/assessment fixtures (UIA credentials or detached signatures)

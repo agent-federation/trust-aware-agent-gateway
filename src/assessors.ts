@@ -18,11 +18,14 @@
 //   `needs_review`, never an accept and never a silent fallback to the old
 //   hard-coded anchor.
 
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { GATEWAY_DOMAIN, listTargetRefs, resolveTargetRef } from "./registry.js";
 
 export const ASSESSOR_REGISTRY_VERSION = "assessors:local:v1";
+/** Prefix on the registry content digest, so it reads as a digest at a glance. */
+export const ASSESSOR_DIGEST_PREFIX = "sha256:";
 
 export type AssessorKind = "demo-anchor" | "operator" | "third-party";
 
@@ -47,6 +50,15 @@ export interface AssessorRegistry {
   readonly assessors: readonly AssessorEntry[];
   /** Repo-relative path the registry was read from, for evidence and reproducibility. */
   readonly source: string;
+  /**
+   * sha256 over the registry's CONTENT (canonical JSON of the parsed document).
+   *
+   * Audit F-02: the path is not an identity — the same path holds different
+   * content after an edit, and `trustBasis`/`publicKey` can change while the id
+   * list stays identical. The digest is what binds a decision to the exact
+   * trust configuration it was made under, and it feeds `decisionIdFor`.
+   */
+  readonly digest: string;
 }
 
 export class AssessorRegistryError extends Error {
@@ -64,6 +76,21 @@ const ATTESTATIONS: readonly AssessorEntry["attestation"][] = ["none", "detached
 const DOMAIN_ID = /^domain:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
 
 /**
+ * The canonical form of a domain id: lowercase, NFKC-normalised.
+ *
+ * Security-relevant, not cosmetic (audit F-01). The format check accepts mixed
+ * case, while the self-attestation check compares identifiers — two different
+ * comparisons. Without canonicalisation `domain:DEMO.GATEWAY` passes the format
+ * check and fails to match the gateway's own `domain:demo.gateway`, which
+ * registers the gateway as its own assessor under another spelling. Every
+ * comparison in this module (forbidden ids, duplicates, the ids handed to UIA)
+ * goes through this function, so there is one identity for one domain.
+ */
+export function canonicalDomainId(id: string): string {
+  return id.normalize("NFKC").trim().toLowerCase();
+}
+
+/**
  * Domains that can never appear in the registry: the gateway must not be its
  * own evidence, and a target must not vouch for itself.
  */
@@ -72,7 +99,11 @@ export function forbiddenAssessorIds(): readonly string[] {
   // partial variants are the same agent), so the list is de-duplicated: it is a
   // set of forbidden identities, not of registry rows.
   return [
-    ...new Set([GATEWAY_DOMAIN, ...listTargetRefs().map((ref) => resolveTargetRef(ref).participantId)]),
+    ...new Set(
+      [GATEWAY_DOMAIN, ...listTargetRefs().map((ref) => resolveTargetRef(ref).participantId)].map(
+        canonicalDomainId,
+      ),
+    ),
   ];
 }
 
@@ -94,15 +125,18 @@ export function validateAssessorEntry(value: unknown, at: string): string[] {
     if (!DOMAIN_ID.test(entry.id)) {
       problems.push(`${at}.id "${entry.id}" is not a domain id (domain:<name>)`);
     }
-    if (entry.id === GATEWAY_DOMAIN) {
+    // Compare CANONICAL ids on both sides: the format check above is
+    // case-insensitive, so a case-sensitive comparison here would be a bypass
+    // (audit F-01).
+    const canonical = canonicalDomainId(entry.id);
+    const forbidden = forbiddenAssessorIds().map(canonicalDomainId);
+    if (canonical === canonicalDomainId(GATEWAY_DOMAIN)) {
       problems.push(
-        `${at}.id "${String(entry.id)}" is the gateway itself; the gateway must never be its own assessor`,
+        `${at}.id "${String(entry.id)}" is the gateway itself (canonical "${canonical}"); the gateway must never be its own assessor`,
       );
-    }
-    const forbidden = forbiddenAssessorIds();
-    if (entry.id !== GATEWAY_DOMAIN && forbidden.includes(entry.id)) {
+    } else if (forbidden.includes(canonical)) {
       problems.push(
-        `${at}.id "${String(entry.id)}" belongs to a registered target; a target must never attest itself`,
+        `${at}.id "${String(entry.id)}" belongs to a registered target (canonical "${canonical}"); a target must never attest itself`,
       );
     }
   }
@@ -119,12 +153,38 @@ export function validateAssessorEntry(value: unknown, at: string): string[] {
   if (!ATTESTATIONS.includes(entry.attestation as AssessorEntry["attestation"])) {
     problems.push(`${at}.attestation must be one of ${ATTESTATIONS.join(", ")}`);
   }
+  // Attestation modes, spelled out (audit note):
+  //   none                — unsigned fixture/mock evidence; a claim with no
+  //                         cryptographic strength, recorded so it cannot pass
+  //                         for a verified one. publicKey must be null.
+  //   detached-signature  — assessments carry a detached signature; the party's
+  //                         key must be named here to verify it.
+  //   credential          — assessments arrive as UIA credentials; the key may
+  //                         be named (recommended) or live in the credential
+  //                         itself, so null is allowed here and only here.
+  // At v1 nothing verifies signatures yet (that is #23); these fields record
+  // the intended strength, and the loader refuses contradictory combinations.
   const hasKey = isNonEmptyString(entry.publicKey);
   if (entry.publicKey !== null && typeof entry.publicKey !== "string") {
     problems.push(`${at}.publicKey must be a string or null`);
   }
   if (entry.attestation === "detached-signature" && !hasKey) {
     problems.push(`${at} claims detached-signature attestation but names no publicKey`);
+  }
+  if (entry.attestation === "none" && entry.publicKey !== null) {
+    problems.push(
+      `${at} is attested "none" but names a publicKey; an unsigned assessor has no key to publish`,
+    );
+  }
+
+  // Unknown fields are refused: a misspelt `trustBasis` must not silently become
+  // a missing trust basis, and a future schema addition must be a deliberate
+  // change to this list rather than something older code quietly ignores.
+  const KNOWN_FIELDS = new Set(["id", "kind", "trustBasis", "addedBy", "publicKey", "attestation", "notes"]);
+  for (const key of Object.keys(entry)) {
+    if (!KNOWN_FIELDS.has(key)) {
+      problems.push(`${at} has unknown field "${key}"`);
+    }
   }
   if (entry.notes !== undefined && typeof entry.notes !== "string") {
     problems.push(`${at}.notes must be a string when present`);
@@ -170,10 +230,13 @@ export function parseAssessorRegistry(
     problems.push(...validateAssessorEntry(entry, at));
     const id = (entry as Record<string, unknown> | null)?.id;
     if (typeof id === "string") {
-      if (seen.has(id)) {
-        problems.push(`${at}.id "${id}" is declared twice`);
+      // Duplicates are judged on the canonical id too: two spellings of one
+      // domain are one assessor, not two.
+      const canonical = canonicalDomainId(id);
+      if (seen.has(canonical)) {
+        problems.push(`${at}.id "${id}" is declared twice (canonical "${canonical}")`);
       }
-      seen.add(id);
+      seen.add(canonical);
     }
   });
 
@@ -186,14 +249,49 @@ export function parseAssessorRegistry(
     );
   }
 
+  const assessors = (record.assessors as AssessorEntry[]).map((entry) => ({
+    ...entry,
+    // What the rest of the system sees is the canonical id, whatever spelling
+    // the file used.
+    id: canonicalDomainId(entry.id),
+    ...(entry.notes === undefined ? {} : { notes: entry.notes }),
+  }));
+
   return {
     version: ASSESSOR_REGISTRY_VERSION,
     source,
-    assessors: (record.assessors as AssessorEntry[]).map((entry) => ({
-      ...entry,
-      ...(entry.notes === undefined ? {} : { notes: entry.notes }),
-    })),
+    assessors,
+    digest: `${ASSESSOR_DIGEST_PREFIX}${assessorRegistryDigest(assessors)}`,
   };
+}
+
+/**
+ * Deterministic content digest of the trust configuration: the parsed and
+ * canonicalised assessors (everything that can influence a decision), hashed
+ * with sorted keys. A change to any field of any entry changes it — including a
+ * `trustBasis` rewrite or a new `publicKey` that leaves the id list identical.
+ */
+export function assessorRegistryDigest(assessors: readonly AssessorEntry[]): string {
+  const canonical = assessors.map((assessor) => ({
+    id: canonicalDomainId(assessor.id),
+    kind: assessor.kind,
+    trustBasis: assessor.trustBasis,
+    addedBy: assessor.addedBy,
+    publicKey: assessor.publicKey,
+    attestation: assessor.attestation,
+    ...(assessor.notes === undefined ? {} : { notes: assessor.notes }),
+  }));
+  return createHash("sha256").update(canonicalJson(canonical)).digest("hex");
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+    .join(",")}}`;
 }
 
 /** Reads and validates the checked-in registry. Throws `AssessorRegistryError`. */
@@ -202,12 +300,19 @@ export function loadAssessorRegistry(
   relativePath = "fixtures/assessors.json",
 ): AssessorRegistry {
   const filePath = path.resolve(repoRoot, relativePath);
-  if (!existsSync(filePath)) {
-    throw new AssessorRegistryError(`Assessor registry not found at ${relativePath}`, [relativePath]);
+  // One read, one classification: existsSync followed by readFileSync is a
+  // check-then-act pair, and the file can vanish between the two.
+  let text: string;
+  try {
+    text = readFileSync(filePath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const reason = code === "ENOENT" ? "not found" : `could not be read (${code ?? "unknown"})`;
+    throw new AssessorRegistryError(`Assessor registry at ${relativePath} ${reason}`, [relativePath]);
   }
   let document: unknown;
   try {
-    document = JSON.parse(readFileSync(filePath, "utf8"));
+    document = JSON.parse(text);
   } catch (error) {
     throw new AssessorRegistryError(`Assessor registry at ${relativePath} is not valid JSON`, [
       error instanceof Error ? error.message : String(error),
