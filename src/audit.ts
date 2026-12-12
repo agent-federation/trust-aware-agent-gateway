@@ -10,7 +10,8 @@
 // trust token and not an authorization store.
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import type { DelegationDecision } from "./orchestrator.js";
 
 export const AUDIT_LEDGER_VERSION = "audit:gateway:decisions:v1";
@@ -97,6 +98,7 @@ export class FileAuditLedger implements AuditLedger {
   constructor(private readonly path: string) {}
 
   append(decision: DelegationDecision): AuditRecord {
+    mkdirSync(path.dirname(this.path), { recursive: true });
     const previous = this.list();
     const last = previous.at(-1);
     const seq = previous.length;

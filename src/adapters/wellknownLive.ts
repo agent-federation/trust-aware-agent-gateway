@@ -244,3 +244,112 @@ export async function evaluateLiveObservation(
     evidenceRefs: observation.evidenceRefs,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Discovery (Issue #15): ranked candidates with evidence labels.
+//
+// One bounded GET /api/v1/search call. Labels follow the Wellknown evidence
+// separation: name/summary/protocols/categories/publisher are DECLARED
+// (publisher statements, untrusted metadata); status/statusReason are
+// OBSERVED (Wellknown's own liveness probes). Ranking is not trust and never
+// selects a target for evaluate_delegation.
+// ---------------------------------------------------------------------------
+
+export interface DiscoveredCandidate {
+  readonly handle: string;
+  readonly displayName: string;
+  readonly kind: string;
+  readonly summary: string;
+  readonly declared: {
+    readonly protocols: readonly string[];
+    readonly categories: readonly string[];
+    readonly publisher: string;
+  };
+  readonly observed: {
+    readonly status: string;
+    readonly reason: string;
+  };
+}
+
+export type DiscoveryOutcome =
+  | { readonly kind: "candidates"; readonly candidates: readonly DiscoveredCandidate[] }
+  | { readonly kind: "unavailable"; readonly reason: string }
+  | { readonly kind: "error"; readonly reason: string };
+
+interface LiveSearchResultsDocument extends Record<string, unknown> {
+  readonly results?: unknown;
+}
+
+/** Maps one raw search result to a labelled candidate; null on malformed shape. */
+export function mapSearchResultToCandidate(raw: unknown): DiscoveredCandidate | null {
+  if (!isRecord(raw)) return null;
+  const handle = typeof raw.handle === "string" && raw.handle.length > 0 ? raw.handle : null;
+  if (handle === null) return null;
+  return {
+    handle,
+    displayName: typeof raw.name === "string" ? raw.name : handle,
+    kind: typeof raw.kind === "string" ? raw.kind : "unknown",
+    summary: typeof raw.summary === "string" ? raw.summary : "",
+    declared: {
+      protocols: Array.isArray(raw.protocols)
+        ? (raw.protocols as unknown[]).filter((p): p is string => typeof p === "string")
+        : [],
+      categories: Array.isArray(raw.categories)
+        ? (raw.categories as unknown[]).filter((c): c is string => typeof c === "string")
+        : [],
+      publisher: typeof raw.publisherName === "string" ? raw.publisherName : "unknown",
+    },
+    observed: {
+      status: typeof raw.status === "string" ? raw.status : "unknown",
+      reason: typeof raw.statusReason === "string" ? raw.statusReason : "",
+    },
+  };
+}
+
+export const DISCOVERY_LIMIT_MAX = 5;
+
+/**
+ * Bounded live discovery: exactly one search request, up to
+ * `DISCOVERY_LIMIT_MAX` candidates with evidence labels.
+ */
+export async function searchLiveCandidates(
+  query: string,
+  config: WellknownLiveConfig = {},
+  limit: number = DISCOVERY_LIMIT_MAX,
+): Promise<DiscoveryOutcome> {
+  const host = config.host ?? DEFAULT_WELLKNOWN_HOST;
+  const boundedLimit = Math.max(1, Math.min(limit, DISCOVERY_LIMIT_MAX));
+  const url = new URL(`https://${host}/api/v1/search`);
+  url.searchParams.set("q", query);
+  url.searchParams.set("status", "live");
+  url.searchParams.set("limit", String(boundedLimit));
+
+  const response = await boundedFetch(url, config);
+  if ("kind" in response) {
+    return response;
+  }
+  let document: LiveSearchResultsDocument;
+  try {
+    document = JSON.parse(response.body) as LiveSearchResultsDocument;
+  } catch {
+    return { kind: "error", reason: "Search response is not valid JSON" };
+  }
+  if (!Array.isArray(document.results)) {
+    return { kind: "error", reason: "Search response has no results array" };
+  }
+  const candidates: DiscoveredCandidate[] = [];
+  for (const raw of document.results.slice(0, boundedLimit)) {
+    const candidate = mapSearchResultToCandidate(raw);
+    if (candidate === null) {
+      return { kind: "error", reason: "Search result does not match the documented shape" };
+    }
+    candidates.push(candidate);
+  }
+  return { kind: "candidates", candidates };
+}
+
+export const DISCOVERY_LIMITATIONS = [
+  "Discovery ranking is not trust: candidates are context for a human, never selected as targets by the gateway.",
+  "Observed status is a liveness probe result, not identity, safety or authorization.",
+  RECORD_CONTROL_NOTE,
+] as const;

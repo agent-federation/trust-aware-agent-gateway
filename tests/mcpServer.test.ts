@@ -28,11 +28,12 @@ async function withClient(run: (client: Client) => Promise<void>): Promise<void>
 }
 
 describe("evaluate_delegation MCP tool", () => {
-  test("exposes exactly one tool", async () => {
+  test("exposes exactly the two MVP tools (Issue #15 expanded the surface)", async () => {
     await withClient(async (client) => {
       const tools = await client.listTools();
-      expect(tools.tools.map((tool) => tool.name)).toEqual(["evaluate_delegation"]);
-      expect(tools.tools[0]?.description).toContain("no authority is issued");
+      expect(tools.tools.map((tool) => tool.name).sort()).toEqual(["discover_agents", "evaluate_delegation"]);
+      const evaluate = tools.tools.find((tool) => tool.name === "evaluate_delegation");
+      expect(evaluate?.description).toContain("no authority is issued");
     });
   });
 
