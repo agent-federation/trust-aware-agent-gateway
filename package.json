@@ -1,0 +1,24 @@
+{
+  "name": "trust-aware-agent-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "bun@1.4.2",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
+  "description": "Trust-aware Agent Gateway: verifiable, explainable agent-to-agent delegation decisions (MVP Slice 1: contracts, registries, demo.strict policy, fixtures, policy tests).",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "format:check": "biome format ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.6",
+    "@types/bun": "1.4.4",
+    "typescript": "5.9.3"
+  }
+}
