@@ -60,6 +60,13 @@ Expected output ends with `DEMO PASS` and demonstrates all three outcomes:
 - **needs_review** — assessment evidence removed; a live Wellknown observation
   is recorded as supplementary while provenance stays insufficient.
 
+## Agent card
+
+The gateway publishes an A2A-style agent card at
+[`.well-known/agent-card.json`](.well-known/agent-card.json) describing its two
+tools with honest capability and limitation statements (no streaming, no push,
+no runtime-behavior claims).
+
 ## Run as an MCP server
 
 ```bash

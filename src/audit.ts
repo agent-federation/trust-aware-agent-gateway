@@ -98,6 +98,7 @@ export class FileAuditLedger implements AuditLedger {
   constructor(private readonly path: string) {}
 
   append(decision: DelegationDecision): AuditRecord {
+    mkdirSync(path.dirname(this.path), { recursive: true });
     const previous = this.list();
     const last = previous.at(-1);
     const seq = previous.length;

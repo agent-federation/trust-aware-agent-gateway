@@ -1,0 +1,54 @@
+{
+  "name": "Trust-aware Agent Gateway",
+  "description": "Verifiable, explainable gateway for agent-to-agent delegation. Evaluates a proposed delegation through three separate evidence domains (declared contract consistency, identity/provenance, discovery observation) under an explicit local policy and returns accepted, rejected, or needs_review with source-labelled evidence. Contextual local decisions only: no authority is issued, no target agent is invoked, missing evidence is never treated as positive evidence.",
+  "url": "https://github.com/agent-federation/trust-aware-agent-gateway",
+  "version": "0.1.0",
+  "protocolVersion": "0.3.0",
+  "documentationUrl": "https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/README.md",
+  "provider": {
+    "organization": "agent-federation",
+    "url": "https://github.com/agent-federation"
+  },
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": false
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "evaluate_delegation",
+      "name": "Evaluate agent-to-agent delegation",
+      "description": "Evaluate whether a proposed delegation is locally acceptable. Returns accepted | rejected | needs_review with source-labelled evidence, matched/unmet policy rules, reasons and limitations. needs_review is a meaningful outcome and explains why human review is required. No authority is issued and no target agent is invoked. Ranking, liveness and record control never substitute for identity or provenance evidence.",
+      "tags": [
+        "delegation",
+        "trust",
+        "policy",
+        "governance"
+      ],
+      "examples": [
+        "evaluate the delegation of task:demo.analysis to target:demo.analysis-agent with invocation INVOKE-001"
+      ],
+      "inputSchemaNote": "task_ref, target_ref and policy_profile are local registry IDs; the invocation is a bounded JSON fixture checked by the declared task-contract profile. Not a generic runtime invocation API."
+    },
+    {
+      "id": "discover_agents",
+      "name": "Discover candidate agents (read-only)",
+      "description": "Search the Wellknown index for live candidate agents/tools with evidence labels: declared publisher metadata vs observed liveness. Discovery context for a human: ranking is not trust, and this tool never selects targets for evaluate_delegation. Live access is opt-in; without it the tool returns an explicit unavailable state.",
+      "tags": [
+        "discovery",
+        "search",
+        "agents",
+        "observability"
+      ],
+      "examples": [
+        "discover agents that can do structured market analysis over a dataset reference"
+      ]
+    }
+  ]
+}
