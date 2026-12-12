@@ -24,6 +24,7 @@ import {
   type DemoServerDeps,
   type DemoServerOptions,
   demoEnvironmentProblems,
+  exceptionDetail,
   MAX_REQUEST_BYTES,
   parseEvaluateRequest,
   readAuditView,
@@ -1217,7 +1218,7 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
       {
         evaluate: async () => {
           throw new Error(
-            "Authorization: Bearer sk-live-aaa111 | authorization=Bearer sk-live-bbb222 | Bearer sk-live-ccc333",
+            "Authorization: Bearer sk-live-aaa111 | authorization=Bearer sk-live-bbb222 | Bearer sk-live-ccc333 | Authorization: Basic dXNlcjpwYXNzd29yZA==",
           );
         },
         logger,
@@ -1230,8 +1231,32 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     expect(logged).not.toContain("sk-live-aaa111");
     expect(logged).not.toContain("sk-live-bbb222");
     expect(logged).not.toContain("sk-live-ccc333");
+    // Basic credentials are redacted whole, not just the scheme name.
+    expect(logged).not.toContain("dXNlcjpwYXNzd29yZA==");
+    expect(logged).not.toContain("Basic dXNlcjpwYXNzd29yZA==");
     // The scheme stays readable; the whole credential value is gone.
     expect(logged).toContain("[REDACTED]");
+  });
+
+  test("the complete Authorization value never survives redaction, scheme-independent", () => {
+    const cases: [string, string][] = [
+      ["Authorization: Bearer tok-1", "tok-1"],
+      ["Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"],
+      ["authorization=Bearer tok-2", "tok-2"],
+      ["Authorization: AWS4-HMAC-SHA256 Credential=AKID/20261212/us-east-1", "AKID/20261212/us-east-1"],
+      ["authorization=CustomScheme my-secret-value", "my-secret-value"],
+    ];
+    for (const [input, secret] of cases) {
+      const logged = JSON.stringify({ exception: exceptionDetail(new Error(input)) });
+      expect(logged).not.toContain(secret);
+      expect(logged).toContain("[REDACTED]");
+      // API keys / tokens / passwords / secrets keep their existing behaviour.
+      const mixed = exceptionDetail(new Error("api_key=abc123 token=tok-9 password=pw-7 secret=s-5"));
+      expect(JSON.stringify(mixed)).toContain("api_key=[REDACTED]");
+      expect(JSON.stringify(mixed)).toContain("token=[REDACTED]");
+      expect(JSON.stringify(mixed)).toContain("password=[REDACTED]");
+      expect(JSON.stringify(mixed)).toContain("secret=[REDACTED]");
+    }
   });
 
   test("secrets do not leak through the safeLog fallback when the logger throws", async () => {

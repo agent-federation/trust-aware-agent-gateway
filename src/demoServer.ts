@@ -479,19 +479,23 @@ export function newRequestId(): string {
  * Best-effort redaction of credential-shaped substrings in server-side detail.
  * The demo never logs request payloads or headers at all, so this is a defence
  * in depth for exception text only: an underlying library may embed a token
- * that was handed to it. The whole credential value is removed (for
- * `Authorization: Bearer <secret>` the secret too, not just the scheme); the
- * label stays readable for the operator.
+ * that was handed to it. The whole credential value is removed independently
+ * of the scheme (`Authorization: Basic <b64>` redacts the base64 too, as does
+ * any other scheme whose value is a single token after the scheme; `Bearer
+ * <secret>` stands alone); the label stays readable for the operator. A
+ * scheme with several comma-separated parameters (e.g. Digest) redacts only
+ * its first parameter — the demo never carries such headers, so this is an
+ * accepted residual, not a contract.
  */
 const CREDENTIAL_PATTERN =
-  /(authorization\s*[=:]\s*(?:bearer\s+)?|bearer\s+|api[-_]?key\s*[=:]\s*|token\s*[=:]\s*|secret\s*[=:]\s*|password\s*[=:]\s*)(\S+)/gi;
+  /(authorization\s*[=:]\s*(?:\S+\s+)?|bearer\s+|api[-_]?key\s*[=:]\s*|token\s*[=:]\s*|secret\s*[=:]\s*|password\s*[=:]\s*)(\S+)/gi;
 
 function redact(text: string): string {
   return text.replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
 }
 
 /** The server-side-only detail of a failure: name, message and stack, redacted. */
-function exceptionDetail(error: unknown): Record<string, unknown> {
+export function exceptionDetail(error: unknown): Record<string, unknown> {
   return {
     name: error instanceof Error ? error.name : typeof error,
     message: redact(error instanceof Error ? error.message : String(error)),
