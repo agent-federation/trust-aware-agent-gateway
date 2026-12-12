@@ -12,13 +12,14 @@
 // - symlinks are resolved with realpath and the RESOLVED path is re-checked, so
 //   a link pointing outside the root is caught even though the literal path
 //   looks innocent;
-// - the read happens through a handle whose real path is verified, closing the
-//   window between "the path is safe" and "the file is read" (TOCTOU).
+// - the read happens through a handle whose identity is verified against the
+//   resolved path (device+inode), closing the window between "the path is safe"
+//   and "the file is read" (TOCTOU) without depending on Linux procfs.
 //
 // Anything that fails these checks is an error, never a silently skipped entry:
 // a registry that half-loads is worse than one that refuses to load.
 
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 export class PathGuardError extends Error {
@@ -99,10 +100,10 @@ export function resolveInsideRoot(repoRoot: string, relativePath: string): strin
  * Resolves and reads a repository-relative file in one step, verifying the
  * identity of the file actually opened.
  *
- * The path is resolved once; the file is then opened and its real path is taken
- * from the OPEN handle (`/proc/self/fd/...` on Linux), so a symlink swapped in
- * between resolution and open cannot redirect the read outside the root. The
- * descriptor's target is what gets re-checked and what gets read.
+ * The path is resolved once, then the file is opened and the identity of the
+ * OPEN descriptor (device + inode) is compared with the resolved path. A file
+ * swapped in between the two steps cannot redirect the read outside the root,
+ * and the check is portable: no Linux procfs, only `fstat`.
  */
 export function readFileInsideRoot(repoRoot: string, relativePath: string): string {
   const resolved = resolveInsideRoot(repoRoot, relativePath);
@@ -121,15 +122,33 @@ export function readFileInsideRoot(repoRoot: string, relativePath: string): stri
   }
 
   try {
-    if (!fstatSync(fd).isFile()) {
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) {
       throw new PathGuardError(`evidence path "${relativePath}" is not a regular file`, "not-a-regular-file");
     }
-    // Identify the file by the descriptor, not by the path we resolved.
-    const openedPath = realpathSync(`/proc/self/fd/${String(fd)}`);
+
+    // Identity of the file that was ACTUALLY opened, portable across platforms.
+    //
+    // Reading `/proc/self/fd/<fd>` would be Linux-only. Instead the descriptor's
+    // device+inode is compared with the device+inode of the path we resolved
+    // *inside the root*: if the path now names a different file — a symlink
+    // swapped in between the resolve and the open, or a file replaced under the
+    // same name — the numbers differ and the read is refused. A same-device hard
+    // link drops the inode too, and a different device cannot match. This keeps
+    // the check-to-read identity while working on any POSIX filesystem that
+    // reports st_ino (Linux, macOS, the BSDs).
     const root = realpathSync(repoRoot);
+    const resolvedStat = statSync(resolved);
+    const openedPath = realpathSync(resolved);
     if (!isInside(root, openedPath)) {
       throw new PathGuardError(
-        `evidence path "${relativePath}" opened a file outside the repository root`,
+        `evidence path "${relativePath}" resolves outside the repository root`,
+        "symlink-escape",
+      );
+    }
+    if (opened.dev !== resolvedStat.dev || opened.ino !== resolvedStat.ino) {
+      throw new PathGuardError(
+        `evidence path "${relativePath}" changed between resolution and open (device/inode mismatch)`,
         "symlink-escape",
       );
     }
