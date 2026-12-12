@@ -183,7 +183,9 @@ describe("discover_agents MCP tool (protocol surface)", () => {
     try {
       await withClient(async (client) => {
         const result = await client.callTool({ name: "discover_agents", arguments: { query: "analysis" } });
-        const payload = JSON.parse(((result.content as unknown as { text: string }[])[0] as { text: string }).text) as {
+        const payload = JSON.parse(
+          ((result.content as unknown as { text: string }[])[0] as { text: string }).text,
+        ) as {
           outcome: string;
           limitations: string[];
         };
@@ -203,7 +205,9 @@ describe("discover_agents MCP tool (protocol surface)", () => {
           name: "discover_agents",
           arguments: { query: "demo", limit: 2 },
         });
-        const payload = JSON.parse(((result.content as unknown as { text: string }[])[0] as { text: string }).text) as {
+        const payload = JSON.parse(
+          ((result.content as unknown as { text: string }[])[0] as { text: string }).text,
+        ) as {
           outcome: string;
           candidates: readonly {
             handle: string;
@@ -216,7 +220,7 @@ describe("discover_agents MCP tool (protocol surface)", () => {
         expect(text).not.toContain("taskRef");
         expect(text).not.toContain("targetRef");
         expect(text).not.toContain("policy_profile");
-        const candidates = payload["candidates"] as readonly {
+        const candidates = payload.candidates as readonly {
           handle: string;
           declared: unknown;
           observed: unknown;

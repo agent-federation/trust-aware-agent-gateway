@@ -11,6 +11,7 @@ invokes the target agent, and never collapses evidence into a trust score.
 - Issue #2 — MVP Architecture v0.2
 - Issue #5 — Implementation Authorization, Slices 1–3
 - Issue #9 — Implementation Authorization, Slices 4–6
+- Issue #19 — CI: full suite with pinned CB/UIA checkouts, dispatch-only live smoke
 
 ## What it does
 
@@ -98,19 +99,41 @@ exactly the degradation behavior the policy was designed for.
 
 ## Checks
 
+[![CI](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml)
+
 ```bash
-bun test             # full suite (includes real CB/UIA integration runs)
-bun run typecheck
-bun run lint
+bun test tests              # full suite (includes real CB/UIA integration runs)
+bun run typecheck    # tsc --noEmit
+bun run lint         # biome check . (src, tests) — CI runs it on exactly those paths
+bun run demo         # network-free end to end; prints DEMO PASS
 ```
+
+With sibling checkouts of the pinned revisions in place (`../contract-builder`,
+`../uia`, or `GATEWAY_CB_ROOT` / `GATEWAY_UIA_ROOT`), `bun test tests/*.test.ts tests/**/*.test.ts` runs the
+integration tests against the real engine and the real library. Without them
+those tests **skip** rather than pass, and `bun run demo` fails:
+
+```
+test.skip in 2 files: ... [27 skipped]
+```
+
+CI lists this repository's test files with `find tests -name '*.test.ts'` and
+passes them to `bun test` explicitly: given only a filter, Bun also collects the
+specs of the sibling checkouts, which belong to their own repositories. A run
+with skips is a partial run. On every push and pull request,
+`.github/workflows/ci.yml` checks out both pinned revisions into the runner
+workspace, points the adapters at them and runs the suite, the typecheck, the
+lint and the demo without skips. The live Wellknown smoke is a separate,
+**manual-only** job (`workflow_dispatch`) — it is the only check that needs the
+network, so it never gates a push.
 
 ## Pinned revisions
 
 | Dependency | Pin | Note |
 |---|---|---|
 | Bun | 1.4.2 (`packageManager`) | CI/runtime parity |
-| Contract Builder | `feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33` (`main` at Slice 6) | engine `0.1.0`; pinned SHA re-selected at the official build-window start |
-| UIA | `ffe2e91c033100c84ecf6414ab180a45b32ed058` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3 |
+| Contract Builder | `6f0d906e784c97503d09099706d8414caeb56745` (`main` at Slice 6) | engine `0.1.0`; re-pinned for CI ([#356](https://github.com/agent-federation/contract-builder/pull/356), [#357](https://github.com/agent-federation/contract-builder/pull/357)); the exact submission SHA is re-selected at the official build-window start |
+| UIA | `4fc579125be9e1e5b9936afdc6432caff789b195` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3; re-pinned for CI ([#92](https://github.com/agent-federation/uia/pull/92)) |
 | MCP SDK | `@modelcontextprotocol/sdk` 1.32.2 | locked via `bun.lock` |
 | Wellknown | fixture bundle only (core demo) | live smoke opt-in via `GATEWAY_WELLKNOWN_LIVE=1`; docs revalidated 2026-12-12 (API v1 shapes, anonymous 30 req/min) |
 

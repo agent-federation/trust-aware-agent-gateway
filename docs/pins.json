@@ -1,12 +1,12 @@
 {
   "bun": "1.4.2",
   "contract-builder": {
-    "sha": "feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33",
+    "sha": "6f0d906e784c97503d09099706d8414caeb56745",
     "engineVersion": "0.1.0",
-    "note": "main at Slice 6 (2026-12-12); exact submission SHA re-selected at build-window start"
+    "note": "main at Slice 6 (2026-12-12); re-pinned for CI (#356: test-friendly checkout, #357: no cached install tree inside the checkout). The exact submission SHA is re-selected at build-window start"
   },
   "uia": {
-    "sha": "ffe2e91c033100c84ecf6414ab180a45b32ed058",
+    "sha": "4fc579125be9e1e5b9936afdc6432caff789b195",
     "package": "uia-core-001-refimpl 0.1.0",
     "revision": "0.3.3"
   },

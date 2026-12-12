@@ -23,10 +23,13 @@ import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
+  type PolicyProfileEntry,
   RegistryResolutionError,
   resolvePolicyProfile,
   resolveTargetRef,
   resolveTaskRef,
+  type TargetEntry,
+  type TaskContractEntry,
   TRUSTED_ASSESSOR,
 } from "./registry.js";
 import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } from "./reviews.js";
@@ -173,11 +176,10 @@ export async function evaluateDelegation(
   config: OrchestratorConfig = {},
 ): Promise<DelegationDecision> {
   const evaluatedAt = new Date(config.now ?? Date.now()).toISOString();
-  const _errors: string[] = [];
-
-  let task;
-  let target;
-  let policyProfile;
+  // Resolved below; a registry miss returns before any of them is read.
+  let task: TaskContractEntry;
+  let target: TargetEntry;
+  let policyProfile: PolicyProfileEntry;
   try {
     task = resolveTaskRef(request.taskRef);
     target = resolveTargetRef(request.targetRef);

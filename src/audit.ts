@@ -104,7 +104,13 @@ export class FileAuditLedger implements AuditLedger {
     const seq = previous.length;
     const prevDigest = last !== undefined ? last.digest : GENESIS_DIGEST;
     const record = decisionToRecord(decision, seq, prevDigest, new Date().toISOString());
-    appendFileSync(this.path, `${JSON.stringify(record)}\n`);
+    // The ledger is the caller's storage, so its directory is created on demand:
+    // a fresh checkout has no data/ and a ledger append must not depend on it.
+    const line = `${JSON.stringify(record)}\n`;
+    mkdirSync(path.dirname(this.path), { recursive: true });
+    // A file opened in append mode makes one write(2) per call, so a record is
+    // never interleaved with a concurrent appender.
+    appendFileSync(this.path, line);
     return record;
   }
 

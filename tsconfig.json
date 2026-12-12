@@ -13,5 +13,13 @@
     "noEmit": true,
     "types": ["bun-types"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+  // scripts/ is checked too: CI runs the demo through it and agent-facing
+  // invariants (an unresolved parent must block the required proof, a cycle
+  // must not) live there. The sibling CB/UIA checkouts under
+  // .agents/worktrees/<branch>/ are excluded: the gateway loads UIA at runtime
+  // from its own pinned checkout (GATEWAY_UIA_ROOT), it does not compile it,
+  // and a branch-named ancestor like feat/issue18-... would otherwise pull
+  // `../uia/src` into this program.
+  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"],
+  "exclude": ["node_modules", ".agents"]
 }
