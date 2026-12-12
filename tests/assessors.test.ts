@@ -14,6 +14,7 @@ import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
 import {
   ASSESSOR_REGISTRY_VERSION,
   AssessorRegistryError,
+  assessorRegistryIdentity,
   canonicalDomainId,
   forbiddenAssessorIds,
   loadAssessorRegistry,
@@ -543,5 +544,51 @@ describe("assessor registry: schema precision (audit notes)", () => {
 
   test("the checked-in registry passes the stricter schema", () => {
     expect(() => loadAssessorRegistry(REPO_ROOT)).not.toThrow();
+  });
+});
+
+// ---- audit P3 on #40: the schema version is part of the registry identity ---
+
+describe("assessor registry: P3 — registryVersion is part of the digest", () => {
+  test("identical entries under a different registryVersion produce a different digest", () => {
+    const entries = [entry({ id: "domain:x.example" })];
+    const v1 = assessorRegistryIdentity(
+      "assessors:local:v1",
+      parseAssessorRegistry(registryWith(entries)).assessors,
+    );
+    const v2 = assessorRegistryIdentity(
+      "assessors:local:v2",
+      parseAssessorRegistry(registryWith(entries)).assessors,
+    );
+    // The entries are byte-identical; only the interpretation of the schema
+    // differs, and that must be visible in the identity.
+    expect(v2).not.toBe(v1);
+  });
+
+  test("the same version and entries are stable, whatever the entry key order", () => {
+    const forward = parseAssessorRegistry(registryWith([entry({ id: "domain:x.example" })])).assessors;
+    const reversedEntry = Object.fromEntries(Object.entries(entry({ id: "domain:x.example" })).reverse());
+    const reversed = parseAssessorRegistry(registryWith([reversedEntry])).assessors;
+    expect(assessorRegistryIdentity(ASSESSOR_REGISTRY_VERSION, reversed)).toBe(
+      assessorRegistryIdentity(ASSESSOR_REGISTRY_VERSION, forward),
+    );
+  });
+
+  test("the parsed registry's digest is the version-bound identity, not just its entries", () => {
+    const registry = parseAssessorRegistry(registryWith([entry({ id: "domain:x.example" })]));
+    const expected = `sha256:${assessorRegistryIdentity(registry.version, registry.assessors)}`;
+    expect(registry.digest).toBe(expected);
+    // Sanity: without the version in the hash this would differ, which is
+    // exactly the property the finding asked for.
+    expect(registry.digest).not.toBe(
+      `sha256:${assessorRegistryIdentity("assessors:local:v0", registry.assessors)}`,
+    );
+  });
+
+  test("the checked-in registry still loads and has a stable digest", () => {
+    const first = loadAssessorRegistry(REPO_ROOT);
+    const second = loadAssessorRegistry(REPO_ROOT);
+    expect(first.digest).toBe(second.digest);
+    expect(first.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
   });
 });
