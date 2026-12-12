@@ -125,8 +125,17 @@ Mapping rules that the tests enforce:
 - `needs_review` — no violation, but a required rule cannot be established.
 - `accepted` — every required rule satisfied by evidence appropriate to it.
 
-Assessment policy: trusted assessor is the non-self demo anchor
-`domain:demo.assessor`; required claims `claim:target_binding`,
+Assessment policy: which assessors may vouch is **data**, read from the local
+assessor registry (`fixtures/assessors.json`, Issue #22) and handed to UIA as
+`trusted_assessors`. Today the registry holds one entry, the non-self demo
+anchor `domain:demo.assessor`; adding, removing or re-basing a trust anchor is a
+reviewed commit to that file, not a code change. The registry refuses self-
+attestation (the gateway's own domain and every registered target's participant
+id can never be assessors — ids are case-folded first, so spelling cannot get
+around it) and fails closed if it cannot be read. The registry's content digest
+is part of the decision id, so a decision is bound to the exact trust
+configuration it was made under. Required
+claims `claim:target_binding`,
 `claim:lineage_continuity`; disallowed verified claims `PARENT_UNRESOLVED`,
 `CYCLE_DETECTED`; **no `conflictPredicate` in v0** (CONTESTED unreachable by
 design). Cycles and unresolved parents outside the required proof are graph

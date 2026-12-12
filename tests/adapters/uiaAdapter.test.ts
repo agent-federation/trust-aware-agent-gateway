@@ -99,7 +99,7 @@ function validRequest(): UiaProofRequest {
 
 describe("evaluateUiaProof (real pinned UIA library)", () => {
   test.skipIf(!UIA_AVAILABLE)("valid proof -> identity ok + provenance ok (accepted path)", async () => {
-    const outcome = await evaluateUiaProof(validRequest(), REPO_ROOT);
+    const outcome = await evaluateUiaProof(validRequest(), REPO_ROOT, { trustedAssessors: [ASSESSOR] });
     expect(outcome.identity.status).toBe("ok");
     expect(outcome.provenance.status).toBe("ok");
     expect(outcome.provenance.evidenceRefs.some((ref) => ref.startsWith("assessment:"))).toBe(true);
@@ -117,7 +117,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
         descriptor({ id: ORIGIN_VERSION, participant: "participant:demo.other-agent" }),
       ],
     };
-    const outcome = await evaluateUiaProof(request, REPO_ROOT);
+    const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
     expect(outcome.identity.status).toBe("failed");
     expect(outcome.identity.diagnostics[0]).toContain("does not match the local binding");
   });
@@ -126,7 +126,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
     "missing identity record -> identity unavailable (needs_review path)",
     async () => {
       const request = { ...validRequest(), descriptors: [] as unknown[] };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.identity.status).toBe("unavailable");
     },
   );
@@ -136,7 +136,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
       ...validRequest(),
       descriptors: [{ id: BOUND_VERSION, participant_id: PARTICIPANT, unexpected_field: true }],
     };
-    const outcome = await evaluateUiaProof(request, REPO_ROOT);
+    const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
     expect(outcome.identity.status).toBe("failed");
     expect(outcome.identity.diagnostics[0]).toContain("demonstrably invalid");
   });
@@ -159,7 +159,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
           }),
         ],
       };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.provenance.status).toBe("failed");
       expect(outcome.provenance.diagnostics.some((line) => line.includes("CYCLE_DETECTED"))).toBe(true);
     },
@@ -185,7 +185,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
           }),
         ],
       };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.provenance.status).toBe("insufficient");
       expect(outcome.provenance.diagnostics.some((line) => line.includes("unresolved parent"))).toBe(true);
     },
@@ -195,7 +195,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
     "missing assessment -> provenance insufficient (needs_review path)",
     async () => {
       const request = { ...validRequest(), assessments: [] as unknown[] };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.provenance.status).toBe("insufficient");
     },
   );
@@ -215,7 +215,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
           }),
         ],
       };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.provenance.status).toBe("insufficient");
       expect(outcome.provenance.status).not.toBe("ok");
     },
@@ -235,7 +235,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
           }),
         ],
       };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.provenance.status).toBe("insufficient");
     },
   );
@@ -254,7 +254,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
           }),
         ],
       };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.provenance.status).not.toBe("ok");
     },
   );
@@ -274,7 +274,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
           }),
         ],
       };
-      const outcome = await evaluateUiaProof(request, REPO_ROOT);
+      const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
       expect(outcome.provenance.status).toBe("failed");
       expect(outcome.provenance.diagnostics[0]).toContain("demonstrably invalid");
     },
@@ -298,7 +298,7 @@ describe("evaluateUiaProof (real pinned UIA library)", () => {
         }),
       ],
     };
-    const outcome = await evaluateUiaProof(request, REPO_ROOT);
+    const outcome = await evaluateUiaProof(request, REPO_ROOT, { trustedAssessors: [ASSESSOR] });
     expect(outcome.provenance.status).toBe("ok");
     expect(outcome.provenance.diagnostics.some((line) => line.includes("Lineage graph contains cycle"))).toBe(
       true,

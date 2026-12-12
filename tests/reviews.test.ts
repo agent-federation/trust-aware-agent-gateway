@@ -25,9 +25,10 @@ const UIA_ROOT_STRING = typeof UIA_ROOT === "string" ? UIA_ROOT : null;
 const UIA_AVAILABLE =
   UIA_ROOT_STRING !== null ? await Bun.file(path.join(UIA_ROOT_STRING, "src", "index.ts")).exists() : false;
 
-function uiaConfig(): { uiaRoot: string } {
+function uiaConfig(): { uiaRoot: string; trustedAssessors: string[] } {
   if (UIA_ROOT_STRING === null) throw new Error("UIA checkout not found");
-  return { uiaRoot: UIA_ROOT_STRING };
+  // Assessors are data since Issue #22: the test states the list it means.
+  return { uiaRoot: UIA_ROOT_STRING, trustedAssessors: [ASSESSOR] };
 }
 
 const PARTICIPANT = "participant:demo.analysis-agent";

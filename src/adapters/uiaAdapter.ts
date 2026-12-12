@@ -5,8 +5,10 @@
 // - identity binding: descriptor boundary validation + exact participant/version match;
 // - lineage: real graph construction with unresolvedParents/cycles preserved;
 // - proof: evaluateBinding with the frozen assurance requirement under the
-//   demo policy (trusted assessor = domain:demo.assessor, no conflictPredicate
-//   in v0 — CONTESTED is unreachable by design).
+//   demo policy (no conflictPredicate in v0 — CONTESTED is unreachable by
+//   design). Which assessors may vouch is DATA since Issue #22: the caller
+//   passes the ids read from the local assessor registry, and this adapter has
+//   no built-in default to fall back on.
 //
 // Status mapping (frozen, Issue #5):
 // - binding mismatch / malformed required record -> failed (rejected upstream)
@@ -20,12 +22,7 @@
 
 import path from "node:path";
 import { makeCheck } from "../evidence.js";
-import {
-  DISALLOWED_CLAIMS,
-  type LocalAcceptanceProfile,
-  REQUIRED_CLAIMS,
-  TRUSTED_ASSESSOR,
-} from "../registry.js";
+import { DISALLOWED_CLAIMS, type LocalAcceptanceProfile, REQUIRED_CLAIMS } from "../registry.js";
 import type { EvidenceCheck } from "../types.js";
 
 export const UIA_SOURCE = "uia-refimpl";
@@ -132,6 +129,14 @@ let cachedModule: { root: string; module: UiaModule } | null = null;
 export interface UiaAdapterConfig {
   /** UIA repository root (contains src/index.ts); overrides the walk-up default. */
   readonly uiaRoot?: string;
+  /**
+   * Domain ids allowed to vouch for claims, from the local assessor registry
+   * (Issue #22). Required: there is no built-in default, because a default is
+   * exactly the hard-coded trust anchor this issue removed. An empty list is
+   * honoured too — no assessment can then establish a claim, and the proof
+   * fails closed as `insufficient`.
+   */
+  readonly trustedAssessors: readonly string[];
 }
 
 export function defaultUiaRoot(repoRoot: string): string | null {
@@ -152,7 +157,10 @@ export function defaultUiaRoot(repoRoot: string): string | null {
 }
 
 /** Loads and caches the UIA library in-process from the pinned checkout. */
-export async function loadUia(repoRoot: string, config: UiaAdapterConfig = {}): Promise<UiaModule> {
+export async function loadUia(
+  repoRoot: string,
+  config: Pick<UiaAdapterConfig, "uiaRoot"> = {},
+): Promise<UiaModule> {
   const root = config.uiaRoot ?? defaultUiaRoot(repoRoot);
   if (root === null) {
     throw new Error("UIA checkout not found; set GATEWAY_UIA_ROOT or pass uiaRoot");
@@ -214,9 +222,15 @@ function descriptorOf(record: Record<string, unknown>): { id: string; participan
 export async function evaluateUiaProof(
   request: UiaProofRequest,
   repoRoot: string,
-  config: UiaAdapterConfig = {},
+  config: UiaAdapterConfig,
 ): Promise<UiaProofOutcome> {
   const uia = await loadUia(repoRoot, config);
+  // Trust comes in as data. A caller that forgot the registry gets a loud error
+  // rather than a silent accept or a silent rejection.
+  const trustedAssessors = config.trustedAssessors;
+  if (!Array.isArray(trustedAssessors)) {
+    throw new Error("UIA adapter requires trustedAssessors from the assessor registry (Issue #22)");
+  }
   const identityRefs = ["binding", "descriptor"];
   const baseIdentity = { check: "identity" as const, source: UIA_SOURCE };
 
@@ -343,11 +357,11 @@ export async function evaluateUiaProof(
       assurance_requirement: {
         required_claims: [...REQUIRED_CLAIMS],
         disallowed_claims: [...DISALLOWED_CLAIMS],
-        trusted_assessors: [TRUSTED_ASSESSOR],
+        trusted_assessors: [...trustedAssessors],
       },
     },
     request.binding.identityVersionId,
-    { trustedAssessorDefault: [TRUSTED_ASSESSOR] },
+    { trustedAssessorDefault: [...trustedAssessors] },
     { basis: "published_at", declared: {}, trust: {} },
   );
 

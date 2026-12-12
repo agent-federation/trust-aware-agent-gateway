@@ -25,8 +25,15 @@ import {
   type WellknownFixtureSource,
   type WellknownObservationFixture,
 } from "./adapters/wellknownAdapter.js";
+import {
+  type AssessorRegistry,
+  AssessorRegistryError,
+  loadAssessorRegistry,
+  trustedAssessorIds,
+} from "./assessors.js";
 import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
+import { makeCheck } from "./evidence.js";
 import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -37,7 +44,6 @@ import {
   resolveTaskRef,
   type TargetEntry,
   type TaskContractEntry,
-  TRUSTED_ASSESSOR,
 } from "./registry.js";
 import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } from "./reviews.js";
 import type { Decision, EvidenceCheck } from "./types.js";
@@ -88,7 +94,17 @@ export interface DelegationDecision {
     readonly cbSource: string;
     readonly uiaSource: string;
     readonly wellknownSource: string;
+    /** Human-readable list of the assessors allowed to vouch (Issue #22). */
     readonly trustedAssessor: string;
+    /** The same list as data: what UIA was actually given as `trusted_assessors`. */
+    readonly trustedAssessors: readonly string[];
+    /** Registry the list was read from, repo-relative. */
+    readonly assessorRegistry: string;
+    /**
+     * sha256 of the registry's content — what the decision id is bound to.
+     * Null when the registry could not be read (no trust configuration).
+     */
+    readonly assessorRegistryDigest: string | null;
     readonly gatewayDomain: string;
     readonly note: string;
   };
@@ -101,6 +117,8 @@ export interface OrchestratorConfig {
   readonly uiaRoot?: string;
   /** Overrides the fixture bundle path for Wellknown observations. */
   readonly wellknownFixturePath?: string;
+  /** Overrides the local assessor registry path (Issue #22). */
+  readonly assessorRegistryPath?: string;
   /** Path to an append-only JSONL operator review store (human review loop). */
   readonly reviewStorePath?: string;
   /** Path to an append-only JSONL audit ledger (Issue #17). */
@@ -156,27 +174,62 @@ function canonicalize(value: unknown): string {
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(",")}}`;
 }
 
+/**
+ * The material a decision id binds. `trustBasis` is the assessor registry's
+ * CONTENT digest, not its path (audit F-02): the same path holds different
+ * trust configuration after an edit, and a rewrite of an entry's trust basis or
+ * key can leave the id list identical. Including the digest means two decisions
+ * made under different registries can never share an id.
+ */
+export interface DecisionIdMaterial {
+  readonly checks: readonly EvidenceCheck[];
+  readonly decision: Decision;
+  readonly evaluatedAt: string;
+  readonly request: DelegationRequest;
+  readonly trustBasis: string | null;
+}
+
+export function decisionIdFromMaterial(material: DecisionIdMaterial): string {
+  const digest = createHash("sha256").update(canonicalize(material)).digest("hex");
+  return `decision:sha256:${digest.slice(0, 16)}`;
+}
+
 function decisionIdFor(
   request: DelegationRequest,
   checks: readonly EvidenceCheck[],
   decision: Decision,
   evaluatedAt: string,
+  registry: AssessorRegistry | null,
 ): string {
-  const digest = createHash("sha256")
-    .update(canonicalize({ checks, decision, evaluatedAt, request }))
-    .digest("hex");
-  return `decision:sha256:${digest.slice(0, 16)}`;
+  return decisionIdFromMaterial({
+    checks,
+    decision,
+    evaluatedAt,
+    request,
+    // A decision that could not read the registry still binds "no registry":
+    // null is a value, not an omission.
+    trustBasis: registry?.digest ?? null,
+  });
 }
 
-function reproducibilityMetadata(): DelegationDecision["reproducibility"] {
+function reproducibilityMetadata(registry: AssessorRegistry | null): DelegationDecision["reproducibility"] {
   return {
     gatewaySource: "trust-aware-agent-gateway (this checkout; pinned at submission)",
     cbSource: "contract-builder (pinned SHA at build-window start; see docs/spike-cb-adapter.md)",
     uiaSource: "uia ffe2e91 rev 0.3.3 (pinned at submission; see docs/spike-uia-adapter.md)",
     wellknownSource: "wellknown-fixture (no network in this MVP)",
-    trustedAssessor: TRUSTED_ASSESSOR,
+    // Issue #22: trust anchors are data. The decision names the registry it was
+    // read from and the ids that were allowed to vouch, so a decision is
+    // reproducible against a specific registry revision.
+    trustedAssessor: registry === null ? "unresolved" : trustedAssessorIds(registry).join(", "),
+    trustedAssessors: registry === null ? [] : trustedAssessorIds(registry),
+    assessorRegistry: registry?.source ?? "unresolved",
+    assessorRegistryDigest: registry?.digest ?? null,
     gatewayDomain: GATEWAY_DOMAIN,
-    note: "Trust in the demo assessor is a local demo anchor, not a protocol or global trust decision.",
+    note:
+      registry === null
+        ? "The assessor registry could not be read; no assessor was trusted for this decision."
+        : "Trust in these assessors is a local demo assumption recorded in the assessor registry, not a protocol or global trust decision.",
   };
 }
 
@@ -187,7 +240,8 @@ function needsReviewResolution(
 ): DelegationDecision {
   return {
     decision: "needs_review",
-    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt),
+    // Resolution failed before the registry was read; the id says so explicitly.
+    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt, null),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -198,7 +252,7 @@ function needsReviewResolution(
     resolutionErrors: errors,
     reasons: ["Local reference resolution failed; the delegation cannot be evaluated safely.", ...errors],
     limitations: ["Registry lookups are local and fail closed on unknown references."],
-    reproducibility: reproducibilityMetadata(),
+    reproducibility: reproducibilityMetadata(null),
   };
 }
 
@@ -305,6 +359,34 @@ export async function evaluateDelegation(
       );
     }
   }
+  // R2/R3 trust anchors come from the local assessor registry (Issue #22). A
+  // registry that cannot be read is NOT a licence to fall back to a built-in
+  // anchor: the provenance rule becomes an `error` check and the decision fails
+  // closed as needs_review.
+  let assessorRegistry: AssessorRegistry | null = null;
+  let assessorRegistryProblem: string | null = null;
+  try {
+    assessorRegistry = loadAssessorRegistry(
+      REPO_ROOT,
+      config.assessorRegistryPath ?? "fixtures/assessors.json",
+    );
+  } catch (error) {
+    assessorRegistryProblem =
+      error instanceof AssessorRegistryError
+        ? `${error.message}: ${(error.problems ?? []).join("; ")}`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    checks.push(
+      makeCheck({
+        check: "provenance",
+        status: "error",
+        source: "assessor-registry",
+        diagnostics: [`Assessor registry could not be read (fail-closed): ${assessorRegistryProblem}`],
+      }),
+    );
+  }
+
   const uiaOutcome = await evaluateUiaProof(
     {
       binding: target
@@ -325,7 +407,12 @@ export async function evaluateDelegation(
           }),
     },
     REPO_ROOT,
-    uiaRoot === undefined ? {} : ({ uiaRoot } satisfies UiaAdapterConfig),
+    {
+      ...(uiaRoot === undefined ? {} : { uiaRoot }),
+      // With an unreadable registry the list is empty on purpose: no assessor may
+      // vouch, so no claim can be established and the proof cannot pass.
+      trustedAssessors: assessorRegistry === null ? [] : trustedAssessorIds(assessorRegistry),
+    } satisfies UiaAdapterConfig,
   );
   checks.push(uiaOutcome.identity, uiaOutcome.provenance);
 
@@ -374,7 +461,7 @@ export async function evaluateDelegation(
 
   const result = {
     decision: policy.decision,
-    decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt),
+    decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt, assessorRegistry),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -387,7 +474,7 @@ export async function evaluateDelegation(
     limitations: [...policy.limitations],
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
-    reproducibility: reproducibilityMetadata(),
+    reproducibility: reproducibilityMetadata(assessorRegistry),
   };
   return persistDecision(result, config);
 }

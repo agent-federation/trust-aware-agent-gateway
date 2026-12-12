@@ -89,8 +89,9 @@ What a visitor can do:
 - **Read the policy** — which required rules matched and which are unmet, plus
   the reasons, the limitations and any registry resolution errors.
 - **Reproduce it** — the decision id (a sha256 over the request, checks and
-  decision), the pinned sources, the trusted assessor `domain:demo.assessor`
-  marked as a **local demo anchor**, and the evaluation instant.
+  decision), the pinned sources, the assessor registry the decision was made
+  against and the assessors it allowed to vouch (`domain:demo.assessor`, marked
+  as a **local demo anchor**), and the evaluation instant.
 - **Watch the audit trail** — the page shows the JSONL ledger and recomputes its
   verdict on every request: `chain VERIFIED` when every record's digest and
   `prevDigest` link check out, `chain BROKEN` (with the first bad record) after
@@ -385,10 +386,29 @@ approval; their specifications and repositories remain unchanged.
 
 ## Trust basis (read this)
 
-- The trusted assessor `domain:demo.assessor` is a **local demo anchor** fixed
-  in the checked-in fixtures. Trusting it is a local demo assumption, not a
-  protocol or global trust decision. The gateway (`domain:demo.gateway`) and
-  the target never self-attest.
+- **Who may vouch is data, not code** (Issue #22). The trusted assessors come
+  from [`fixtures/assessors.json`](fixtures/assessors.json): each entry states
+  its `trustBasis`, who added it and whether its assessments are signed at all.
+  The evaluation hands exactly those ids to UIA as `trusted_assessors`. Ids are
+  canonicalised (case-folded, NFKC) before every comparison and before they
+  reach UIA, so one domain has one identity and self-attestation cannot be
+  spelled around. Every decision records the registry, its **content digest**
+  and the list it used, and that digest is part of the decision id: a decision
+  cannot be reproduced against a different trust configuration, even one whose
+  id list is identical.
+- The one registered assessor, `domain:demo.assessor`, is a **local demo
+  anchor** with unsigned fixture evidence. Trusting it is a demo assumption
+  recorded in that file, not a protocol or global trust decision.
+- **Self-attestation is refused at load time.** The gateway's own domain
+  (`domain:demo.gateway`) and every registered target's participant id can never
+  appear in the registry; a file that names one fails to load rather than
+  half-working. An unreadable registry fails closed: provenance becomes an
+  `error` check and the decision is `needs_review`, never a silent fallback to a
+  built-in anchor.
+- Adding a real assessor is not just an id in a JSON file: an entry whose
+  assessments are unsigned says `attestation: "none"`, and a signed one must
+  name its key. Verifying those signatures is #23 (signed evidence bundles) —
+  until then the registry records the claim, it does not prove it.
 - `demo.strict` v0 configures no UIA `conflictPredicate`: contested status is
   unreachable by design. Introducing one requires a documented, domain-specific
   contradiction rule.
