@@ -17,7 +17,6 @@ import type { EvidenceCheck } from "../types.js";
 import {
   evaluateWellknownObservation,
   RECORD_CONTROL_NOTE,
-  type WellknownEvaluationInput,
   type WellknownObservationFixture,
 } from "./wellknownAdapter.js";
 

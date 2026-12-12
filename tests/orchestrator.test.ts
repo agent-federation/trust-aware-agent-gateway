@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { type DelegationDecision, evaluateDelegation } from "../src/orchestrator.js";
 
-const REPO_ROOT = import.meta.dir + "/..";
+const _REPO_ROOT = `${import.meta.dir}/..`;
 const DEMO_NOW = 1_700_000_000_000;
 const CB_ROOT = process.env.GATEWAY_CB_ROOT;
 const UIA_ROOT = process.env.GATEWAY_UIA_ROOT;
@@ -41,10 +41,10 @@ describe("evaluateDelegation (end-to-end, real CB + UIA)", () => {
     expect(result.policy?.profile).toBe("demo.strict");
     expect(result.policy?.policyRevision).toBe("v0");
     const statuses = Object.fromEntries(result.checks.map((check) => [check.check, check.status]));
-    expect(statuses["contract"]).toBe("ok");
-    expect(statuses["identity"]).toBe("ok");
-    expect(statuses["provenance"]).toBe("ok");
-    expect(statuses["discovery_observation"]).toBe("not_requested");
+    expect(statuses.contract).toBe("ok");
+    expect(statuses.identity).toBe("ok");
+    expect(statuses.provenance).toBe("ok");
+    expect(statuses.discovery_observation).toBe("not_requested");
     expect(result.reasons).toEqual([]);
     expect(result.resolutionErrors).toEqual([]);
   });
@@ -95,8 +95,8 @@ describe("evaluateDelegation (end-to-end, real CB + UIA)", () => {
     );
     expect(result.decision).toBe("needs_review");
     const statuses = Object.fromEntries(result.checks.map((check) => [check.check, check.status]));
-    expect(statuses["provenance"]).toBe("insufficient");
-    expect(statuses["discovery_observation"]).toBe("ok");
+    expect(statuses.provenance).toBe("insufficient");
+    expect(statuses.discovery_observation).toBe("ok");
     // Liveness is supplementary: it is recorded as a limitation and never satisfies the rule.
     expect(result.limitations.some((line) => line.includes("discovery_observation"))).toBe(true);
     expect(result.policy?.unmetRules.map((rule) => rule.rule)).toEqual(["provenance"]);
