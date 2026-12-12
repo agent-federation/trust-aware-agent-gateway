@@ -356,9 +356,14 @@ describe("decision response invariants", () => {
       },
       config(),
     );
+    // Issue #22: the anchor comes from the registry, and the decision records
+    // which registry revision allowed which assessors to vouch.
+    expect(result.reproducibility.trustedAssessors).toEqual(["domain:demo.assessor"]);
     expect(result.reproducibility.trustedAssessor).toBe("domain:demo.assessor");
+    expect(result.reproducibility.assessorRegistry).toBe("fixtures/assessors.json");
     expect(result.reproducibility.gatewayDomain).toBe("domain:demo.gateway");
-    expect(result.reproducibility.note).toContain("local demo anchor");
+    expect(result.reproducibility.note).toContain("assessor registry");
+    expect(result.reproducibility.note).toContain("not a protocol or global trust decision");
     expect(result.reproducibility.wellknownSource).toContain("no network");
   });
 });

@@ -69,6 +69,8 @@ function fakeDecision(
       uiaSource: "t",
       wellknownSource: "t",
       trustedAssessor: "domain:demo.assessor",
+      trustedAssessors: ["domain:demo.assessor"],
+      assessorRegistry: "fixtures/assessors.json",
       gatewayDomain: "domain:demo.gateway",
       note: "n",
     },

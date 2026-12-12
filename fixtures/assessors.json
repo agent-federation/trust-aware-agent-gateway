@@ -1,0 +1,15 @@
+{
+  "$comment": "Local assessor registry (Issue #22). Who may vouch for a target's claims. Checked in, reviewed like code: an assessor is added by a commit, with its trust basis spelled out. The gateway consumes only `id`; every other field is documentation for the human reading this file, plus the guard fields the loader validates. Never an assessor: the gateway's own domain and any target domain (self-attestation is refused).",
+  "registryVersion": "assessors:local:v1",
+  "assessors": [
+    {
+      "id": "domain:demo.assessor",
+      "kind": "demo-anchor",
+      "trustBasis": "Local demo anchor fixed in the checked-in fixtures. Trusting it is a demo assumption, not a protocol or global trust decision, and it says nothing about any assessor's real-world standing.",
+      "addedBy": "Issue #5 (Slice 1) — the single anchor the demo has always used; registered here as data (Issue #22).",
+      "publicKey": null,
+      "attestation": "none",
+      "notes": "Signs nothing: the fixture assessments are unsigned JSON. A real assessor entry needs a publicKey and a verification path (see Issue #23, signed evidence bundles)."
+    }
+  ]
+}
