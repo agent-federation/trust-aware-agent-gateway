@@ -40,7 +40,16 @@ export class CanonicalizationError extends Error {
  * @returns the canonical UTF-8 bytes of `value`.
  */
 export function canonicalizeToBytes(value: unknown): Uint8Array {
-  return new TextEncoder().encode(canonicalizeToString(value));
+  const text = canonicalizeToString(value);
+  const bytes = new TextEncoder().encode(text);
+  // Guard against the two representations drifting apart. `encodeString` already
+  // refuses lone surrogates, so this should be unreachable — but the failure mode
+  // (signing different bytes than the ones described) is severe enough to check
+  // rather than assume.
+  if (new TextDecoder().decode(bytes) !== text) {
+    throw new CanonicalizationError("canonical bytes do not round-trip to the canonical string");
+  }
+  return bytes;
 }
 
 /** Serialises a value to its JCS string form (the same bytes, as text). */
@@ -56,7 +65,7 @@ function encode(value: unknown, at: string): string {
     case "number":
       return encodeNumber(value, at);
     case "string":
-      return encodeString(value);
+      return encodeString(value, at);
     case "object":
       return Array.isArray(value)
         ? encodeArray(value, at)
@@ -80,10 +89,46 @@ function encodeNumber(value: number, at: string): string {
   return String(value);
 }
 
-function encodeString(value: string): string {
+/**
+ * Refuses lone UTF-16 surrogates.
+ *
+ * A JavaScript string can hold an unpaired surrogate (`JSON.parse('"\ud800"')`).
+ * It is not a Unicode scalar value and cannot be encoded as UTF-8: `TextEncoder`
+ * silently substitutes U+FFFD. That would change the bytes being signed while
+ * both sides report success — so it is an error, not a substitution. RFC 8785
+ * requires the same: invalid Unicode is a serialization failure, not data to
+ * repair.
+ *
+ * Iterating with `for...of` would already split a valid pair into one "character"
+ * (a code point); this check runs first so the failure names the cause.
+ */
+function assertValidUnicode(value: string, at: string): void {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      // High surrogate: must be followed by a low surrogate.
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        throw new CanonicalizationError(
+          `${at}: unpaired high surrogate U+${unit.toString(16).toUpperCase()} at index ${String(index)} is not valid Unicode`,
+        );
+      }
+      index += 1;
+      continue;
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      throw new CanonicalizationError(
+        `${at}: unpaired low surrogate U+${unit.toString(16).toUpperCase()} at index ${String(index)} is not valid Unicode`,
+      );
+    }
+  }
+}
+
+function encodeString(value: string, at = "$"): string {
   // No normalisation: the code points are preserved exactly as given (§3.1).
   // Two strings that look alike but differ in normalisation form stay different,
   // which is what lets an independent implementation reproduce our bytes.
+  assertValidUnicode(value, at);
   let out = '"';
   for (const char of value) {
     const code = char.codePointAt(0) ?? 0;
@@ -123,7 +168,7 @@ function encodeObject(value: Record<string, unknown>, at: string): string {
   const keys = Object.keys(value).sort(compareUtf16);
   const parts: string[] = [];
   for (const key of keys) {
-    parts.push(`${encodeString(key)}:${encode(value[key], `${at}.${key}`)}`);
+    parts.push(`${encodeString(key, `${at} (property name)`)}:${encode(value[key], `${at}.${key}`)}`);
   }
   return `{${parts.join(",")}}`;
 }

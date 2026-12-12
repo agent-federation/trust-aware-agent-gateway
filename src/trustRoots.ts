@@ -59,22 +59,49 @@ export type DeploymentEnvironment = KeyEnvironment;
 export const ENVIRONMENT_VARIABLE = "GATEWAY_ENVIRONMENT";
 
 /**
- * Reads the deployment environment.
+ * Reads the deployment environment, FAIL-CLOSED.
  *
- * Unset or empty means `demo`; anything other than a known value throws, because
- * a typo like `production` → `prod` silently picking a default is exactly the
- * accidental downgrade this function exists to prevent.
+ * Unset and empty both throw. An earlier version defaulted to `demo`, which made
+ * the guarantee advisory: a production deployment that forgot the variable would
+ * have been treated as demo and would have accepted demo trust roots. The
+ * environment participates in the authorization decision, so an unknown one must
+ * not be read as the LEAST restrictive context — it must stop the run.
+ *
+ * An unknown or misspelled value throws for the same reason (`prod` must not be
+ * guessed at), so the only accepted inputs are exactly `demo` and `production`.
+ *
+ * Entry points that should work without configuration (`bun run demo`, the tests,
+ * the hosted demo image) set `GATEWAY_ENVIRONMENT=demo` explicitly.
  */
-export function deploymentEnvironment(
-  value: string | undefined = process.env[ENVIRONMENT_VARIABLE],
-): DeploymentEnvironment {
-  if (value === undefined || value.trim().length === 0) return "demo";
-  const normalised = value.trim().toLowerCase();
+export function deploymentEnvironment(value?: string): DeploymentEnvironment {
+  // `value === undefined` means "read the environment"; an explicit empty string
+  // means "the operator set it to nothing", and both are unconfigured. A default
+  // parameter would silently substitute the process value for an explicit
+  // `undefined`, which made the function untestable for the unset case.
+  const raw = value === undefined ? process.env[ENVIRONMENT_VARIABLE] : value;
+  if (raw === undefined || raw.trim().length === 0) {
+    throw new Error(
+      `${ENVIRONMENT_VARIABLE} is not set. It must name the deployment environment explicitly ` +
+        '("demo" or "production"). Refusing to assume one: the environment decides which trust ' +
+        "roots are accepted, so a default would silently pick a trust policy.",
+    );
+  }
+  const normalised = raw.trim().toLowerCase();
   if (normalised === "demo" || normalised === "production") return normalised;
   throw new Error(
-    `${ENVIRONMENT_VARIABLE}="${value}" is not a known environment; expected "demo" or "production". ` +
+    `${ENVIRONMENT_VARIABLE}="${raw}" is not a known environment; expected "demo" or "production". ` +
       "Refusing to guess, because a wrong guess would accept keys meant for another deployment.",
   );
+}
+
+/**
+ * True when an environment has been named. Lets entry points report a missing
+ * configuration clearly instead of surfacing it as a failed evaluation.
+ */
+export function environmentIsConfigured(
+  value: string | undefined = process.env[ENVIRONMENT_VARIABLE],
+): boolean {
+  return value !== undefined && value.trim().length > 0;
 }
 
 export interface TrustedKey {

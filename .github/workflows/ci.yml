@@ -33,6 +33,9 @@ concurrency:
 
 env:
   BUN_VERSION: 1.4.2
+  # Issue #23: the deployment environment decides which trust roots are accepted,
+  # so it is required configuration rather than a default. CI is the demo context.
+  GATEWAY_ENVIRONMENT: demo
 
 jobs:
   check:

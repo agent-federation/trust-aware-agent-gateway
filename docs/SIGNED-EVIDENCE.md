@@ -69,10 +69,15 @@ lift. A key that is merely present is not a key that is entitled.
 - Unknown fields, an unknown `formatVersion` or a wrong `purpose` are refused
   rather than ignored: a v2 bundle read by a v1 verifier must not be partially
   interpreted.
-- A **duplicated key** is refused (`parseBundleText`, which scans the raw text).
-  `JSON.parse` keeps the last occurrence silently, so two implementations that
-  resolve duplicates differently would disagree about what was signed while both
-  reporting success. I-JSON (RFC 7493) forbids duplicates for this reason.
+- A **duplicated key** is refused (`parseBundleText`, which scans the raw text
+  and compares **decoded** property names, so `purpose` and `purpose` are
+  recognised as one key). `JSON.parse` keeps the last occurrence silently, so two
+  implementations that resolve duplicates differently would disagree about what
+  was signed while both reporting success. I-JSON (RFC 7493) forbids duplicates
+  for this reason.
+- **Lone UTF-16 surrogates are refused** rather than encoded. A JavaScript string
+  can hold an unpaired surrogate; `TextEncoder` would substitute U+FFFD, changing
+  the signed bytes while both sides report success.
 
 ## Trust root: keys are code, not data
 
@@ -115,19 +120,28 @@ described.** `demo:evidence-key-2026-12` exists so the sample bundle in
 
 A key carries an `environment` (`demo` | `production`), and `authorizeKey()`
 refuses a key whose environment does not match the deployment's. The deployment
-environment is read once from `GATEWAY_ENVIRONMENT` (default `demo`), and an
-unknown value **throws** rather than defaulting — a typo like `prod` must not
-silently pick a default that accepts the wrong keys. So in a production
+environment is read from `GATEWAY_ENVIRONMENT`, which is **required**: unset or
+empty throws, and so does an unknown value. There is no default — an earlier
+version defaulted to `demo`, which made the guarantee advisory, since a production
+deployment that forgot the variable would have accepted demo trust roots. The
+environment participates in the authorization decision, so an unset one must stop
+the run rather than pick the least restrictive context.
+
+Entry points that should work without configuration set it explicitly:
+`bun run demo` and `bun test` export `GATEWAY_ENVIRONMENT=demo`, CI sets it
+job-wide, and the image sets it to `demo` with a comment saying a production
+deployment must override it. So in a production
 deployment the demo key verifies cryptographically and is still refused
 authorization: the signature is valid, the key is not entitled, and the runtime
 ceiling stays.
 
 **The limit of this control, stated plainly.** The environment is a deployment
 setting, not a cryptographic fact. Nothing ties the running process to an
-environment: a production deployment that forgets to set
-`GATEWAY_ENVIRONMENT=production` would be treated as `demo` and would accept demo
-keys. Closing that requires signed deployment attestation, which is out of scope
-here. Treat the variable as required configuration, not as an optional nicety.
+environment: an operator who sets `GATEWAY_ENVIRONMENT=demo` on a production host
+gets demo trust roots, and the gateway cannot tell. What the fail-closed rule does
+buy is that the configuration must be *stated*: forgetting it stops the run
+instead of silently choosing. Closing the remaining gap needs signed deployment
+attestation, which is out of scope here.
 
 ### If a key must be retired
 

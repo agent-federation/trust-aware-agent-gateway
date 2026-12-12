@@ -196,6 +196,81 @@ export function signBundle(payload: BundlePayload, keyId: string, privateKeySeed
 }
 
 /**
+ * Reads one JSON string literal starting at `start` (which must be `"`), and
+ * returns its DECODED value plus the index just past the closing quote.
+ *
+ * Decoding is the point: `purpose` and `purpose` are the same property name but
+ * different source text, and a scanner that compares source spellings sees two
+ * distinct keys. Comparing decoded names is the only comparison that matches what
+ * `JSON.parse` will do.
+ *
+ * `TextEncoder`/`TextDecoder` are deliberately not used here — the decoding rules
+ * are JSON's own (`\uXXXX` escapes, including surrogate pairs), not UTF-8's.
+ */
+function readJsonString(text: string, start: number): { value: string; next: number } {
+  let index = start + 1;
+  let value = "";
+  while (index < text.length) {
+    const char = text[index];
+    if (char === '"') return { value, next: index + 1 };
+    if (char !== "\\") {
+      value += char;
+      index += 1;
+      continue;
+    }
+    const escaped = text[index + 1];
+    switch (escaped) {
+      case '"':
+        value += '"';
+        index += 2;
+        break;
+      case "\\":
+        value += "\\";
+        index += 2;
+        break;
+      case "/":
+        value += "/";
+        index += 2;
+        break;
+      case "b":
+        value += "\b";
+        index += 2;
+        break;
+      case "f":
+        value += "\f";
+        index += 2;
+        break;
+      case "n":
+        value += "\n";
+        index += 2;
+        break;
+      case "r":
+        value += "\r";
+        index += 2;
+        break;
+      case "t":
+        value += "\t";
+        index += 2;
+        break;
+      case "u": {
+        // A `\uXXXX` escape may be one half of a surrogate pair; `String.fromCharCode`
+        // assembles the two units and the pair reads back as one code point.
+        const hex = text.slice(index + 2, index + 6);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+          throw new SignedBundleError("invalid JSON", [`malformed \\u escape at index ${String(index)}`]);
+        }
+        value += String.fromCharCode(Number.parseInt(hex, 16));
+        index += 6;
+        break;
+      }
+      default:
+        throw new SignedBundleError("invalid JSON", [`unknown escape "\\${String(escaped)}"`]);
+    }
+  }
+  throw new SignedBundleError("invalid JSON", ["unterminated string"]);
+}
+
+/**
  * Detects duplicate keys in a raw JSON text, and refuses them.
  *
  * `JSON.parse` keeps the LAST occurrence of a duplicated key and reports nothing,
@@ -205,48 +280,46 @@ export function signBundle(payload: BundlePayload, keyId: string, privateKeySeed
  * about what was signed while both report success. I-JSON (RFC 7493) forbids
  * duplicates for exactly this reason.
  *
- * A scanning check rather than a custom parser: it walks the text once, tracking
- * string boundaries and object frames, and only needs to know *whether* a
- * duplicate exists — the value itself is still parsed by `JSON.parse`.
+ * This walks structure (object/array frames) and compares DECODED property names,
+ * so `"purpose"` and `"purpose"` are one key. An earlier version compared raw
+ * literal text and could be bypassed with an escape — the check sits on the
+ * signature input boundary, so an approximation of JSON parsing is not enough.
+ *
+ * Values are skipped structurally: a string is consumed as a string wherever it
+ * appears, so repeated string VALUES in an array are never mistaken for keys.
  */
 function assertNoDuplicateKeys(text: string, at: string): void {
-  const stack: { keys: Set<string>; expectKey: boolean }[] = [];
+  type Frame =
+    | { kind: "object"; keys: Set<string>; expectKey: boolean }
+    // An array never has keys; keeping it as its own frame is what stops a
+    // repeated string VALUE from being compared as a property name.
+    | { kind: "array" };
+  const stack: Frame[] = [];
   let index = 0;
   while (index < text.length) {
     const char = text[index];
     if (char === '"') {
-      // Read the whole string literal, honouring escapes.
-      let end = index + 1;
-      let value = "";
-      while (end < text.length) {
-        const current = text[end];
-        if (current === "\\") {
-          value += text.slice(end, end + 2);
-          end += 2;
-          continue;
-        }
-        if (current === '"') break;
-        value += current;
-        end += 1;
-      }
+      const { value, next } = readJsonString(text, index);
       const frame = stack.at(-1);
-      if (frame?.expectKey === true) {
+      if (frame?.kind === "object" && frame.expectKey) {
         if (frame.keys.has(value)) {
           throw new SignedBundleError(`${at} contains a duplicate key`, [`duplicate key: ${value}`]);
         }
         frame.keys.add(value);
         frame.expectKey = false;
       }
-      index = end + 1;
+      index = next;
       continue;
     }
     if (char === "{") {
-      stack.push({ keys: new Set(), expectKey: true });
-    } else if (char === "}") {
+      stack.push({ kind: "object", keys: new Set(), expectKey: true });
+    } else if (char === "[") {
+      stack.push({ kind: "array" });
+    } else if (char === "}" || char === "]") {
       stack.pop();
     } else if (char === ",") {
       const frame = stack.at(-1);
-      if (frame !== undefined) frame.expectKey = true;
+      if (frame?.kind === "object") frame.expectKey = true;
     }
     index += 1;
   }

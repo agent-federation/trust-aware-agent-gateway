@@ -182,6 +182,34 @@ describe("#23: RFC 8785 canonicalisation", () => {
     expect(canonicalizeToString({ s: composed })).not.toBe(canonicalizeToString({ s: decomposed }));
   });
 
+  test("lone surrogates are REFUSED, not replaced with U+FFFD (RFC 8785)", () => {
+    // JSON.parse happily produces a string with an unpaired surrogate; encoding
+    // it to UTF-8 would substitute U+FFFD and silently change the signed bytes.
+    const loneHigh = JSON.parse('"\\ud800"') as string;
+    const loneLow = JSON.parse('"\\udc00"') as string;
+    for (const [label, value] of [
+      ["high", loneHigh],
+      ["low", loneLow],
+    ] as const) {
+      expect(() => canonicalizeToString({ v: value }), label).toThrow(/unpaired .* surrogate/);
+      expect(() => canonicalizeToBytes({ v: value }), label).toThrow(/unpaired .* surrogate/);
+    }
+    // ...in property names too.
+    expect(() => canonicalizeToString({ [loneHigh]: 1 })).toThrow(/unpaired .* surrogate/);
+    // A valid pair is one code point and is fine.
+    expect(canonicalizeToString({ v: "\ud83d\ude00" })).toBe('{"v":"\ud83d\ude00"}');
+  });
+
+  test("canonical bytes and the canonical string cannot disagree", () => {
+    // The failure this guards: encoding a lone surrogate silently changes the
+    // bytes, so the string and the bytes would describe different data.
+    const values: unknown[] = [{ a: "\u00e9" }, { a: "emoji \ud83d\ude00" }, { 1: [true, null, "x"] }];
+    for (const value of values) {
+      const text = canonicalizeToString(value);
+      expect(new TextDecoder().decode(canonicalizeToBytes(value))).toBe(text);
+    }
+  });
+
   test("property names differing only by normalization form do not collide", () => {
     // The dangerous case: two distinct keys that NFC would merge. The canonical
     // output must contain BOTH, so the encoded member count stays 2.
@@ -736,13 +764,39 @@ describe("#23 F-02: a demo key is not a production trust anchor", () => {
     }
   });
 
-  test("the environment variable is read strictly; a typo does not default to demo", () => {
-    expect(deploymentEnvironment(undefined)).toBe("demo");
-    expect(deploymentEnvironment("")).toBe("demo");
+  test("the environment variable is REQUIRED: unset or empty is an error, not a default", () => {
+    // An earlier version defaulted to demo, which made the guarantee advisory: a
+    // production deployment that forgot the variable would have accepted demo
+    // trust roots. The environment decides the trust policy, so it must be named.
+    // Explicit values are checked directly; the process environment is checked
+    // by removing it, since the suite runs with GATEWAY_ENVIRONMENT=demo.
+    expect(() => deploymentEnvironment("")).toThrow(/is not set/);
+    expect(() => deploymentEnvironment("   ")).toThrow(/is not set/);
+    const previous = process.env.GATEWAY_ENVIRONMENT;
+    delete process.env.GATEWAY_ENVIRONMENT;
+    try {
+      expect(() => deploymentEnvironment()).toThrow(/is not set/);
+    } finally {
+      if (previous !== undefined) process.env.GATEWAY_ENVIRONMENT = previous;
+    }
+    // Named values work, case-insensitively.
+    expect(deploymentEnvironment("demo")).toBe("demo");
     expect(deploymentEnvironment("production")).toBe("production");
     expect(deploymentEnvironment("DEMO")).toBe("demo");
-    // A misconfiguration must fail loudly: guessing would accept the wrong keys.
+    // A typo must not be guessed at either.
     expect(() => deploymentEnvironment("prod")).toThrow(/not a known environment/);
+  });
+
+  test("an unconfigured environment cannot authorize the demo key", () => {
+    // Fail-closed all the way down: no environment → authorizeKey throws rather
+    // than falling back to a context where the demo key would be accepted.
+    const previous = process.env.GATEWAY_ENVIRONMENT;
+    delete process.env.GATEWAY_ENVIRONMENT;
+    try {
+      expect(() => authorizeKey(DEMO_KEY_ID, "target-evidence")).toThrow(/is not set/);
+    } finally {
+      if (previous !== undefined) process.env.GATEWAY_ENVIRONMENT = previous;
+    }
   });
 
   test("a demo key in the production environment keeps the runtime ceiling", async () => {
@@ -846,6 +900,32 @@ describe("#23: a bundle that means two things is refused", () => {
     }
     expect(thrown).toBeInstanceOf(SignedBundleError);
     expect((thrown as SignedBundleError).problems.join(" ")).toContain("duplicate key: purpose");
+  });
+
+  test("an ESCAPED spelling of the same key is refused (decoded comparison)", () => {
+    // "purpose" and "purpose" are one property to JSON.parse. Comparing raw
+    // literal text — what the first version of the scanner did — misses this
+    // entirely, which is a bypass of the whole ambiguity check.
+    const text =
+      '{"payload":{"purpose":"tagw.evidence-bundle.v1","purpose":"tagw.evidence-bundle.v1"},' +
+      '"keyId":"k","algorithm":"ed25519","signature":"s"}';
+    expect(() => parseBundleText(text)).toThrow(/duplicate key/);
+    // Escapes of other kinds must also decode: "/" and "\/" are the same key.
+    const slash =
+      '{"payload":{"a\\/b":1,"a/b":2,"purpose":"tagw.evidence-bundle.v1","formatVersion":1,' +
+      '"targetRef":"t","participantId":"p","identityVersionId":"i","originVersionId":"o","evidence":{}},' +
+      '"keyId":"k","algorithm":"ed25519","signature":"s"}';
+    expect(() => parseBundleText(slash)).toThrow(/duplicate key/);
+  });
+
+  test("repeated string VALUES in an array are not treated as keys", () => {
+    // The scanner must track structure: strings inside an array are values.
+    const text =
+      '{"payload":{"purpose":"tagw.evidence-bundle.v1","formatVersion":1,"targetRef":"t",' +
+      '"participantId":"p","identityVersionId":"i","originVersionId":"o",' +
+      '"evidence":{"tags":["a","a","a"],"nested":[{"k":1},{"k":2}]}},' +
+      '"keyId":"k","algorithm":"ed25519","signature":"s"}';
+    expect(() => parseBundleText(text)).not.toThrow();
   });
 
   test("duplicates nested inside the payload are refused too", async () => {
