@@ -31,6 +31,61 @@ const CB_AVAILABLE =
 
 type Invocation = { id: string; payload_kind: string; relations: { target_task: string } };
 
+/**
+ * Strict reader for the demo invocation.yml subset (a list of flat entities
+ * with one nested relation map). It rejects anything it does not understand,
+ * so the structural comparison below cannot silently degrade to substring
+ * matching.
+ */
+function parseInvocationYaml(text: string): { invocations: Invocation[] } {
+  const invocations: Invocation[] = [];
+  let current: Record<string, unknown> | null = null;
+  let relationKey: string | null = null;
+  for (const rawLine of text.split("\n")) {
+    if (rawLine.trim() === "" || rawLine.trimStart().startsWith("#")) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const line = rawLine.trim();
+    if (indent === 2) {
+      if (!line.startsWith("- ")) throw new Error(`expected a list item: ${line}`);
+      current = {};
+      invocations.push(current as unknown as Invocation);
+      const body = /^([\w-]+):\s*(.*)$/.exec(line.slice(2));
+      if (body === null) throw new Error(`unsupported list item: ${line}`);
+      setField(current, body[1] as string, body[2] as string);
+      relationKey = null;
+      continue;
+    }
+    const pair = /^([\w-]+):\s*(.*)$/.exec(line);
+    if (pair === null) throw new Error(`unsupported invocation.yml line: ${line}`);
+    const key = pair[1] as string;
+    const value = pair[2] as string;
+    if (indent === 0) {
+      if (key !== "invocations" || value !== "") throw new Error(`unsupported top level: ${line}`);
+      continue;
+    }
+    if (current === null) throw new Error(`indented line before an item: ${line}`);
+    if (indent === 4) {
+      setField(current, key, value);
+      relationKey = value === "" ? key : null;
+      continue;
+    }
+    if (indent === 6 && relationKey !== null) {
+      (current[relationKey] as Record<string, string>)[key] = value;
+      continue;
+    }
+    throw new Error(`unsupported indentation (${String(indent)}): ${line}`);
+  }
+  return { invocations };
+}
+
+function setField(target: Record<string, unknown>, key: string, value: string): void {
+  if (key === "relations") {
+    target.relations = {};
+    return;
+  }
+  target[key] = value;
+}
+
 const REFERENCE: Invocation[] = [
   { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
 ];
@@ -39,7 +94,7 @@ const MISMATCH: Invocation[] = [
 ];
 
 /** A CB run result as the CLI prints it, built from the same shapes the real engine emits. */
-function cbResult(diagnostics: readonly Record<string, unknown>[]): CbRunResult {
+function cbResult(diagnostics: readonly unknown[]): CbRunResult {
   const failed = diagnostics.length > 0;
   const document = {
     mode: "draft",
@@ -68,6 +123,23 @@ function cbResult(diagnostics: readonly Record<string, unknown>[]): CbRunResult 
 
 function simulated(invocations: readonly Invocation[], diagnostics: readonly Record<string, unknown>[]) {
   return captureConformanceRun(cbResult(diagnostics), invocations);
+}
+
+/** A build result CB emitted directly (so the run can be unsuccessful without diagnostics). */
+function rawRun(
+  invocations: readonly Invocation[],
+  document: { exitCode: number; blockedBy: unknown; diagnostics?: unknown[] },
+) {
+  const raw = { mode: "draft", written: false, identity: null, diagnostics: [], ...document };
+  const entries = (raw.diagnostics as unknown[]).map((entry) => parseDiagnostic(entry));
+  const outcome: CbRunResult["outcome"] =
+    raw.exitCode === 0 && raw.blockedBy === null
+      ? { kind: "ok", identity: null, raw }
+      : { kind: "failed", identity: null, diagnostics: entries.map((entry) => entry.message), entries, raw };
+  return captureConformanceRun(
+    { outcome, diagnostics: outcome.kind === "failed" ? entries : [], inputDigest: null },
+    invocations,
+  );
 }
 
 const RULE_DIAGNOSTIC = {
@@ -334,12 +406,14 @@ describe("diffConformance (pure, simulated CB runs)", () => {
 
 describe("diffConformance rendering", () => {
   test("the human-readable form carries the code, place, message and change", () => {
+    const diff = diffConformance(simulated(MISMATCH, [RULE_DIAGNOSTIC]), simulated(REFERENCE, []));
     const explanation = {
-      outcome: "diff" as const,
+      ...diff,
+      outcome: diff.outcome,
+      reason: diff.outcome === "inconclusive" ? diff.reason : null,
       baselineRef: "task:demo.analysis",
       baselineDescription: "reference",
       baselineFixturePath: "fixtures/contracts/demo-analysis",
-      ...diffConformance(simulated(MISMATCH, [RULE_DIAGNOSTIC]), simulated(REFERENCE, [])),
       digest: "conformance:sha256:x",
       source: "contract-builder-cli:conformance-diff",
       version: "conformance:cb-diagnostics:v1",
@@ -350,6 +424,187 @@ describe("diffConformance rendering", () => {
     expect(text).toContain("INVOKE-001");
     expect(text).toContain("audio-blob");
     expect(text).toContain("change:");
+  });
+});
+
+describe("an unsuccessful run never reads as conformance (audit P1)", () => {
+  test("non-zero exit with no diagnostics is inconclusive, not conformant", () => {
+    const failedEmpty = rawRun(MISMATCH, { exitCode: 1, blockedBy: "errors", diagnostics: [] });
+    expect(failedEmpty.status).toBe("blocked_without_diagnostics");
+    const diff = diffConformance(failedEmpty, failedEmpty);
+    expect(diff.outcome).toBe("inconclusive");
+    expect(diff.conformant).toBe(false);
+    if (diff.outcome !== "inconclusive") return;
+    expect(diff.reason).toContain("no diagnostic");
+    expect(diff.reason).toContain("not a pass");
+  });
+
+  test("a blocked build with no diagnostics on the baseline side is inconclusive too", () => {
+    const proposed = simulated(MISMATCH, [RULE_DIAGNOSTIC]);
+    const baseline = rawRun(REFERENCE, { exitCode: 2, blockedBy: "inputs", diagnostics: [] });
+    const diff = diffConformance(proposed, baseline);
+    expect(diff.outcome).toBe("inconclusive");
+    expect(diff.conformant).toBe(false);
+    if (diff.outcome !== "inconclusive") return;
+    // The coded delta is still reported as context, but cannot support a verdict.
+    expect(diff.diffs.map((delta) => delta.kind)).toEqual(["rule_appeared"]);
+    expect(diff.reason).toContain("baseline");
+  });
+
+  test("a successful empty diff stays distinguishable from an unexplained failure", () => {
+    const clean = diffConformance(simulated(REFERENCE, []), simulated(REFERENCE, []));
+    const unexplained = diffConformance(
+      rawRun(REFERENCE, { exitCode: 1, blockedBy: "errors", diagnostics: [] }),
+      rawRun(REFERENCE, { exitCode: 1, blockedBy: "errors", diagnostics: [] }),
+    );
+    expect(clean.outcome).toBe("compared");
+    expect(clean.conformant).toBe(true);
+    expect(unexplained.outcome).toBe("inconclusive");
+    expect(unexplained.conformant).toBe(false);
+    // The summaries carry the evidence for both, not just the verdict.
+    expect(clean.proposed.status).toBe("ok");
+    expect(unexplained.proposed.status).toBe("blocked_without_diagnostics");
+  });
+
+  test("exit code 0 with blockedBy set is not ok", () => {
+    const run = rawRun(REFERENCE, {
+      exitCode: 0,
+      blockedBy: "diagnostics",
+      diagnostics: [SCHEMA_DIAGNOSTIC],
+    });
+    expect(run.status).toBe("blocked");
+  });
+
+  test("a run without a build result is inconclusive", () => {
+    const noResult = captureConformanceRun(
+      {
+        outcome: { kind: "error", reason: "CB stdout is not a single JSON document", raw: null },
+        diagnostics: [],
+        inputDigest: null,
+      },
+      REFERENCE,
+    );
+    expect(noResult.status).toBe("no_build_result");
+    expect(diffConformance(noResult, simulated(REFERENCE, [])).conformant).toBe(false);
+  });
+});
+
+describe("diagnostics without a CB code are preserved, never grouped as a rule (audit P2)", () => {
+  test("a string diagnostic is unclassified, not a rule with an empty code", () => {
+    const run = captureConformanceRun(cbResult(["plain text diagnostic"]), MISMATCH);
+    const diff = diffConformance(run, simulated(REFERENCE, []));
+    expect(diff.proposed.unclassified).toEqual([
+      { severity: "error", file: null, pointer: null, message: "plain text diagnostic" },
+    ]);
+    expect(diff.proposed.codes).toEqual([]);
+    // No synthetic rule: no delta may carry an empty code.
+    for (const delta of diff.diffs) {
+      expect(delta.kind).not.toBe("rule_appeared");
+      expect(delta.code.trim()).not.toBe("");
+    }
+    expect(diff.limitations.some((line) => line.includes("carry no code"))).toBe(true);
+  });
+
+  test("a structured diagnostic without a code is unclassified and keeps its location", () => {
+    const run = captureConformanceRun(
+      cbResult([
+        { severity: "warning", file: "invocation.yml", pointer: "/invocations/0", message: "no code here" },
+      ]),
+      MISMATCH,
+    );
+    const diff = diffConformance(run, simulated(REFERENCE, []));
+    expect(diff.proposed.unclassified).toEqual([
+      { severity: "warning", file: "invocation.yml", pointer: "/invocations/0", message: "no code here" },
+    ]);
+    expect(diff.diffs).toEqual([]);
+    // Unclassified diagnostics prevent a clean "conformant" claim only through
+    // their absence from rule deltas; they are still surfaced, not dropped.
+    expect(
+      formatConformance({
+        ...diff,
+        outcome: diff.outcome,
+        reason: null,
+        baselineRef: "task:demo.analysis",
+        baselineDescription: "reference",
+        baselineFixturePath: "fixtures/contracts/demo-analysis",
+        digest: "d",
+        source: "s",
+        version: "v",
+      }),
+    ).toContain("UNCLASSIFIED");
+  });
+});
+
+describe("invocation attribution uses whole tokens (audit P2)", () => {
+  const overlapping = [
+    { id: "INVOKE-0011", payload_kind: "audio-blob", relations: { target_task: "TASK-ANALYSIS" } },
+    { id: "INVOKE-001", payload_kind: "audio-blob", relations: { target_task: "TASK-ANALYSIS" } },
+  ];
+
+  test("an id that is a prefix of another is not attributed to it", () => {
+    const run = simulated(overlapping, [
+      { ...RULE_DIAGNOSTIC, message: 'Invocation "INVOKE-001" payload kind "audio-blob" does not match.' },
+    ]);
+    const diff = diffConformance(run, simulated(REFERENCE, []));
+    const appeared = diff.diffs[0];
+    if (appeared?.kind !== "rule_appeared") throw new Error("expected rule_appeared");
+    expect(appeared.findings[0]?.invocationId).toBe("INVOKE-001");
+    expect(appeared.findings[0]?.path).toBe("/invocations/1");
+  });
+
+  test("a message naming two invocations is ambiguous: no id is guessed", () => {
+    const run = simulated(overlapping, [
+      {
+        ...RULE_DIAGNOSTIC,
+        message: 'Invocations "INVOKE-0011" and "INVOKE-001" conflict.',
+      },
+    ]);
+    const diff = diffConformance(run, simulated(REFERENCE, []));
+    const appeared = diff.diffs[0];
+    if (appeared?.kind !== "rule_appeared") throw new Error("expected rule_appeared");
+    expect(appeared.findings[0]?.invocationId).toBeNull();
+    expect(appeared.findings[0]?.path).toBeNull();
+    // CB's own message is preserved regardless.
+    expect(appeared.findings[0]?.message).toContain("INVOKE-0011");
+  });
+
+  test("the shorter id inside a longer one is not attributed to the shorter", () => {
+    // Both ids exist: INVOKE-001 (index 0) and INVOKE-0011 (index 1). The
+    // message names only the long one. A substring search would match the
+    // short id inside it too and take the FIRST match, i.e. the wrong one.
+    const run = simulated(
+      [
+        { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+        { id: "INVOKE-0011", payload_kind: "audio-blob", relations: { target_task: "TASK-ANALYSIS" } },
+      ],
+      [{ ...RULE_DIAGNOSTIC, message: 'Invocation "INVOKE-0011" payload kind "audio-blob" does not match.' }],
+    );
+    const diff = diffConformance(run, simulated(REFERENCE, []));
+    const appeared = diff.diffs[0];
+    if (appeared?.kind !== "rule_appeared") throw new Error("expected rule_appeared");
+    expect(appeared.findings[0]?.invocationId).toBe("INVOKE-0011");
+    expect(appeared.findings[0]?.path).toBe("/invocations/1");
+  });
+
+  test("a message naming no invocation reports no id", () => {
+    const run = simulated(MISMATCH, [{ ...RULE_DIAGNOSTIC, message: "Some invocation is wrong." }]);
+    const diff = diffConformance(run, simulated(REFERENCE, []));
+    const appeared = diff.diffs[0];
+    if (appeared?.kind !== "rule_appeared") throw new Error("expected rule_appeared");
+    expect(appeared.findings[0]?.invocationId).toBeNull();
+    expect(appeared.findings[0]?.path).toBeNull();
+  });
+
+  test("CB's structured pointer wins over the message", () => {
+    const run = simulated(MISMATCH, [
+      // Pointer says index 0; the message names an id that does not exist.
+      { ...SCHEMA_DIAGNOSTIC, message: 'Invocation "INVOKE-999" fails generic checks' },
+    ]);
+    const diff = diffConformance(run, simulated(REFERENCE, []));
+    const appeared = diff.diffs[0];
+    if (appeared?.kind !== "rule_appeared") throw new Error("expected rule_appeared");
+    expect(appeared.findings[0]?.invocationId).toBe("INVOKE-001");
+    expect(appeared.findings[0]?.path).toBe("/invocations/0/id");
   });
 });
 
@@ -365,18 +620,19 @@ describe("profileRuleOf", () => {
 });
 
 describe("registry baseline invariant", () => {
-  test("the registered baseline is the contract fixture's own invocation.yml", () => {
+  test("the registered baseline is the fixture's invocation.yml, structurally", () => {
     const entry = resolveTaskRef("task:demo.analysis");
-    const fixture = readFileSync(path.join(REPO_ROOT, entry.contractFixturePath, "invocation.yml"), "utf8");
-    // The fixture is YAML; its demo subset is a flat list of entities, so read
-    // it the way the adapter writes it (JSON is valid YAML 1.2).
-    const baseline = entry.baselineInvocation?.invocations ?? [];
+    const raw = readFileSync(path.join(REPO_ROOT, entry.contractFixturePath, "invocation.yml"), "utf8");
+    // Parse the fixture structurally, not by substring: the parser is strict
+    // and throws on any shape it does not understand.
+    const normalized = parseInvocationYaml(raw).invocations;
+    const baseline = (entry.baselineInvocation?.invocations ?? []).map((invocation) => ({
+      id: invocation.id,
+      payload_kind: invocation.payload_kind,
+      relations: { target_task: invocation.relations.target_task },
+    }));
     expect(baseline.length).toBeGreaterThan(0);
-    for (const invocation of baseline) {
-      expect(fixture).toContain(`id: ${invocation.id}`);
-      expect(fixture).toContain(`payload_kind: ${invocation.payload_kind}`);
-      expect(fixture).toContain(`target_task: ${invocation.relations.target_task}`);
-    }
+    expect(normalized).toEqual(baseline);
   });
 });
 
@@ -388,9 +644,9 @@ describe("explainConformance (real pinned CB, two --no-write runs)", () => {
       const config = { cbRepoRoot: CB_REPO_ROOT ?? "/dev/null", timeoutMs: 60_000 };
       const first = await explainConformance(request, config);
       const second = await explainConformance(request, config);
-      expect(first.outcome).toBe("diff");
+      expect(first.outcome).toBe("compared");
       expect(second).toEqual(first);
-      if (first.outcome !== "diff") return;
+      if (first.outcome !== "compared") return;
       expect(first.baselineRef).toBe("task:demo.analysis");
       expect(first.baseline.codes).toEqual([]);
       expect(first.proposed.codes.map((code) => code.code)).toEqual([
@@ -412,8 +668,8 @@ describe("explainConformance (real pinned CB, two --no-write runs)", () => {
       { taskRef: "task:demo.analysis", repoRoot: REPO_ROOT, invocations: REFERENCE },
       { cbRepoRoot: CB_REPO_ROOT ?? "/dev/null", timeoutMs: 60_000 },
     );
-    expect(explanation.outcome).toBe("diff");
-    if (explanation.outcome !== "diff") return;
+    expect(explanation.outcome).toBe("compared");
+    if (explanation.outcome !== "compared") return;
     expect(explanation.diffs).toEqual([]);
     expect(explanation.conformant).toBe(true);
   });

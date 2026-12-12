@@ -323,6 +323,42 @@ describe("runCbEvaluation (Issue #25 seam)", () => {
     expect(run.inputDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
   });
 
+  test("a materialization failure -> error outcome, never an exception (audit P2)", async () => {
+    const run = await runCbEvaluation(
+      {
+        // No such fixture: copying it fails before any process is spawned.
+        contractFixturePath: "fixtures/contracts/does-not-exist",
+        repoRoot: REPO_ROOT,
+        invocations: VALID_INVOCATIONS,
+      },
+      { cbRepoRoot: CB_REPO_ROOT ?? "/dev/null", timeoutMs: 5_000 },
+    );
+    expect(run.outcome.kind).toBe("error");
+    if (run.outcome.kind === "error") {
+      expect(run.outcome.reason).toContain("could not be materialized");
+    }
+    expect(run.inputDigest).toBeNull();
+    expect(run.diagnostics).toEqual([]);
+  });
+
+  test("materializeWorkspace removes a partially created workspace when the copy fails", async () => {
+    const realTmp = await realpath(tmpdir());
+    const before = new Set<string>(
+      await Array.fromAsync(new Bun.Glob("tagw-contract-*").scan({ cwd: realTmp })),
+    );
+    await expect(
+      materializeWorkspace({
+        contractFixturePath: "fixtures/contracts/does-not-exist",
+        repoRoot: REPO_ROOT,
+        invocations: VALID_INVOCATIONS,
+      }),
+    ).rejects.toThrow();
+    const after = new Set<string>(
+      await Array.fromAsync(new Bun.Glob("tagw-contract-*").scan({ cwd: realTmp })),
+    );
+    expect([...after].filter((entry) => !before.has(entry))).toEqual([]);
+  });
+
   test("a spawn exception -> error outcome, no digest, no entries", async () => {
     const run = await runCbEvaluation(
       {

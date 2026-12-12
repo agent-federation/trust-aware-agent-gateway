@@ -112,7 +112,11 @@ export interface ConformanceFinding {
   readonly hint: string | null;
 }
 
-export interface ConformanceDiff {
+export type ConformanceDiff = ComparedConformance | InconclusiveConformance;
+
+export interface ComparedConformance {
+  /** The two runs were comparable and CB's coded diagnostics were diffed. */
+  readonly outcome: "compared";
   readonly diffs: readonly ConformanceDelta[];
   /**
    * CB reported nothing for the proposed invocation that the reference example
@@ -125,7 +129,20 @@ export interface ConformanceDiff {
   readonly limitations: readonly string[];
 }
 
+export interface InconclusiveConformance {
+  /** A run established nothing (no build result, or a failure CB did not explain). */
+  readonly outcome: "inconclusive";
+  readonly reason: string;
+  /** Context only: the diffs cannot support a verdict, and `conformant` is always false. */
+  readonly diffs: readonly ConformanceDelta[];
+  readonly conformant: false;
+  readonly proposed: ConformanceSummary;
+  readonly baseline: ConformanceSummary;
+  readonly limitations: readonly string[];
+}
+
 export interface ConformanceSummary {
+  readonly status: ConformanceRunStatus;
   readonly invocations: readonly InvocationEntity[];
   readonly inputDigest: string | null;
   readonly exitCode: number | null;
@@ -134,6 +151,13 @@ export interface ConformanceSummary {
     readonly code: string;
     readonly rule: string | null;
     readonly count: number;
+  }[];
+  /** Diagnostics CB emitted without a code (or without a message): never grouped as rules. */
+  readonly unclassified: readonly {
+    readonly severity: string;
+    readonly file: string | null;
+    readonly pointer: string | null;
+    readonly message: string;
   }[];
 }
 
@@ -186,7 +210,24 @@ function missingDocumentHint(document: string): string {
 // Run capture: what one CB run reported, in the form the diff compares.
 // ---------------------------------------------------------------------------
 
+/**
+ * How a CB run ended, in the same terms as the frozen adapter classification.
+ * The diff refuses to conclude anything from a run that is not `completed`
+ * with exit code 0 or from a run that ended with no diagnostics at all: a
+ * build that failed without saying why is not a clean build.
+ */
+export type ConformanceRunStatus =
+  /** exitCode 0, blockedBy null: CB completed the build. */
+  | "ok"
+  /** Completed, but blocked (exitCode != 0 or blockedBy): a real, reported failure. */
+  | "blocked"
+  /** Completed and blocked, and CB reported no diagnostic at all: unexplained. */
+  | "blocked_without_diagnostics"
+  /** CB produced no build result (error document, timeout, spawn failure). */
+  | "no_build_result";
+
 export interface ConformanceRun {
+  readonly status: ConformanceRunStatus;
   readonly inputDigest: string | null;
   readonly exitCode: number | null;
   readonly blockedBy: unknown;
@@ -215,10 +256,21 @@ export function captureConformanceRun(
   const check = contractCheckFromRun(run, "<conformance>");
   const raw =
     run.outcome.kind === "error" ? null : ((run.outcome.raw as Record<string, unknown> | null) ?? null);
+  const exitCode = typeof raw?.exitCode === "number" ? raw.exitCode : null;
+  const blockedBy = raw?.blockedBy ?? null;
+  let status: ConformanceRunStatus;
+  if (run.outcome.kind === "error") {
+    status = "no_build_result";
+  } else if (run.outcome.kind === "ok") {
+    status = "ok";
+  } else {
+    status = run.diagnostics.length === 0 ? "blocked_without_diagnostics" : "blocked";
+  }
   return {
+    status,
     inputDigest: run.inputDigest,
-    exitCode: typeof raw?.exitCode === "number" ? raw.exitCode : null,
-    blockedBy: raw?.blockedBy ?? null,
+    exitCode,
+    blockedBy,
     invocations: invocations.map((invocation) => ({
       id: invocation.id,
       payload_kind: invocation.payload_kind,
@@ -247,6 +299,36 @@ interface InvocationRef {
   readonly path: string | null;
 }
 
+/** An identifier used as a whole token: not part of a longer identifier. */
+function containsToken(text: string, token: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(token, from);
+    if (at === -1) {
+      return false;
+    }
+    const before = at === 0 ? "" : (text[at - 1] as string);
+    const after = text[at + token.length] ?? "";
+    // An identifier character adjacent to the match means the match is part of
+    // a longer identifier: "INVOKE-001" must not match inside "INVOKE-0011".
+    // `-`, `:`, `.` and `_` belong to ids themselves, so they are NOT boundary
+    // characters.
+    const boundary = (char: string) => char === "" || !/[A-Za-z0-9_-]/.test(char);
+    if (boundary(before) && boundary(after)) {
+      return true;
+    }
+    from = at + 1;
+  }
+}
+
+/**
+ * The invocation a diagnostic concerns. CB's structured pointer wins whenever
+ * it has one; only CB's rule diagnostics (pointer `""`, which is the document
+ * root) have no index, and for those the message is searched for an invocation
+ * id as a WHOLE TOKEN against the document that was sent. If that is ambiguous
+ * (two invocations named in one message) the id is unknown: guessing which one
+ * is meant would attribute a finding to the wrong entity.
+ */
 function invocationRef(entry: CbDiagnosticEntry, invocations: readonly InvocationEntity[]): InvocationRef {
   if (entry.file === "invocation.yml" && entry.pointer !== null) {
     const pointer = entry.pointer;
@@ -257,18 +339,16 @@ function invocationRef(entry: CbDiagnosticEntry, invocations: readonly Invocatio
       return { invocationId: entity?.id ?? null, path: pointer };
     }
     if (pointer === "") {
-      // CB's rule diagnostics carry the invocation in the message ("Invocation
-      // \"INVOKE-001\" ...") and an empty pointer. Resolve the id through the
-      // document that was written — from the id, never from the message text.
-      const candidates = invocations
+      const matches = invocations
         .map((invocation, index) => ({ invocation, index }))
-        .filter(({ invocation }) => entry.message.includes(invocation.id));
-      if (candidates.length !== 0) {
-        candidates.sort((left, right) => left.index - right.index);
-        const match = candidates[candidates.length - 1] as { invocation: InvocationEntity; index: number };
+        .filter(({ invocation }) => invocation.id.length > 0 && containsToken(entry.message, invocation.id));
+      if (matches.length === 1) {
+        const match = matches[0] as { invocation: InvocationEntity; index: number };
         return { invocationId: match.invocation.id, path: `/invocations/${match.index}` };
       }
-      return { invocationId: null, path: "/invocations" };
+      // None, or several: the message names one invocation ambiguously (or
+      // none at all), so neither id nor index is reported.
+      return { invocationId: null, path: null };
     }
     return { invocationId: null, path: pointer };
   }
@@ -310,13 +390,25 @@ interface GroupedCode {
 }
 
 /**
- * Groups a run's diagnostics by code and removes exact duplicates, so the diff
- * counts *distinct reported issues* rather than CB's reporting multiplicity.
- * Entries are put in canonical order first, so the result is order-independent.
+ * A diagnostic CB emitted without a code (a bare string element, or a record
+ * with no `code`). It is evidence of *something* and is preserved verbatim, but
+ * it cannot be attributed to a rule: grouping it under "" would invent a rule
+ * whose code is not CB's.
+ */
+function isUnclassified(entry: CbDiagnosticEntry): boolean {
+  return entry.code.trim() === "";
+}
+
+/**
+ * Groups a run's *coded* diagnostics by code and removes exact duplicates, so
+ * the diff counts *distinct reported issues* rather than CB's reporting
+ * multiplicity. Entries are put in canonical order first, so the result is
+ * order-independent. Code-less diagnostics never enter a group.
  */
 function groupByCode(run: ConformanceRun): readonly GroupedCode[] {
   const ordered = run.diagnostics
     .map((entry, index) => ({ entry, index, finding: findingOf(entry, run, index) }))
+    .filter(({ entry }) => !isUnclassified(entry))
     .sort((left, right) => compareFindings(left.finding, right.finding));
   const seen = new Map<string, Set<string>>();
   const groups = new Map<string, GroupedCode>();
@@ -341,52 +433,52 @@ function findingsOf(run: ConformanceRun, code: string): readonly ConformanceFind
     .sort(compareFindings);
 }
 
+function unclassifiedOf(run: ConformanceRun): ConformanceSummary["unclassified"] {
+  return run.diagnostics
+    .filter(isUnclassified)
+    .map((entry) => ({
+      severity: entry.severity,
+      file: entry.file,
+      pointer: entry.pointer,
+      message: entry.message,
+    }))
+    .sort(
+      (left, right) =>
+        compareText(left.file ?? "", right.file ?? "") ||
+        compareText(left.pointer ?? "", right.pointer ?? "") ||
+        compareText(left.message, right.message),
+    );
+}
+
 /**
- * How well the baseline run can vouch for the codes the proposed run reports
- * anew. CB emits `/invocations/<i>/...` pointers, so CB's own document indexing
- * tells which invocation an entry concerns; a code about an invocation the
- * baseline never contained cannot be reported by any baseline, and saying
- * "the reference example is clean of it" would be false.
+ * Invocations the proposed run contains and the reference does not. A code
+ * about such an invocation cannot be reported by any baseline, so calling the
+ * reference "clean" of it would be false.
  */
-function baselineCoverage(
-  proposed: ConformanceRun,
-  baseline: ConformanceRun,
-): { readonly baselineInvocationIds: readonly string[]; readonly uncovered: readonly string[] } {
-  const baselineIds = baseline.invocations.map((invocation) => invocation.id);
-  const proposedIds = proposed.invocations.map((invocation) => invocation.id);
-  const uncovered = proposedIds.filter((id) => !baselineIds.includes(id));
-  return { baselineInvocationIds: baselineIds, uncovered };
+function uncoveredInvocationIds(proposed: ConformanceRun, baseline: ConformanceRun): readonly string[] {
+  const baselineIds = new Set(baseline.invocations.map((invocation) => invocation.id));
+  return proposed.invocations.map((invocation) => invocation.id).filter((id) => !baselineIds.has(id));
 }
 
 function baselineNoteFor(
   proposed: ConformanceRun,
   baseline: ConformanceRun,
   group: GroupedCode,
-  coverage: { readonly uncovered: readonly string[] },
+  uncovered: readonly string[],
 ): string | null {
-  if (baseline.exitCode === 0) {
+  if (baseline.status === "ok") {
     return "clean";
   }
   const findings = findingsOf(proposed, group.code);
   const invocations = [...new Set(findings.map((finding) => finding.invocationId))];
-  if (invocations.length > 0 && invocations.every((id) => id !== null && coverage.uncovered.includes(id))) {
+  if (invocations.length > 0 && invocations.every((id) => id !== null && uncovered.includes(id))) {
     return (
       "not comparable under this baseline: CB reports this code for invocation " +
       `${invocations
         .map((id) => String(id))
         .sort(compareText)
-        .join(", ")}, which the reference example ` +
-      "does not contain, so the baseline could never have reported it either."
-    );
-  }
-  const invocationIds = new Set(baseline.invocations.map((invocation) => invocation.id));
-  const unlocatable = group.entries.filter(
-    (entry) => invocationRef(entry, proposed.invocations).invocationId === null,
-  );
-  if (unlocatable.length > 0 && invocationIds.size === 0) {
-    return (
-      "not comparable under this baseline: this code is not tied to an invocation the reference " +
-      "example contains. Absence in the baseline is not a pass."
+        .join(", ")}, which the reference example does not contain, ` +
+      "so the baseline could never have reported it either."
     );
   }
   return null;
@@ -394,6 +486,7 @@ function baselineNoteFor(
 
 function summaryOf(run: ConformanceRun): ConformanceSummary {
   return {
+    status: run.status,
     invocations: run.invocations,
     inputDigest: run.inputDigest,
     exitCode: run.exitCode,
@@ -401,6 +494,7 @@ function summaryOf(run: ConformanceRun): ConformanceSummary {
     codes: groupByCode(run)
       .map((group) => ({ code: group.code, rule: profileRuleOf(group.code), count: group.entries.length }))
       .sort((left, right) => compareText(left.code, right.code)),
+    unclassified: unclassifiedOf(run),
   };
 }
 
@@ -414,8 +508,8 @@ function sameReportedContent(
 }
 
 /**
- * Compares the codes one CB run reported against another. The diff is about
- * what CB said, not about which document was written; a code the baseline
+ * Compares the coded diagnostics of one CB run against another. The diff is
+ * about what CB said, not about which document was written; a code the baseline
  * could not have reported (about an invocation it does not contain) says so
  * instead of being presented as evidence of conformance.
  */
@@ -426,7 +520,7 @@ function diffCodes(
 ): readonly ConformanceDelta[] {
   const proposedGroups = groupByCode(proposed);
   const baselineGroups = new Map(groupByCode(baseline).map((group) => [group.code, group] as const));
-  const coverage = baselineCoverage(proposed, baseline);
+  const uncovered = uncoveredInvocationIds(proposed, baseline);
   const deltas: ConformanceDelta[] = [];
 
   for (const group of proposedGroups) {
@@ -440,7 +534,7 @@ function diffCodes(
         rule,
         proposedCount: group.entries.length,
         baselineCount: 0,
-        baselineNote: baselineNoteFor(proposed, baseline, group, coverage),
+        baselineNote: baselineNoteFor(proposed, baseline, group, uncovered),
         findings,
         hint: findings[0]?.hint ?? contractHint(group.entries[0] as CbDiagnosticEntry),
       });
@@ -454,7 +548,8 @@ function diffCodes(
     if (!identicalMessages) {
       // Same code, different issues: the rule fails on other values too. It is
       // one delta (deduplicated and sorted), and the difference is recorded,
-      // not expanded into per-message deltas whose order would depend on CB's reporting order.
+      // not expanded into per-message deltas whose order would depend on CB's
+      // reporting order.
       limitations.push(
         `Code ${group.code} is reported by both runs with different issues; it is listed once ` +
           "(see its findings).",
@@ -501,12 +596,53 @@ function equalsList(left: readonly string[], right: readonly string[]): boolean 
 }
 
 /**
+ * Why two runs cannot be compared. A run that produced no build result, or one
+ * that ended without reporting anything, establishes nothing — and "nothing was
+ * reported" must never be read as "nothing is wrong".
+ */
+function inconclusiveReason(proposed: ConformanceRun, baseline: ConformanceRun): string | null {
+  const label = (run: ConformanceRun, side: string): string => `${side} ${String(run.status)}`;
+  for (const [run, side] of [
+    [proposed, "proposed"],
+    [baseline, "baseline"],
+  ] as const) {
+    if (run.status === "no_build_result") {
+      return (
+        `The ${side} CB run produced no build result, so there is nothing to compare ` +
+        "(a failed tool run is not a failed contract)."
+      );
+    }
+    if (run.status === "blocked_without_diagnostics") {
+      return (
+        `CB reported no diagnostic for the ${label(run, side)} run ` +
+        `(exitCode ${String(run.exitCode)}, blockedBy ${JSON.stringify(run.blockedBy)}): ` +
+        "an unexplained failure cannot be compared, and it is not a pass."
+      );
+    }
+  }
+  return null;
+}
+
+/**
  * Pure conformance diff between one CB run of the proposed invocation and one
- * CB run of the reference example. No I/O, no policy, no inventing: every
- * delta names a code CB reported (or did not) and carries CB's own entries.
+ * CB run of the reference example. No I/O, no policy, no inventing: every delta
+ * names a code CB reported (or did not) and carries CB's own entries.
+ *
+ * `conformant` is true only for a *successful* comparison: both runs completed,
+ * the proposal reported no code the reference does not, and no document was
+ * missing. Anything else that cannot be established is `inconclusive` — never
+ * `conformant`, and never a verdict on the delegation.
  */
 export function diffConformance(proposedRun: ConformanceRun, baselineRun: ConformanceRun): ConformanceDiff {
   const limitations: string[] = [];
+  const unclassified = unclassifiedOf(proposedRun);
+  if (unclassified.length > 0) {
+    limitations.push(
+      `${String(unclassified.length)} diagnostic(s) from CB carry no code and are preserved under ` +
+        "`unclassified`; they are not attributed to a rule.",
+    );
+  }
+
   const documentMissing: ConformanceDelta[] = [];
   if (proposedRun.invocations.length === 0) {
     // CB was handed an empty invocation document; the task-contract project
@@ -526,16 +662,40 @@ export function diffConformance(proposedRun: ConformanceRun, baselineRun: Confor
         "conformance was not evaluated against the reference example.",
     );
   }
-  const deltas =
-    documentMissing.length === 0 ? diffCodes(proposedRun, baselineRun, limitations) : [...documentMissing];
 
+  const reason =
+    documentMissing.length === 0
+      ? inconclusiveReason(proposedRun, baselineRun)
+      : "The request carried no invocation, so conformance could not be evaluated.";
+  const inconclusive = reason !== null;
+  if (inconclusive) {
+    if (documentMissing.length === 0) {
+      limitations.push(reason);
+    }
+    // Deltas between the coded diagnostics are still useful context and are
+    // reported as such; the verdict stays inconclusive because they rest on a
+    // run that established nothing.
+    const deltas = documentMissing.length === 0 ? diffCodes(proposedRun, baselineRun, limitations) : [];
+    return {
+      outcome: "inconclusive",
+      reason,
+      diffs: [...deltas, ...documentMissing],
+      conformant: false,
+      proposed: summaryOf(proposedRun),
+      baseline: summaryOf(baselineRun),
+      limitations,
+    };
+  }
+
+  const deltas = diffCodes(proposedRun, baselineRun, limitations);
   // "Conformant" means one thing only: the proposal reports no code the
   // reference example does not, and no document is missing. It never means the
   // delegation is accepted — policy is not consulted here.
-  const conformant =
-    documentMissing.length === 0 &&
-    !deltas.some((delta) => delta.kind === "rule_appeared" || delta.kind === "rule_unchanged");
+  const conformant = !deltas.some(
+    (delta) => delta.kind === "rule_appeared" || delta.kind === "rule_unchanged",
+  );
   return {
+    outcome: "compared",
     diffs: deltas,
     conformant,
     proposed: summaryOf(proposedRun),
@@ -574,7 +734,10 @@ export interface ConformanceRequest {
 }
 
 export interface ExplainedConformance {
-  readonly outcome: "diff";
+  /** `compared` when the two runs were comparable; `inconclusive` when they were not. */
+  readonly outcome: ConformanceDiff["outcome"];
+  /** Why the comparison is inconclusive; null when it is. */
+  readonly reason: string | null;
   readonly baselineRef: string;
   readonly baselineDescription: string;
   readonly baselineFixturePath: string;
@@ -688,7 +851,8 @@ export async function explainConformance(
 
   const diff = diffConformance(proposed.captured, reference.captured);
   return {
-    outcome: "diff",
+    outcome: diff.outcome,
+    reason: diff.outcome === "inconclusive" ? diff.reason : null,
     baselineRef: entry.taskRef,
     baselineDescription: baseline.description,
     baselineFixturePath: entry.contractFixturePath,
@@ -770,8 +934,22 @@ export function formatConformance(explanation: ConformanceExplanation): string {
   const lines = [
     `baseline: ${explanation.baselineRef} (${String(explanation.baseline.codes.length)} code(s)), proposed: ${String(explanation.proposed.codes.length)} code(s)`,
   ];
+  if (explanation.outcome === "inconclusive") {
+    lines.push(`INCONCLUSIVE: ${explanation.reason ?? "the comparison could not be established"}`);
+  }
   for (const delta of explanation.diffs) {
     lines.push(describeDelta(delta));
+  }
+  const unclassified = explanation.proposed.unclassified;
+  if (unclassified.length > 0) {
+    lines.push(
+      `UNCLASSIFIED (proposed, no CB code — not attributed to any rule): ${String(unclassified.length)}`,
+    );
+    for (const entry of unclassified) {
+      lines.push(
+        `        ${entry.file ?? "<no file>"}${entry.pointer === null ? "" : `#${entry.pointer}`}: ${entry.message}`,
+      );
+    }
   }
   return lines.join("\n");
 }

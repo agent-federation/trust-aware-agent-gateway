@@ -87,17 +87,20 @@ export function createGatewayServer(): McpServer {
     },
     async (input: EvaluateInput) => {
       try {
+        // include_wellknown_observation is part of the REQUEST, explain_conformance
+        // part of the CONFIG: the two arguments are not interchangeable, and a
+        // flag placed in the wrong one is silently ignored.
         const result = await evaluateDelegation(
           {
             taskRef: input.task_ref,
             targetRef: input.target_ref,
             invocations: input.invocations,
             policyProfile: input.policy_profile,
-          },
-          {
             ...(input.include_wellknown_observation === undefined
               ? {}
               : { includeWellknownObservation: input.include_wellknown_observation }),
+          },
+          {
             ...(input.explain_conformance === undefined
               ? {}
               : { explainConformance: input.explain_conformance }),

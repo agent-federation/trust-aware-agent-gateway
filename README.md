@@ -83,6 +83,11 @@ NEW     demo.invocation.payload-kind-mismatch at invocation.yml#/invocations/0 (
         change: This is a rule of the project's CB profile (its validator); change the cited field so the rule holds. See the draft document with CB `--no-write` before and after the change.
 ```
 
+The explanation itself has three outcomes: `compared` (the two runs were
+comparable), `inconclusive` (a run established nothing — see below) and
+`unavailable` (the explanation could not be produced at all). Only `compared`
+can be `conformant: true`.
+
 Each delta is one of four kinds, in a fixed order:
 
 | Kind | Meaning |
@@ -112,7 +117,16 @@ What it is, and is not:
   the diff by construction.
 - **Fail-closed.** If either CB run does not produce a build result, or no
   reference is registered for the task, the explanation is `unavailable` with a
-  reason — never an empty diff, which would read as conformance.
+  reason — never an empty diff, which would read as conformance. If a run
+  produced a build result but it is unsuccessful (non-zero exit or blocked) and
+  CB reported **no diagnostics at all**, the comparison is `inconclusive`: an
+  unexplained failure is not a clean run, and an empty diff from it is not
+  conformance. The run status (`ok`, `blocked`, `blocked_without_diagnostics`,
+  `no_build_result`) is reported for both sides.
+- **Uncoded diagnostics are preserved, not classified.** A diagnostic CB emits
+  without a code (a bare string, or an entry with no `code`) goes to
+  `unclassified` with its message and location and is never grouped under an
+  invented code or turned into a `rule_appeared` delta.
 - **No new tool, no auto-fix.** The CB CLI validates and reports; the gateway
   does not rewrite the invocation for you. Conformance rides on the existing
   `evaluate_delegation` response as an optional field.

@@ -159,8 +159,8 @@ describe("conformance explanation (Issue #25)", () => {
     const without = await evaluateDelegation(request, config());
     expect(withExplanation.decision).toBe("rejected");
     expect(withExplanation.decisionId).toBe(without.decisionId);
-    expect(withExplanation.conformance?.outcome).toBe("diff");
-    if (withExplanation.conformance?.outcome !== "diff") return;
+    expect(withExplanation.conformance?.outcome).toBe("compared");
+    if (withExplanation.conformance?.outcome !== "compared") return;
     expect(withExplanation.conformance.baselineRef).toBe("task:demo.analysis");
     expect(withExplanation.conformance.diffs.map((delta) => delta.kind)).toEqual(["rule_appeared"]);
     expect(withExplanation.conformance.diffs[0]?.code).toBe("demo.invocation.payload-kind-mismatch");
@@ -193,6 +193,24 @@ describe("conformance explanation (Issue #25)", () => {
     expect(result.decision).toBe("rejected");
     expect(result.checks.find((check) => check.check === "contract")?.status).toBe("ok");
     expect("conformance" in result).toBe(false);
+  });
+
+  test("a failing explanation never turns a computed decision into an orchestrator error", async () => {
+    // The conformance runs point at a CB root that cannot produce a build,
+    // while the contract check itself still ran: the explanation must degrade
+    // to `unavailable` and the decision must come back intact.
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: INVALID,
+        policyProfile: "demo.strict",
+      },
+      { ...config(), explainConformance: true, conformanceCbRepoRoot: "/nonexistent/contract-builder" },
+    );
+    expect(result.decision).toBe("rejected");
+    expect(result.conformance?.outcome).toBe("unavailable");
+    expect(result.conformance?.baselineRef).toBe("task:demo.analysis");
   });
 
   test("no reference known / CB unavailable: the decision is untouched and nothing is invented", async () => {

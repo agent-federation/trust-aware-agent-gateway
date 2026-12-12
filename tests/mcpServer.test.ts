@@ -82,6 +82,49 @@ describe("evaluate_delegation MCP tool", () => {
     });
   });
 
+  test("include_wellknown_observation still reaches the request (regression: it is not a config field)", async () => {
+    // The flag lives in DelegationRequest, explain_conformance in
+    // OrchestratorConfig. Sending one to the wrong argument is silent, so this
+    // asserts the observable effect: the optional evidence is actually
+    // evaluated (`not_requested` is the "flag never arrived" value).
+    // The MCP surface uses wall-clock time and the fixture bundle is pinned to
+    // a past instant, so the observation is correctly reported as stale
+    // (`unknown`); the freshness rules themselves are covered by
+    // tests/adapters/wellknownAdapter.test.ts.
+    const args = {
+      task_ref: "task:demo.analysis",
+      target_ref: "target:demo.analysis-agent-insufficient",
+      invocations: [
+        { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+      ],
+      policy_profile: "demo.strict",
+    };
+    await withClient(async (client) => {
+      const without = await client.callTool({ name: "evaluate_delegation", arguments: args });
+      const withObservation = await client.callTool({
+        name: "evaluate_delegation",
+        arguments: { ...args, include_wellknown_observation: true },
+      });
+      type Check = { check: string; status: string };
+      const discovery = (result: unknown) =>
+        (
+          ((result as { structuredContent?: { checks: Check[] } }).structuredContent?.checks ?? []) as Check[]
+        ).find((check) => check.check === "discovery_observation")?.status;
+      expect(discovery(without)).toBe("not_requested");
+      expect(discovery(withObservation)).toBe("unknown");
+      expect(withObservation.structuredContent).toMatchObject({
+        checks: expect.arrayContaining([
+          expect.objectContaining({
+            check: "discovery_observation",
+            diagnostics: expect.arrayContaining([expect.stringContaining("stale")]),
+          }),
+        ]),
+      });
+      // Supplementary evidence never flips the decision.
+      expect((withObservation.structuredContent as { decision: string }).decision).toBe("needs_review");
+    });
+  });
+
   test("explain_conformance adds a readable diff without changing existing response fields", async () => {
     const INVALID = [
       { id: "INVOKE-001", payload_kind: "audio-blob", relations: { target_task: "TASK-ANALYSIS" } },
@@ -114,7 +157,7 @@ describe("evaluate_delegation MCP tool", () => {
       const decoded = JSON.parse(text.split("\n\nConformance vs")[0] as string) as {
         conformance?: { outcome: string; diffs: { code: string }[] };
       };
-      expect(decoded.conformance?.outcome).toBe("diff");
+      expect(decoded.conformance?.outcome).toBe("compared");
       expect(decoded.conformance?.diffs.map((delta) => delta.code)).toEqual([
         "demo.invocation.payload-kind-mismatch",
       ]);

@@ -43,21 +43,32 @@ project twice and diffing what CB reported in each run.
 - **Runs**: both go through the CB adapter (`runCbEvaluation`) on separate
   materialized temp workspaces, `--json --no-write`; neither writes into the
   repository, and both are cleaned up.
+- **Run status**: each captured run is `ok`, `blocked`, `blocked_without_diagnostics`
+  or `no_build_result`. A run that failed without reporting any diagnostic
+  cannot support a verdict: the comparison is then `inconclusive`, with a
+  `reason`, and `conformant` is always false. An empty diff from a successful
+  run stays distinguishable from an unexplained failure.
 - **Diff**: `diffConformance` is pure over two captured runs. Deltas are
   `rule_appeared | rule_cleared | rule_unchanged | document_missing`, ordered by
   kind then code, with codes counted once per distinct reported issue. Every
   finding carries CB's code, file, pointer and message verbatim, plus the
-  invocation id resolved from CB's pointer.
-- **Output**: `DelegationDecision.conformance?: { outcome, baselineRef,
+  invocation id taken from CB's JSON pointer; for CB's rule diagnostics
+  (`pointer: ""`) the id is matched as a whole token in the message and the
+  index is withheld when the match is ambiguous. Diagnostics without a code are
+  reported under `unclassified` and never grouped as rules.
+- **Output**: `DelegationDecision.conformance?: { outcome, reason, baselineRef,
   baselineDescription, baselineFixturePath, proposed, baseline, diffs,
   conformant, digest, limitations, source, version }`, present only when it was
-  requested and the contract check failed. The MCP tool exposes it through
+  requested and the contract check failed. `outcome` is `compared`,
+  `inconclusive` or `unavailable`. The MCP tool exposes it through
   `explain_conformance: true` and appends the human-readable form to its text
   content; no existing response field changes.
 - **Position in the pipeline**: strictly downstream of the policy. It is not
   evidence, is not policy input, cannot produce `accepted`, and does not appear
   in the audit ledger's decision fields. A run that produces no build result on
-  either side yields `outcome: "unavailable"`, never an empty diff.
+  either side yields `outcome: "unavailable"`, never an empty diff, and a
+  workspace that cannot be materialized is an adapter `error` outcome, not an
+  exception that would abort the evaluation.
 
 CB diagnostics keep two representations: the frozen `EvidenceCheck.diagnostics`
 (`string[]`, unchanged) and, on the run result, the structured entries the diff

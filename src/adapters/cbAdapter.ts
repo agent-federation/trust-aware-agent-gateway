@@ -184,12 +184,19 @@ export async function materializeWorkspace(
 ): Promise<{ readonly workspaceDir: string; readonly cleanup: () => Promise<void> }> {
   const fixtureSource = path.resolve(request.repoRoot, request.contractFixturePath);
   const workspaceDir = await mkdtemp(path.join(tmpdir(), "tagw-contract-"));
-  await cp(fixtureSource, workspaceDir, { recursive: true });
-  const invocationDocument = { invocations: request.invocations.map((invocation) => ({ ...invocation })) };
-  await writeFile(
-    path.join(workspaceDir, "invocation.yml"),
-    `${JSON.stringify(invocationDocument, null, 2)}\n`,
-  );
+  try {
+    await cp(fixtureSource, workspaceDir, { recursive: true });
+    const invocationDocument = { invocations: request.invocations.map((invocation) => ({ ...invocation })) };
+    await writeFile(
+      path.join(workspaceDir, "invocation.yml"),
+      `${JSON.stringify(invocationDocument, null, 2)}\n`,
+    );
+  } catch (error) {
+    // A half-populated workspace is never handed out: remove what was created
+    // so a failed copy cannot leave a partial project behind in the temp dir.
+    await rm(workspaceDir, { recursive: true, force: true });
+    throw error;
+  }
   return {
     workspaceDir,
     cleanup: async () => {
@@ -238,7 +245,24 @@ export async function runCbEvaluation(
 ): Promise<CbRunResult> {
   const runner = config.run ?? defaultRunner;
   const timeoutMs = config.timeoutMs ?? 30_000;
-  const workspace = await materializeWorkspace(request);
+  // Materialization runs before the try block: a failure here (no temp space,
+  // missing fixture, unwritable file) is an `error` outcome like any other, not
+  // an exception that unwinds the caller. Materialize itself cleans up a
+  // partially created workspace.
+  let workspace: { readonly workspaceDir: string; readonly cleanup: () => Promise<void> };
+  try {
+    workspace = await materializeWorkspace(request);
+  } catch (error) {
+    return {
+      outcome: {
+        kind: "error",
+        reason: `CB workspace could not be materialized: ${error instanceof Error ? error.message : String(error)}`,
+        raw: null,
+      },
+      diagnostics: [],
+      inputDigest: null,
+    };
+  }
   try {
     const output = await runner({
       file: config.bunBinary ?? "bun",
@@ -270,7 +294,13 @@ export async function runCbEvaluation(
       inputDigest: null,
     };
   } finally {
-    await workspace.cleanup();
+    // Cleanup must never turn a classified outcome into an exception.
+    try {
+      await workspace.cleanup();
+    } catch {
+      // The workspace is under the OS temp dir; a failed removal is not
+      // evidence about the contract and must not mask a result.
+    }
   }
 }
 
