@@ -39,10 +39,13 @@ repo trustworthy to judges at a glance.
 
 ## Tier 2 — medium effort, protocol-deepening
 
-### 6. Second assessor / assessor registry
-Replace the single demo anchor with an explicit local registry of assessors
-(id → public key → trust basis note). Evaluates "who gets to vouch" as data,
-not code. Prerequisite for any real-world claim.
+### 6. Second assessor / assessor registry — **done (#22)**
+The registry exists: `fixtures/assessors.json`, validating `trustBasis`,
+`addedBy`, attestation mode and key, refusing self-attestation and failing
+closed if unreadable. The evaluation reads its ids as `trusted_assessors`.
+Remaining: a **second** assessor with real (even if only locally signed)
+evidence, so the demo shows a decision that depends on *which* assessor vouched
+rather than on one fixed anchor.
 
 ### 7. Signed evidence bundles
 Sign the target/assessment fixtures (UIA credentials or detached signatures)
