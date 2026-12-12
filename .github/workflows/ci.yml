@@ -1,6 +1,6 @@
 name: CI
 
-# Two jobs, two different promises:
+# Three jobs, three different promises:
 #
 #   check      — the full suite on every push and pull request. The CB and UIA
 #                integration tests run against REAL checkouts of the pinned
@@ -10,6 +10,11 @@ name: CI
 #                API, and the core demo must stay network-free, so the network
 #                never gates a push. Any live outcome is a PASS there; the job
 #                fails only when the frozen invariant is violated.
+#   image      — builds the hosted-demo Dockerfile on every push and pull
+#                request. The image is what gets deployed, so a Dockerfile that
+#                drifts from docs/pins.json, or a pinned engine that stops
+#                running inside the container, must fail here and not at the
+#                first click of a scenario button on the hosted URL.
 
 on:
   push:
@@ -273,3 +278,89 @@ jobs:
         run: bun run smoke:wellknown
         env:
           GATEWAY_WELLKNOWN_LIVE: "1"
+
+  # The deployed artifact, built the way an operator builds it: pins read from
+  # docs/pins.json by docker/build.sh, the pinned CB/UIA revisions cloned inside
+  # the image, and the engine proven to run there during the build (the pins
+  # stage invokes `bun spec/build.ts` on the demo fixture). The final stage then
+  # has to answer the three scenarios for real.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out the gateway
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Build the hosted-demo image
+        run: docker/build.sh trust-aware-agent-gateway:ci
+
+      # The pins are recorded as labels: assert the image demonstrates the pair
+      # docs/pins.json names, not whatever a stale cache produced.
+      - name: Assert the image carries the pinned revisions
+        run: |
+          set -euo pipefail
+          read -r cb_sha uia_sha < <(
+            bun -e '
+              const pins = await Bun.file("docs/pins.json").json();
+              console.log(`${pins["contract-builder"].sha} ${pins.uia.sha}`);
+            '
+          )
+          image_cb="$(docker inspect trust-aware-agent-gateway:ci --format '{{index .Config.Labels "io.agent-federation.pin.contract-builder"}}')"
+          image_uia="$(docker inspect trust-aware-agent-gateway:ci --format '{{index .Config.Labels "io.agent-federation.pin.uia"}}')"
+          test "$image_cb" = "$cb_sha" || { echo "::error::image CB pin $image_cb != docs/pins.json $cb_sha"; exit 1; }
+          test "$image_uia" = "$uia_sha" || { echo "::error::image UIA pin $image_uia != docs/pins.json $uia_sha"; exit 1; }
+          echo "image pins: contract-builder $image_cb, uia $image_uia"
+
+      # Run it the way it is deployed: unprivileged, read-only root filesystem,
+      # only the ledger volume writable.
+      - name: Run the demo container
+        run: |
+          set -euo pipefail
+          docker run -d --name tagw-ci --read-only --tmpfs /tmp \
+            --mount type=volume,source=tagw-ci-data,target=/app/data \
+            -p 127.0.0.1:8080:8080 trust-aware-agent-gateway:ci
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
+              echo "healthy after $attempt attempt(s)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::container did not become healthy"
+          docker logs tagw-ci
+          exit 1
+
+      # The acceptance the submission rests on, checked through HTTP against the
+      # real container: the three outcomes, source labels, and a verified chain.
+      - name: Exercise the three scenarios against the container
+        run: |
+          set -euo pipefail
+          base=http://127.0.0.1:8080
+          evaluate() {
+            curl -fsS -X POST "$base/api/evaluate" -H 'content-type: application/json' -d "$1"
+          }
+          valid='{"taskRef":"task:demo.analysis","targetRef":"target:demo.analysis-agent","invocations":[{"id":"INVOKE-001","payload_kind":"dataset-ref","relations":{"target_task":"TASK-ANALYSIS"}}],"policyProfile":"demo.strict"}'
+          invalid='{"taskRef":"task:demo.analysis","targetRef":"target:demo.analysis-agent","invocations":[{"id":"INVOKE-001","payload_kind":"audio-blob","relations":{"target_task":"TASK-ANALYSIS"}}],"policyProfile":"demo.strict"}'
+          insufficient='{"taskRef":"task:demo.analysis","targetRef":"target:demo.analysis-agent-insufficient","invocations":[{"id":"INVOKE-001","payload_kind":"dataset-ref","relations":{"target_task":"TASK-ANALYSIS"}}],"policyProfile":"demo.strict","includeWellknownObservation":true}'
+
+          decisions=""
+          for payload in "$valid" "$invalid" "$insufficient"; do
+            decisions+="$(evaluate "$payload" | bun -e 'const d = (await Bun.stdin.json()).decision; console.log(d.decision)') "
+          done
+          echo "decisions: $decisions"
+          test "$decisions" = "accepted rejected needs_review " || { echo "::error::unexpected decisions: $decisions"; exit 1; }
+
+          audit="$(curl -fsS "$base/api/audit?limit=5")"
+          printf '%s' "$audit" | grep -q '"chain":"VERIFIED"' || { echo "::error::audit chain is not VERIFIED: $audit"; exit 1; }
+          printf '%s' "$audit" | grep -q '"records":3' || { echo "::error::expected 3 audit records: $audit"; exit 1; }
+          curl -fsS "$base/.well-known/agent-card.json" | grep -q 'evaluate_delegation' || { echo "::error::agent card not served"; exit 1; }
+          echo "::notice::hosted demo: accepted / rejected / needs_review, audit chain VERIFIED"
+
+      - name: Container logs
+        if: always()
+        run: docker logs tagw-ci 2>&1 | tail -40 || true

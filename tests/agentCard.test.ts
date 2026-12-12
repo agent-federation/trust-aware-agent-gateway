@@ -36,7 +36,10 @@ describe("agent-card.json", () => {
     expect(card.name).toBe("Trust-aware Agent Gateway");
     expect(card.version).toBe("0.1.0");
     expect(card.protocolVersion).toBe("0.3.0");
-    expect(card.url).toContain("github.com/agent-federation/trust-aware-agent-gateway");
+    // Issue #20: `url` is the hosted demo a judge can press; the repository
+    // link stays in documentationUrl and provider.
+    expect(card.url).toMatch(/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\/?$/);
+    expect(card.url).not.toContain("github.com");
     expect(card.documentationUrl).toContain("README.md");
     expect(card.provider.organization).toBe("agent-federation");
     expect(card.defaultInputModes).toEqual(["application/json"]);

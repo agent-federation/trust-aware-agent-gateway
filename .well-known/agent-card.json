@@ -1,7 +1,7 @@
 {
   "name": "Trust-aware Agent Gateway",
   "description": "Verifiable, explainable gateway for agent-to-agent delegation. Evaluates a proposed delegation through three separate evidence domains (declared contract consistency, identity/provenance, discovery observation) under an explicit local policy and returns accepted, rejected, or needs_review with source-labelled evidence. Contextual local decisions only: no authority is issued, no target agent is invoked, missing evidence is never treated as positive evidence.",
-  "url": "https://github.com/agent-federation/trust-aware-agent-gateway",
+  "url": "https://gateway.zae.life",
   "version": "0.1.0",
   "protocolVersion": "0.3.0",
   "documentationUrl": "https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/README.md",
