@@ -146,7 +146,7 @@ trust_policy = {
 }
 ```
 
-- `default: "deny"` is an authorization input, not a decision outcome: an issuer not listed is not trusted, which normally leads to `UNKNOWN`/`needs_review`, not to a positive result.
+- `default: "deny"` is the local default for **issuer trust**, not an authorization decision: an issuer not listed is not trusted, which normally leads to `UNKNOWN`/`needs_review`, never to a positive result.
 - `keys[]` are local trust anchors (key id, algorithm, public key). Key validity and revocation are evaluated as evidence at the applicable time.
 - `claim_types[]` and `evidence_types[]` scope what the issuer may speak to. Trusting an issuer for identity does not trust its assessments.
 - `conflict.default` applies only if the policy profile does not set its own conflict rule; the profile takes precedence.
@@ -170,11 +170,23 @@ policy_profile = {
 
 - `requirement`: `required` or `optional`.
 - `predicate` uses a **closed v1 vocabulary**: `status_ok`, `status_failed`, `status_in [..]`, `authenticated_by_trusted_issuer`, `claim_verified`, `fresh_within`, `no_conflict`. An unknown predicate invalidates the profile; it is never silently ignored.
-- `on_failed`, `on_missing`: one of `accepted | rejected | needs_review`.
-- `decision.outcomes` is exactly `[accepted, rejected, needs_review]`; `precedence` orders them (default `[rejected, needs_review, accepted]`); `unknown` defaults to `needs_review`.
+- `on_failed`: for a `required` rule, `rejected | needs_review` only.
+- `on_missing`: for a `required` rule, `needs_review` only.
+- For `optional` rules, `on_failed`/`on_missing` have no effect: optional evidence never changes the outcome except to be recorded as a limitation.
+- `decision.outcomes` is exactly `[accepted, rejected, needs_review]`. `precedence` MUST be exactly `[rejected, needs_review, accepted]` in v1: `accepted` is strictly last, and a demonstrated violation precedes an unknown condition. `unknown` MUST be `needs_review`.
 - `waivable` has no effect while `allow_operator_acceptance` is false (v1).
 - `conflict` in the profile overrides `trust_policy.conflict`.
 - Extended predicates and rule composition beyond this vocabulary are an **OPEN QUESTION** requiring a later profile revision.
+
+**Profile validity constraints (normative, not configurable).** A profile is invalid and MUST be rejected at load if it would permit any of the following:
+
+1. `accepted` when a required rule is not satisfied (`status != ok`).
+2. `accepted` from missing, unavailable, unverifiable or unknown required evidence.
+3. `accepted` outranking `needs_review` or `rejected` in `precedence`.
+4. `needs_review` outranking `rejected` when a required rule is demonstrably violated.
+5. Any `on_missing`/`on_failed` value that weakens 1–4.
+
+These constraints are invariants of the gateway, not policy choices. A profile that violates them is not a stricter or more permissive profile; it is malformed.
 
 Profiles are data. The selected profile governs evaluation, is recorded by digest, and has no silent fallback.
 
@@ -334,6 +346,8 @@ TM01–TM37 as recorded in the Issue #29 revision history (rev 2–7), including
 Identical duplicate checks collapse deterministically. Conflicting results for the same required check are an explicit conflict and fail closed (`needs_review` by default; a definitely verified hard violation may still dominate under the profile). First-wins is prohibited. Optional evidence never upgrades a decision.
 
 Tooling failure maps to `error`, never fabricated `failed`. Missing evidence is never positive evidence.
+
+These rules are profile-independent. A profile may add stricter requirements, but it cannot weaken the accept, precedence or fail-closed constraints listed in Section 7.4.
 
 ## 10. Human review in v1
 
