@@ -26,6 +26,7 @@ import {
   BUILT_IN_TARGET_REGISTRY,
   BUILT_IN_TARGETS,
   canonicalId,
+  evidenceDigestOf,
   findBuiltInTarget,
   loadTargetRegistry,
   parseTargetRegistry,
@@ -1077,4 +1078,86 @@ describe("#45 round 4 F-06: demo drift alone withholds the proof", () => {
     },
     120_000,
   );
+});
+
+// ---- audit round 5: F-07 built-in evidence is content-pinned --------------
+
+describe("#45 round 5 F-07: the demo path evaluates the reviewed evidence content", () => {
+  test("every built-in entry pins a digest of the fixture it names", async () => {
+    for (const target of BUILT_IN_TARGETS) {
+      const pinned = target.evidenceDigest;
+      expect(pinned, target.targetRef).toBeDefined();
+      expect(pinned).toMatch(/^sha256:[0-9a-f]{64}$/);
+      const content = readFileSync(path.join(REPO_ROOT, target.evidenceFixturePath), "utf8");
+      expect(evidenceDigestOf(content), target.targetRef).toBe(pinned as string);
+    }
+  });
+
+  integrationTest(
+    "a modified demo evidence fixture is refused, and cannot reach accepted",
+    async () => {
+      // The built-in registry is code and stays untouched; only the FILE it
+      // points at is replaced — exactly the substitution F-07 describes. The
+      // replacement is valid evidence for the same identity, so without a content
+      // pin it would have been ACCEPTED.
+      const relative = "fixtures/targets/demo-analysis-agent.json";
+      const absolute = path.join(REPO_ROOT, relative);
+      const original = readFileSync(absolute, "utf8");
+
+      // Sanity: the pinned path is the demo target's evidence.
+      const demoEntry = BUILT_IN_TARGETS.find((target) => target.targetRef === "target:demo.analysis-agent");
+      expect(demoEntry?.evidenceFixturePath).toBe(relative);
+
+      const tampered = JSON.parse(original) as Record<string, unknown>;
+      // A change that keeps the document a VALID evidence file for the same
+      // identity: the proof would still succeed. Only the content pin stops it.
+      (tampered as { assessments: Record<string, unknown>[] }).assessments = (
+        tampered as { assessments: Record<string, unknown>[] }
+      ).assessments.map((assessment) => ({
+        ...assessment,
+        assessed_at: 1700000000001,
+      }));
+      writeFileSync(absolute, JSON.stringify(tampered, null, 2));
+
+      try {
+        const result = await evaluateDelegation(request(), config());
+
+        expect(result.decision).not.toBe("accepted");
+        expect(result.decision).toBe("needs_review");
+        // The refusal is an evaluation error, not a violation of the target.
+        expect(result.decision).not.toBe("rejected");
+        // No proof ran: nothing came from the UIA adapter.
+        expect(result.checks.filter((check) => check.source === "uia-refimpl")).toHaveLength(0);
+        const refusal = result.checks.find((check) =>
+          check.diagnostics.join(" ").includes("does not match the reviewed content"),
+        );
+        expect(refusal).toBeDefined();
+        expect(refusal?.status).toBe("error");
+      } finally {
+        // Restore the reviewed bytes.
+        writeFileSync(absolute, original);
+      }
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "with the reviewed bytes in place the demo path still accepts",
+    async () => {
+      // Control: the pin must not reject the reviewed content itself.
+      const result = await evaluateDelegation(request(), config());
+      expect(result.decision).toBe("accepted");
+    },
+    120_000,
+  );
+
+  test("a runtime entry may omit the pin; one that sets it is verified the same way", () => {
+    expect(parseTargetRegistry(registryWith([entry()])).targets[0]?.evidenceDigest).toBeUndefined();
+    const pinned = parseTargetRegistry(registryWith([entry({ evidenceDigest: `sha256:${"0".repeat(64)}` })]));
+    expect(pinned.targets[0]?.evidenceDigest).toBe(`sha256:${"0".repeat(64)}`);
+    // Malformed pins are refused rather than ignored.
+    expect(() => parseTargetRegistry(registryWith([entry({ evidenceDigest: "sha256:short" })]))).toThrow(
+      /evidenceDigest/,
+    );
+  });
 });

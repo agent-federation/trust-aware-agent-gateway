@@ -412,9 +412,20 @@ paths and `..` are refused before resolution, the resolved path is re-checked
 through a handle opened with `O_NOFOLLOW` whose real path is verified — the check
 and the read see the same file.
 
+The built-in registry is code, but the evidence it names is a file, and a path
+is not a guarantee about contents. The reviewed demo evidence is therefore
+**content-pinned**: each built-in entry carries the sha256 of the fixture it
+points at, verified against the bytes actually read before any proof runs. A
+modified demo fixture makes the demo path refuse to evaluate — an evaluation
+error, not `rejected`, because a replaced document is not a finding about the
+target. (Runtime entries may pin too; their authenticity is #23's problem, not a
+pin's.)
+
 The governing invariant: **the origin of data is established by the controlled
 loading boundary, never by the data's own declaration** — registration is not
-trust, and declared evidence is not verified evidence.
+trust, and declared evidence is not verified evidence. To that: **path
+containment is not content integrity**, so the demo path evaluates the reviewed
+bytes it pins, not whatever currently sits at the reviewed path.
 
 ## Trust basis (read this)
 

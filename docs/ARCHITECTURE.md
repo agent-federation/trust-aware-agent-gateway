@@ -130,6 +130,12 @@ is what establishes the data's origin:
   `attestation: "none"` until #23, and fail closed if the registry cannot be
   read — never falling back to the built-in list.
 
+Built-in entries also pin the **sha256 of their evidence fixture**
+(`evidenceDigest`), verified over the bytes read by `readTargetEvidence` before
+the proof runs: the registry is code, the evidence is a file, and only a digest
+ties the two. A mismatch is an `error` and withholds the proof — never
+`rejected`.
+
 No entry field declares its own origin or trust. `src/pathGuard.ts` confines
 every `evidenceFixturePath` to the repository root (absolute/`..` refused before
 resolution, realpath re-checked afterwards, read through an `O_NOFOLLOW` handle

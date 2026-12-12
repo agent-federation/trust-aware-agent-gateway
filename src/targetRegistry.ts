@@ -61,10 +61,26 @@ export interface RuntimeTargetEntry {
   readonly identityVersionId: string;
   readonly originVersionId: string;
   readonly evidenceFixturePath: string;
+  /**
+   * sha256 of the evidence document's bytes, when the entry pins content.
+   *
+   * Present on the BUILT-IN demo entries only (Issue #45, F-07): the built-in
+   * registry is compiled into the artifact, but the evidence it names is a file,
+   * and a path is not a guarantee about contents. The demo path is supposed to
+   * evaluate the reviewed evidence, so the reviewed bytes are pinned here and
+   * verified before the proof runs. Runtime entries omit it: their evidence is
+   * external by definition and its authenticity is #23's problem, not a pin's.
+   */
+  readonly evidenceDigest?: string;
   readonly description: string;
   readonly wellknownHandle?: string;
   /** Phase 1: always "none". Anything else is refused until #23. */
   readonly attestation: AttestationMode;
+}
+
+/** sha256 of a buffer/string, in the same `sha256:<hex>` shape used elsewhere. */
+export function evidenceDigestOf(content: string | Uint8Array): string {
+  return `${TARGET_DIGEST_PREFIX}${createHash("sha256").update(content).digest("hex")}`;
 }
 
 export interface TargetRegistry {
@@ -111,6 +127,7 @@ const KNOWN_FIELDS = new Set([
   "description",
   "wellknownHandle",
   "attestation",
+  "evidenceDigest",
 ]);
 
 /** Validates one entry; returns every problem rather than the first. */
@@ -158,6 +175,9 @@ export function validateTargetEntry(value: unknown, at: string): string[] {
 
   if (entry.wellknownHandle !== undefined && !isNonEmptyString(entry.wellknownHandle)) {
     problems.push(`${at}.wellknownHandle must be a non-empty string when present`);
+  }
+  if (entry.evidenceDigest !== undefined && !/^sha256:[0-9a-f]{64}$/.test(String(entry.evidenceDigest))) {
+    problems.push(`${at}.evidenceDigest must be "sha256:<64 lowercase hex>" when present`);
   }
 
   // Attestation: the #45 decision, enforced at load.
@@ -249,6 +269,7 @@ export function targetRegistryIdentity(version: string, targets: readonly Runtim
     identityVersionId: target.identityVersionId,
     originVersionId: target.originVersionId,
     evidenceFixturePath: target.evidenceFixturePath,
+    evidenceDigest: target.evidenceDigest ?? null,
     description: target.description,
     wellknownHandle: target.wellknownHandle ?? null,
     attestation: target.attestation,
@@ -288,6 +309,8 @@ export const BUILT_IN_TARGETS: readonly RuntimeTargetEntry[] = Object.freeze([
     identityVersionId: "idv:demo.analysis-agent@1",
     originVersionId: "idv:demo.analysis-agent@origin",
     evidenceFixturePath: "fixtures/targets/demo-analysis-agent.json",
+    // Reviewed content, pinned: a path is not a guarantee about bytes (F-07).
+    evidenceDigest: "sha256:608033f8b8f07b999938308cb789c0eb7ddd3cab3a7ba07922d2f96ed5f0facf",
     description: "Demo Analysis Agent target bound to one UIA identity version.",
     wellknownHandle: "@demo/analysis-agent",
     attestation: "none" as const,
@@ -298,6 +321,8 @@ export const BUILT_IN_TARGETS: readonly RuntimeTargetEntry[] = Object.freeze([
     identityVersionId: "idv:demo.analysis-agent@1",
     originVersionId: "idv:demo.analysis-agent@origin",
     evidenceFixturePath: "fixtures/targets/demo-analysis-agent-insufficient.json",
+    // Reviewed content, pinned: a path is not a guarantee about bytes (F-07).
+    evidenceDigest: "sha256:5af14645d3766e5a23296b3dac60d2abe58099d067ae550b17b64920008b5312",
     description: "Same target with assessment evidence removed (needs_review case).",
     wellknownHandle: "@demo/analysis-agent",
     attestation: "none" as const,
@@ -308,6 +333,8 @@ export const BUILT_IN_TARGETS: readonly RuntimeTargetEntry[] = Object.freeze([
     identityVersionId: "idv:demo.analysis-agent@1",
     originVersionId: "idv:demo.analysis-agent@origin",
     evidenceFixturePath: "fixtures/targets/demo-analysis-agent-partial.json",
+    // Reviewed content, pinned: a path is not a guarantee about bytes (F-07).
+    evidenceDigest: "sha256:6dc256f4d6a7ebaac256c38c587bb50e9d5bac45ff9ebe4ced6907c65a73e2f7",
     description: "Same target with partially verified claims (needs_review, human-review-upgradable).",
     wellknownHandle: "@demo/analysis-agent",
     attestation: "none" as const,
@@ -318,6 +345,8 @@ export const BUILT_IN_TARGETS: readonly RuntimeTargetEntry[] = Object.freeze([
     identityVersionId: "idv:demo.other-agent@1",
     originVersionId: "idv:demo.other-agent@origin",
     evidenceFixturePath: "fixtures/targets/demo-mismatched-agent.json",
+    // Reviewed content, pinned: a path is not a guarantee about bytes (F-07).
+    evidenceDigest: "sha256:24114bf855f223a244e36abde335bb3dfb6880ea81c33e4c97fe9ae892f0ac0a",
     description: "Presented identity does not match the local binding (rejected case).",
     attestation: "none" as const,
   }),
@@ -414,6 +443,18 @@ export interface TargetEvidence {
  */
 export function readTargetEvidence(repoRoot: string, entry: RuntimeTargetEntry): TargetEvidence {
   const text = readFileInsideRoot(repoRoot, entry.evidenceFixturePath);
+  // F-07: when the entry pins its evidence content, the bytes that were just
+  // read are the bytes that were reviewed. A path is not a guarantee about
+  // contents; a digest is. Read and digest happen on the SAME string, so this
+  // cannot disagree with what is parsed below.
+  if (entry.evidenceDigest !== undefined) {
+    const actual = evidenceDigestOf(text);
+    if (actual !== entry.evidenceDigest) {
+      throw new TargetRegistryError(`Evidence for ${entry.targetRef} does not match the reviewed content`, [
+        `pinned ${entry.evidenceDigest}, found ${actual} in ${entry.evidenceFixturePath}: the document is not the evidence this entry claims to use`,
+      ]);
+    }
+  }
   let document: unknown;
   try {
     document = JSON.parse(text);
