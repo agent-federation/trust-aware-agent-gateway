@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://demo.local/schemas/invocation-entity.schema.json",
+  "title": "Entity: invocation",
+  "$defs": {
+    "base": {
+      "type": "object",
+      "required": [
+        "id",
+        "payload_kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^INVOKE-[A-Z0-9-]+$"
+        },
+        "payload_kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "relations": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "$ref": "#/$defs/base"
+    },
+    {
+      "type": "object",
+      "required": [
+        "relations"
+      ],
+      "properties": {
+        "relations": {
+          "type": "object",
+          "required": [
+            "target_task"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "target_task": {
+              "type": "string",
+              "pattern": "^TASK-[A-Z0-9-]+$",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  ]
+}

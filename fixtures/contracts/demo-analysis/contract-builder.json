@@ -1,0 +1,46 @@
+{
+  "manifestVersion": "0.1",
+  "project": {
+    "id": "demo-analysis",
+    "title": "Demo analysis task contract",
+    "revision": "0.1.0"
+  },
+  "profile": {
+    "id": "demo-analysis",
+    "version": "0.1.0",
+    "source": "./profile"
+  },
+  "inputs": [
+    {
+      "path": "contract.yml",
+      "format": "yaml",
+      "schema": "demo:contract",
+      "entities": [{ "kind": "task", "pointer": "/tasks" }]
+    },
+    {
+      "path": "invocation.yml",
+      "format": "yaml",
+      "schema": "demo:invocation",
+      "entities": [{ "kind": "invocation", "pointer": "/invocations" }]
+    }
+  ],
+  "sources": [
+    {
+      "id": "SRC-DEMO-ANALYSIS",
+      "path": "source.md",
+      "adapter": "markdown",
+      "identity": { "document": "DEMO-ANALYSIS-CONTRACT", "revision": "0.1.0" }
+    }
+  ],
+  "render": [
+    {
+      "renderer": "demo-markdown",
+      "template": "profile:templates/demo.md.j2",
+      "outputs": {
+        "draft": "output/DEMO-ANALYSIS.draft.md",
+        "release": "output/DEMO-ANALYSIS.md"
+      }
+    }
+  ],
+  "output": { "root": "." }
+}

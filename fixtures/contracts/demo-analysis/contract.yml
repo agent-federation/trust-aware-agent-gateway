@@ -1,0 +1,5 @@
+tasks:
+  - id: TASK-ANALYSIS
+    title: Structured market analysis
+    input_kind: dataset-ref
+    output_kind: analysis-report

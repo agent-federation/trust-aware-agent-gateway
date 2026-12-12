@@ -1,0 +1,5 @@
+invocations:
+  - id: INVOKE-001
+    payload_kind: dataset-ref
+    relations:
+      target_task: TASK-ANALYSIS
