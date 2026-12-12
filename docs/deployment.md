@@ -56,6 +56,22 @@ docker run -d --name tagw-demo \
 
 `docker/run.sh` does the same with a host port, for local inspection.
 
+### The one fragile link
+
+The container is **not** supervised by anything beyond Docker's
+`--restart unless-stopped`, and the vhost names its address on `caddy_default`
+(`172.18.0.5:8080`). Docker hands the same address back when a container with
+`--restart` policy is restarted, so `docker restart tagw-demo`, a host reboot
+and a Docker daemon restart all keep working. What breaks the pair is
+**re-creating** the container (`docker rm` + `docker run`, a redeploy): it may
+come back on a different address and the proxy then answers 502. After any
+re-create, check `docker inspect tagw-demo -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'`
+and update the `reverse_proxy` line if it changed (rewrite the file through the
+same inode, then `caddy reload`).
+
+A compose file with a service name as the upstream would remove that step;
+until one exists, this note is the procedure.
+
 ## Reverse proxy
 
 Caddy (the `caddy-caddy-1` container on `caddy_default`) serves the vhost:
