@@ -78,9 +78,9 @@ Compromise of a relying domain's trusted key, a malicious anchor or storage prov
 
 The relying domain verifies presented evidence and applies its own policy. Unknown issuer or profile cannot yield a positive result.
 
-- A **demonstrable violation** (for example a malformed required record, a failed integrity check, or a proven binding mismatch) may be `rejected` when the policy profile says so.
-- **Missing, unverifiable, stale or unavailable** required evidence yields `needs_review`, never `accepted`.
-- A document that fails integrity verification is a demonstrable violation of authenticity/integrity; whether that maps to `rejected` or `needs_review` is an explicit policy rule, not an accident of wording.
+- A **demonstrable violation** (for example a malformed required record, a digest/signature mismatch that was actually computed, or a proven binding mismatch) MUST map to `rejected` when the rule is required. It cannot be softened to `needs_review` by profile configuration.
+- **Missing, unverifiable, stale or unavailable** required evidence yields `needs_review`, never `accepted`. These are not violations: no violation was established.
+- A document that fails integrity verification with a computed mismatch is a demonstrable violation of authenticity/integrity. A check that could not run, could not read the bytes, or lacks the inputs to decide is an `error` or an unverifiable status, not a violation. The distinction is "the predicate was evaluated and is false" versus "the predicate could not be established".
 
 ## 6. Architecture
 
@@ -170,8 +170,9 @@ policy_profile = {
 
 - `requirement`: `required` or `optional`.
 - `predicate` uses a **closed v1 vocabulary**: `status_ok`, `status_failed`, `status_in [..]`, `authenticated_by_trusted_issuer`, `claim_verified`, `fresh_within`, `no_conflict`. An unknown predicate invalidates the profile; it is never silently ignored.
-- `on_failed`: for a `required` rule, `rejected | needs_review` only.
-- `on_missing`: for a `required` rule, `needs_review` only.
+- `on_failed`: for a `required` rule, `rejected` only. A demonstrably false required predicate is never softened to `needs_review`.
+- `on_missing`: for a `required` rule, `needs_review` only. Missing, unavailable and unverifiable evidence are not violations, and they are never accepted.
+- `error` from a required rule is always `needs_review` (fail closed); it is not a violation and cannot be configured to `accepted`.
 - For `optional` rules, `on_failed`/`on_missing` have no effect: optional evidence never changes the outcome except to be recorded as a limitation.
 - `decision.outcomes` is exactly `[accepted, rejected, needs_review]`. `precedence` MUST be exactly `[rejected, needs_review, accepted]` in v1: `accepted` is strictly last, and a demonstrated violation precedes an unknown condition. `unknown` MUST be `needs_review`.
 - `waivable` has no effect while `allow_operator_acceptance` is false (v1).
@@ -184,7 +185,8 @@ policy_profile = {
 2. `accepted` from missing, unavailable, unverifiable or unknown required evidence.
 3. `accepted` outranking `needs_review` or `rejected` in `precedence`.
 4. `needs_review` outranking `rejected` when a required rule is demonstrably violated.
-5. Any `on_missing`/`on_failed` value that weakens 1–4.
+5. `on_failed: needs_review` (or any non-`rejected` value) for a required rule.
+6. Any `on_missing`/`on_failed` value that weakens 1–5.
 
 These constraints are invariants of the gateway, not policy choices. A profile that violates them is not a stricter or more permissive profile; it is malformed.
 
@@ -339,11 +341,13 @@ TM01–TM37 as recorded in the Issue #29 revision history (rev 2–7), including
 
 ## 9. Decision semantics and failure behavior
 
-- `rejected`: a required rule is demonstrably violated.
-- `needs_review`: no violation, but a required condition cannot be established.
-- `accepted`: every required rule is satisfied by evidence appropriate to it.
+- `rejected`: at least one required rule was evaluated and its predicate is demonstrably false. This outcome dominates any unknown condition.
+- `needs_review`: no required rule is demonstrably violated, but at least one required condition was not established (missing, unavailable, unverifiable, unknown, or tooling error).
+- `accepted`: every required rule is `ok` and no unresolved conflict exists.
 
-Identical duplicate checks collapse deterministically. Conflicting results for the same required check are an explicit conflict and fail closed (`needs_review` by default; a definitely verified hard violation may still dominate under the profile). First-wins is prohibited. Optional evidence never upgrades a decision.
+The three outcomes are exhaustive and mutually exclusive, and the order `rejected > needs_review > accepted` is fixed.
+
+Identical duplicate checks collapse deterministically. Conflicting results for the same required check are an explicit conflict and fail closed; a definitely verified violation still forces `rejected`. First-wins is prohibited. Optional evidence never upgrades a decision.
 
 Tooling failure maps to `error`, never fabricated `failed`. Missing evidence is never positive evidence.
 
