@@ -480,19 +480,26 @@ export function newRequestId(): string {
  * Best-effort redaction of credential-shaped substrings in server-side detail.
  * The demo never logs request payloads or headers at all, so this is a defence
  * in depth for exception text only: an underlying library may embed a token
- * that was handed to it. The whole credential value is removed independently
- * of the scheme (`Authorization: Basic <b64>` redacts the base64 too, as does
- * any other scheme whose value is a single token after the scheme; `Bearer
- * <secret>` stands alone); the label stays readable for the operator. A
- * scheme with several comma-separated parameters (e.g. Digest) redacts only
- * its first parameter — the demo never carries such headers, so this is an
- * accepted residual, not a contract.
+ * that was handed to it.
+ *
+ * An `Authorization:` / `authorization=` field is redacted to the end of its
+ * line, whatever the scheme carries — Bearer, Basic, or multi-parameter
+ * schemes like Digest (`nonce`, `response`) and AWS4 (`Credential`,
+ * `Signature`) — so no credential-bearing parameter can survive. The
+ * newline boundary is deliberate: unrelated diagnostic lines after the
+ * credential stay readable. The cost is that trailing text on the same line
+ * after the field is redacted too; leaking a credential is worse than losing
+ * half a line. Standalone `Bearer <secret>` and the other labelled forms keep
+ * their single-token behaviour.
  */
+const AUTHORIZATION_PATTERN = /(authorization\s*[:=][^\n]*)/gi;
 const CREDENTIAL_PATTERN =
-  /(authorization\s*[=:]\s*(?:\S+\s+)?|bearer\s+|api[-_]?key\s*[=:]\s*|token\s*[=:]\s*|secret\s*[=:]\s*|password\s*[=:]\s*)(\S+)/gi;
+  /(bearer\s+|api[-_]?key\s*[=:]\s*|token\s*[=:]\s*|secret\s*[=:]\s*|password\s*[=:]\s*)(\S+)/gi;
 
 function redact(text: string): string {
-  return text.replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
+  return text
+    .replace(AUTHORIZATION_PATTERN, "authorization=[REDACTED]")
+    .replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
 }
 
 /** The server-side-only detail of a failure: name, message and stack, redacted. */

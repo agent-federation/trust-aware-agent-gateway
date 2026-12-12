@@ -1230,7 +1230,7 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
     expect(response.status).toBe(503);
     const logged = JSON.stringify(entries);
-    expect(logged).toContain("Authorization:");
+    expect(logged).toContain("authorization=[REDACTED]");
     expect(logged).not.toContain("sk-live-aaa111");
     expect(logged).not.toContain("sk-live-bbb222");
     expect(logged).not.toContain("sk-live-ccc333");
@@ -1242,24 +1242,57 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
   });
 
   test("the complete Authorization value never survives redaction, scheme-independent", () => {
-    const cases: [string, string][] = [
-      ["Authorization: Bearer tok-1", "tok-1"],
-      ["Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"],
-      ["authorization=Bearer tok-2", "tok-2"],
-      ["Authorization: AWS4-HMAC-SHA256 Credential=AKID/20261212/us-east-1", "AKID/20261212/us-east-1"],
-      ["authorization=CustomScheme my-secret-value", "my-secret-value"],
+    const digest =
+      'Authorization: Digest username="ops-user", realm="gateway-realm-777", nonce="NTk0ZjJhZT", uri="/api/evaluate", response="9f86d081884c7d65", qop=auth, nc=00000001, cnonce="c0ffee42", opaque="deadbeef"';
+    const aws4 =
+      "authorization=AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7/20261212/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=5f7b1a4c9e2d8b6a0f3e7c1d9a8b2c4e6f0d3a5b7c9e1f2a4b6d8f0a2c4e6b8";
+    const cases: [string, string[], string][] = [
+      ["Authorization: Bearer tok-1", ["tok-1"], "[REDACTED]"],
+      ["Authorization: Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz"], "[REDACTED]"],
+      ["authorization=Bearer tok-2", ["tok-2"], "[REDACTED]"],
+      [
+        digest,
+        [
+          "ops-user",
+          "NTk0ZjJhZT",
+          "9f86d081884c7d65",
+          "c0ffee42",
+          "deadbeef",
+          "username=",
+          'nonce="',
+          'response="',
+          "gateway-realm-777",
+        ],
+        "authorization=[REDACTED]",
+      ],
+      [
+        aws4,
+        ["AKIAIOSFODNN7", "Signature=", "5f7b1a4c9e2d8b6a", "SignedHeaders", "aws4_request"],
+        "authorization=[REDACTED]",
+      ],
+      ["authorization=CustomScheme my-secret-value", ["my-secret-value"], "[REDACTED]"],
     ];
-    for (const [input, secret] of cases) {
+    for (const [input, secrets, expected] of cases) {
       const logged = JSON.stringify({ exception: exceptionDetail(new Error(input)) });
-      expect(logged).not.toContain(secret);
-      expect(logged).toContain("[REDACTED]");
-      // API keys / tokens / passwords / secrets keep their existing behaviour.
-      const mixed = exceptionDetail(new Error("api_key=abc123 token=tok-9 password=pw-7 secret=s-5"));
-      expect(JSON.stringify(mixed)).toContain("api_key=[REDACTED]");
-      expect(JSON.stringify(mixed)).toContain("token=[REDACTED]");
-      expect(JSON.stringify(mixed)).toContain("password=[REDACTED]");
-      expect(JSON.stringify(mixed)).toContain("secret=[REDACTED]");
+      expect(logged).toContain(expected);
+      for (const secret of secrets) {
+        expect(logged).not.toContain(secret);
+      }
     }
+    // Multi-line diagnostics survive: only the credential's line is redacted.
+    const multiline = exceptionDetail(
+      new Error(`upstream 401\n${digest}\nretry scheduled in 5s; workspace /tmp/x cleaned`),
+    );
+    const text = JSON.stringify({ exception: multiline });
+    expect(text).toContain("upstream 401");
+    expect(text).toContain("retry scheduled in 5s; workspace /tmp/x cleaned");
+    expect(text).not.toContain("NTk0ZjJhZT");
+    // API keys / tokens / passwords / secrets keep their existing behaviour.
+    const mixed = exceptionDetail(new Error("api_key=abc123 token=tok-9 password=pw-7 secret=s-5"));
+    expect(JSON.stringify(mixed)).toContain("api_key=[REDACTED]");
+    expect(JSON.stringify(mixed)).toContain("token=[REDACTED]");
+    expect(JSON.stringify(mixed)).toContain("password=[REDACTED]");
+    expect(JSON.stringify(mixed)).toContain("secret=[REDACTED]");
   });
 
   test("secrets do not leak through the safeLog fallback when the logger throws", async () => {
