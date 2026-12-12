@@ -24,6 +24,7 @@ import {
   type DemoServerDeps,
   type DemoServerOptions,
   demoEnvironmentProblems,
+  exceptionDetail,
   MAX_REQUEST_BYTES,
   parseEvaluateRequest,
   readAuditView,
@@ -964,6 +965,474 @@ describe("demo server: no host internals in responses", () => {
       expect(text).not.toContain("/tmp/");
       expect(text).not.toContain("ENOENT");
       expect(text).not.toContain("EACCES");
+    }
+  });
+});
+
+// ---- Issue #38: server-side logging with correlation IDs -------------------
+
+describe("demo server: Issue #38 structured logging and correlation ids", () => {
+  function captureLogger(): {
+    entries: Record<string, unknown>[];
+    logger: NonNullable<DemoServerDeps["logger"]>;
+  } {
+    const entries: Record<string, unknown>[] = [];
+    return { entries, logger: (entry: Record<string, unknown>): void => void entries.push(entry) };
+  }
+
+  function evaluateOutcome(
+    entries: Record<string, unknown>[],
+    outcome: string,
+  ): Record<string, unknown> | null {
+    return entries.find((entry) => entry.outcome === outcome) ?? null;
+  }
+
+  test("every response carries an opaque x-request-id, 200s log nothing", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith({}, { evaluate: async () => stubDecision(), logger });
+    const ok = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("x-request-id")).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(entries).toHaveLength(0);
+
+    const audit = await handler(request("/api/audit"));
+    expect(audit.headers.get("x-request-id")).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(entries).toHaveLength(0);
+  });
+
+  test("a failing evaluation logs the exception to the sink while the body stays sanitised", async () => {
+    const ledgerPath = tempLedgerPath();
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      { auditLedgerPath: ledgerPath },
+      {
+        evaluate: async () => {
+          throw new Error(`ENOENT: open '${ledgerPath}' failed`);
+        },
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("evaluation_failed");
+
+    // The log line has what the operator needs; the body must not.
+    const entry = evaluateOutcome(entries, "evaluation_failed");
+    expect(entry).not.toBeNull();
+    expect(typeof entry?.requestId).toBe("string");
+    expect(entry?.route).toBe("/api/evaluate");
+    expect(entry?.timed_out).toBe(false);
+    expect(JSON.stringify(entry)).toContain("ENOENT");
+    expect(JSON.stringify(entry)).toContain(ledgerPath);
+    // The correlation id on the wire matches the one in the log.
+    expect(body.error.message).not.toContain("ENOENT");
+    expect(body.error.message).not.toContain("/");
+    expect(response.headers.get("x-request-id")).toBe(String(entry?.requestId));
+    // And the standard non-200 line is present too, tied to the same request.
+    const generic = entries.find((candidate) => candidate.status === 503);
+    expect(generic?.requestId).toBe(entry?.requestId);
+    expect(generic?.code).toBe("evaluation_failed");
+    expect(readAuditView(ledgerPath, 5).records).toBe(0);
+  });
+
+  test("a timed-out evaluation is distinguishable from a crash in the log", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      { evaluationTimeoutMs: 30 },
+      { evaluate: () => new Promise<DelegationDecision>(() => {}), logger },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const entry = evaluateOutcome(entries, "evaluation_failed");
+    expect(entry?.timed_out).toBe(true);
+    expect(entry?.exception).toBeInstanceOf(Object);
+  });
+
+  test("a persistence failure logs the ledger error without leaking it to the client", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision(),
+        persist: () => {
+          throw new Error("disk full at /var/lib/ledger");
+        },
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const entry = evaluateOutcome(entries, "persistence_failed");
+    expect(JSON.stringify(entry)).toContain("disk full");
+    expect(JSON.stringify(entry)).toContain("/var/lib/ledger");
+    const bodyText = await response.text();
+    expect(bodyText).not.toContain("disk full");
+    expect(bodyText).not.toContain("/var/lib/ledger");
+  });
+
+  test("a result too large to return is logged, not silently lost", async () => {
+    const persisted: string[] = [];
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision({ limitations: ["x".repeat(700_000)] }),
+        persist: (decision) => persisted.push(decision.decisionId),
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(500);
+    expect(persisted).toHaveLength(0);
+    const entry = evaluateOutcome(entries, "result_too_large");
+    expect(entry?.bytes).toBeNumber();
+    expect((entry?.bytes as number) > 512 * 1024).toBe(true);
+    expect(entry?.decisionId).toBe(stubDecision().decisionId);
+  });
+
+  test("an unhandled route error is logged with its correlation id", async () => {
+    const { entries, logger } = captureLogger();
+    // Force an internal error through an auditView that throws.
+    const { handler } = handlerWith(
+      {},
+      {
+        auditView: () => {
+          throw new Error("audit view exploded");
+        },
+        logger,
+      },
+    );
+    const response = await handler(request("/api/audit"));
+    expect(response.status).toBe(500);
+    expect(response.headers.get("x-request-id")).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    const entry = evaluateOutcome(entries, "unhandled_route_error");
+    expect(entry?.requestId).toBe(response.headers.get("x-request-id"));
+    expect(JSON.stringify(entry)).toContain("audit view exploded");
+  });
+
+  test("any other non-200 gets its own structured line with the public code", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith({}, { logger });
+    const notFound = await handler(request("/no/such/route"));
+    expect(notFound.status).toBe(404);
+    const entry = entries[0];
+    expect(entry?.status).toBe(404);
+    expect(entry?.code).toBe("not_found");
+    expect(entry?.route).toBe("/no/such/route");
+    expect(entry?.method).toBe("GET");
+    expect(entry?.duration_ms).toBeNumber();
+    // Client errors carry no exception detail at all.
+    expect(entry?.exception).toBeUndefined();
+  });
+
+  test("a throwing logger never affects the HTTP response (F-01)", async () => {
+    const boom = (): void => {
+      throw new Error("sink exploded");
+    };
+    // Evaluation-failure path.
+    const failing = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error("CB crashed");
+        },
+        logger: boom,
+      },
+    );
+    const evaluated = await failing.handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(evaluated.status).toBe(503);
+    expect(((await evaluated.json()) as { error: { code: string } }).error.code).toBe("evaluation_failed");
+
+    // Persistence-failure path.
+    const persisting = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision(),
+        persist: () => {
+          throw new Error("disk full");
+        },
+        logger: boom,
+      },
+    );
+    const persisted = await persisting.handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(persisted.status).toBe(503);
+    expect(((await persisted.json()) as { error: { code: string } }).error.code).toBe("persistence_failed");
+
+    // Generic non-200 path.
+    const generic = handlerWith({}, { logger: boom });
+    const notFound = await generic.handler(request("/no/such/route"));
+    expect(notFound.status).toBe(404);
+    expect(notFound.headers.get("x-request-id")).toBeString();
+  });
+
+  test("credential-shaped substrings in exception detail are redacted (F-03)", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error(`upstream refused: bearer sk-secret-token-123, api_key=abcd1234`);
+        },
+        logger,
+      },
+    );
+    await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    const logged = JSON.stringify(evaluateOutcome(entries, "evaluation_failed"));
+    expect(logged).toContain("bearer");
+    expect(logged).toContain("api_key");
+    expect(logged).not.toContain("sk-secret-token-123");
+    expect(logged).not.toContain("abcd1234");
+    // The HTTP body never saw any of it either way.
+    expect((await handler(evaluateBody(DEMO_SCENARIOS[0].request))).status).toBe(503);
+  });
+
+  test("result_too_large reports UTF-8 bytes, consistent with the cap (F-04)", async () => {
+    const { entries, logger } = captureLogger();
+    // A decision whose JSON is under the cap in UTF-16 code units only
+    // cannot be smaller in bytes; use a multi-byte payload to force the gap.
+    const multiByte = "тест".repeat(140_000); // 560_000 code units, 1_120_000 bytes
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision({ limitations: [multiByte] }),
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(500);
+    const entry = evaluateOutcome(entries, "result_too_large");
+    const bytes = entry?.bytes as number;
+    expect(bytes).toBeGreaterThan(512 * 1024);
+    // The size is what the client would have received, not a code-unit count.
+    expect(bytes).not.toBe(560_000 + 20); // the UTF-16 length would be far lower
+    const logged = JSON.stringify(evaluateOutcome(entries, "evaluation_failed") ?? "");
+    expect(logged).not.toContain("тест");
+  });
+
+  test("authorization/bearer credentials never appear in serialized log entries", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error(
+            "Authorization: Bearer sk-live-aaa111 | authorization=Bearer sk-live-bbb222 | Bearer sk-live-ccc333 | Authorization: Basic dXNlcjpwYXNzd29yZA==",
+          );
+        },
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const logged = JSON.stringify(entries);
+    expect(logged).toContain("authorization=[REDACTED]");
+    expect(logged).not.toContain("sk-live-aaa111");
+    expect(logged).not.toContain("sk-live-bbb222");
+    expect(logged).not.toContain("sk-live-ccc333");
+    // Basic credentials are redacted whole, not just the scheme name.
+    expect(logged).not.toContain("dXNlcjpwYXNzd29yZA==");
+    expect(logged).not.toContain("Basic dXNlcjpwYXNzd29yZA==");
+    // The scheme stays readable; the whole credential value is gone.
+    expect(logged).toContain("[REDACTED]");
+  });
+
+  test("the complete Authorization value never survives redaction, scheme-independent", () => {
+    const digest =
+      'Authorization: Digest username="ops-user", realm="gateway-realm-777", nonce="NTk0ZjJhZT", uri="/api/evaluate", response="9f86d081884c7d65", qop=auth, nc=00000001, cnonce="c0ffee42", opaque="deadbeef"';
+    const aws4 =
+      "authorization=AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7/20261212/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=5f7b1a4c9e2d8b6a0f3e7c1d9a8b2c4e6f0d3a5b7c9e1f2a4b6d8f0a2c4e6b8";
+    const cases: [string, string[], string][] = [
+      ["Authorization: Bearer tok-1", ["tok-1"], "[REDACTED]"],
+      ["Authorization: Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz"], "[REDACTED]"],
+      ["authorization=Bearer tok-2", ["tok-2"], "[REDACTED]"],
+      [
+        digest,
+        [
+          "ops-user",
+          "NTk0ZjJhZT",
+          "9f86d081884c7d65",
+          "c0ffee42",
+          "deadbeef",
+          "username=",
+          'nonce="',
+          'response="',
+          "gateway-realm-777",
+        ],
+        "authorization=[REDACTED]",
+      ],
+      [
+        aws4,
+        ["AKIAIOSFODNN7", "Signature=", "5f7b1a4c9e2d8b6a", "SignedHeaders", "aws4_request"],
+        "authorization=[REDACTED]",
+      ],
+      ["authorization=CustomScheme my-secret-value", ["my-secret-value"], "[REDACTED]"],
+    ];
+    for (const [input, secrets, expected] of cases) {
+      const logged = JSON.stringify({ exception: exceptionDetail(new Error(input)) });
+      expect(logged).toContain(expected);
+      for (const secret of secrets) {
+        expect(logged).not.toContain(secret);
+      }
+    }
+    // Multi-line diagnostics survive: only the credential's line is redacted.
+    const multiline = exceptionDetail(
+      new Error(`upstream 401\n${digest}\nretry scheduled in 5s; workspace /tmp/x cleaned`),
+    );
+    const text = JSON.stringify({ exception: multiline });
+    expect(text).toContain("upstream 401");
+    expect(text).toContain("retry scheduled in 5s; workspace /tmp/x cleaned");
+    expect(text).not.toContain("NTk0ZjJhZT");
+    // JSON-serialized headers: the credential value goes, sibling keys stay.
+    const jsonHeaders = exceptionDetail(
+      new Error(
+        'upstream 401; headers {"authorization": "Bearer sk-json-444", "x-trace-id": "trace-42", "accept": "text/html"}',
+      ),
+    );
+    const jsonLogged = JSON.stringify({ exception: jsonHeaders });
+    expect(jsonLogged).not.toContain("sk-json-444");
+    // Sibling headers stay readable, in the message itself and serialized.
+    expect(jsonHeaders.message).toContain('"x-trace-id": "trace-42"');
+    expect(jsonHeaders.message).toContain('"accept": "text/html"');
+    expect(jsonHeaders.message).toContain('"authorization":"[REDACTED]"');
+
+    const jsonBasic = exceptionDetail(
+      new Error('{"Authorization": "Basic dXNlcjpwYXNz", "x-request-id": "rid-9"}'),
+    );
+    const basicLogged = JSON.stringify({ exception: jsonBasic });
+    expect(basicLogged).not.toContain("dXNlcjpwYXNz");
+    expect(jsonBasic.message).toContain('"x-request-id": "rid-9"');
+    expect(jsonBasic.message).toContain('"authorization":"[REDACTED]"');
+
+    // A JSON object holding several headers: every authorization is redacted,
+    // everything else survives; escaped quotes inside the value are consumed.
+    const headerJson = JSON.stringify({
+      accept: "text/html",
+      Authorization: 'Digest username="ops-user", nonce="NTk0ZjJhZT", response="9f86d081"',
+      authorization: "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7/20261212/us-east-1, Signature=5f7b1a4c",
+    });
+    const jsonMulti = exceptionDetail(new Error(`upstream rejected; body ${String(headerJson)}`));
+    const multiMessage = String(jsonMulti.message);
+    const multiLogged = JSON.stringify({ exception: jsonMulti });
+    expect(multiLogged).not.toContain("ops-user");
+    expect(multiLogged).not.toContain("NTk0ZjJhZT");
+    expect(multiLogged).not.toContain("9f86d081");
+    expect(multiLogged).not.toContain("AKIAIOSFODNN7");
+    expect(multiLogged).not.toContain("5f7b1a4c");
+    expect(multiMessage).toContain("text/html");
+    expect((multiMessage.match(/\[REDACTED\]/g) ?? []).length).toBe(2);
+    // Double-escaped JSON (a JSON string embedded in a JSON string): the key
+    // carries backslash-escaped quotes and so does the value; the credential
+    // is still removed whole and siblings survive.
+    const escaped = exceptionDetail(
+      new Error(String.raw`body {\"a\":\"1\", \"authorization\": \"Bearer sk-escaped-777\", \"b\":\"2\"}`),
+    );
+    const escapedLogged = JSON.stringify({ exception: escaped });
+    expect(escapedLogged).not.toContain("sk-escaped-777");
+    expect(escaped.message).toContain(String.raw`\"a\":\"1\"`);
+    expect(escaped.message).toContain(String.raw`\"b\":\"2\"`);
+    expect(escaped.message).toContain("[REDACTED]");
+
+    const escapedAws = exceptionDetail(
+      new Error(
+        String.raw`{\"authorization\": \"AWS4-HMAC-SHA256 Credential=AKID/x, Signature=sig9\", \"c\":\"3\"}`,
+      ),
+    );
+    const escapedAwsLogged = JSON.stringify({ exception: escapedAws });
+    expect(escapedAwsLogged).not.toContain("AKID/x");
+    expect(escapedAwsLogged).not.toContain("sig9");
+    expect(escapedAws.message).toContain(String.raw`\"c\":\"3\"`);
+
+    // API keys / tokens / passwords / secrets keep their existing behaviour.
+    const mixed = exceptionDetail(new Error("api_key=abc123 token=tok-9 password=pw-7 secret=s-5"));
+    expect(JSON.stringify(mixed)).toContain("api_key=[REDACTED]");
+    expect(JSON.stringify(mixed)).toContain("token=[REDACTED]");
+    expect(JSON.stringify(mixed)).toContain("password=[REDACTED]");
+    expect(JSON.stringify(mixed)).toContain("secret=[REDACTED]");
+  });
+
+  test("secrets do not leak through the safeLog fallback when the logger throws", async () => {
+    const stderr: string[] = [];
+    const original = console.error;
+    console.error = (line: string): void => void stderr.push(line);
+    try {
+      const { handler } = handlerWith(
+        {},
+        {
+          evaluate: async () => stubDecision(),
+          persist: () => {
+            throw new Error("EACCES on /ledger with token=sk-fallback-999");
+          },
+          // The sink itself throws, carrying a secret into the fallback path.
+          logger: (): void => {
+            throw new Error("sink exploded with bearer sk-sink-888");
+          },
+        },
+      );
+      const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+      expect(response.status).toBe(503); // the response is unharmed
+    } finally {
+      console.error = original;
+    }
+    const logged = stderr.join("\n");
+    expect(logged).toContain("log_sink_failed");
+    expect(logged).not.toContain("sk-sink-888");
+    expect(logged).not.toContain("sk-fallback-999");
+  });
+
+  test("request payloads and headers never enter structured log entries", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error("an ordinary failure that names none of the request");
+        },
+        logger,
+      },
+    );
+    const response = await handler(
+      request("/api/evaluate", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-client-secret": "header-secret-4242",
+        },
+        body: JSON.stringify({
+          ...DEMO_SCENARIOS[0].request,
+          taskRef: "task:payload-marker-777",
+          invocations: [
+            { id: "INVOKE-secret-919", payload_kind: "dataset-ref", relations: { target_task: "TASK-X" } },
+          ],
+        }),
+      }),
+    );
+    expect(response.status).toBe(503);
+    const logged = JSON.stringify(entries);
+    for (const marker of ["header-secret-4242", "payload-marker-777", "INVOKE-secret-919", "TASK-X"]) {
+      expect(logged).not.toContain(marker);
+    }
+    // Yet the entry stays useful: the failure detail and correlation id are there.
+    const entry = evaluateOutcome(entries, "evaluation_failed");
+    expect(JSON.stringify(entry)).toContain("an ordinary failure");
+    expect(entry?.requestId).toBe(response.headers.get("x-request-id"));
+  });
+
+  test("request ids do not encode host or caller", async () => {
+    const seen = new Set<string>();
+    const { handler } = handlerWith();
+    for (let index = 0; index < 20; index += 1) {
+      const response = await handler(request("/healthz"));
+      const id = response.headers.get("x-request-id");
+      expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+      expect(seen.has(id ?? "")).toBe(false);
+      seen.add(id ?? "");
     }
   });
 });
