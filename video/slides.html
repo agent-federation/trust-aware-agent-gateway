@@ -1,0 +1,176 @@
+<!doctype html>
+<!-- Animated SVG slides for the submission video (issue #21).
+     Deterministic clock: the capture script calls window.__setTime(t) with the
+     absolute time in seconds inside the current segment, so every frame is
+     reproducible. Segments are selected with ?seg=<id>. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --ink:#1a1a2e; --accent:#0b5f3a; --no:#8b1a1a; --review:#8a6d0b; --muted:#555b66; }
+  html,body { margin:0; height:100%; background:#ffffff; font-family:Arial, Helvetica, sans-serif; }
+  #stage { width:1280px; height:720px; position:relative; overflow:hidden; }
+  text { font-family:Arial, Helvetica, sans-serif; }
+</style>
+</head>
+<body>
+<div id="stage"><svg id="svg" width="1280" height="720" viewBox="0 0 1280 720"></svg></div>
+<script>
+const INK = "#1a1a2e", ACCENT = "#0b5f3a", NO = "#8b1a1a", REVIEW = "#8a6d0b", MUTED = "#555b66";
+const svg = document.getElementById("svg");
+const ease = (x) => Math.max(0, Math.min(1, x)) < 1
+  ? 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 3)
+  : 1;
+const at = (t, from, dur) => ease((t - from) / dur);
+
+function el(tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function title(slide, text, color = ACCENT) {
+  svg.appendChild(el("rect", { x: 52, y: 44, width: 12, height: 62, fill: color }));
+  const t = el("text", { x: 84, y: 94, "font-size": 40, "font-weight": "bold", fill: INK, opacity: at(slide.t, 0, 0.5) }, text);
+  svg.appendChild(t);
+  return t;
+}
+function lines(items, x, y0, width, lh, size = 24) {
+  let y = y0;
+  for (const item of items) {
+    const [text, color, from] = item;
+    const words = text.split(" ");
+    const out = [];
+    let line = "";
+    for (const w of words) {
+      const candidate = line ? line + " " + w : w;
+      if (candidate.length * (size * 0.52) > width) { out.push(line); line = w; } else line = candidate;
+    }
+    out.push(line);
+    const appear = at(slide.t, from ?? 0.4, 0.5);
+    for (const part of out) {
+      const t = el("text", { x, y, "font-size": size, fill: color || INK, opacity: appear }, part);
+      svg.appendChild(t);
+      y += lh;
+    }
+    y += 12;
+  }
+  return y;
+}
+function wrap(text, width, size = 24) {
+  const words = text.split(" ");
+  const out = [];
+  let line = "";
+  for (const w of words) {
+    const candidate = line ? line + " " + w : w;
+    if (candidate.length * (size * 0.52) > width) { out.push(line); line = w; } else line = candidate;
+  }
+  out.push(line);
+  return out;
+}
+
+const slides = {
+  "s1-title": (t) => {
+    svg.appendChild(el("rect", { x: 0, y: 0, width: 1280, height: 720, fill: "#fff" }));
+    const a = at(t, 0.2, 0.8);
+    svg.appendChild(el("text", { x: 110, y: 280, "font-size": 64, "font-weight": "bold", fill: INK, opacity: a }, "Trust-aware Agent Gateway"));
+    const b = at(t, 1.0, 0.8);
+    svg.appendChild(el("text", { x: 112, y: 350, "font-size": 28, fill: ACCENT, opacity: b }, "A verifiable, explainable gateway for agent-to-agent delegation."));
+    const q = wrap("Before delegating, an operator needs two separate answers:", 900, 24);
+    let y = 440;
+    for (const line of q) { svg.appendChild(el("text", { x: 112, y, "font-size": 24, fill: INK, opacity: at(t, 1.8, 0.6) }, line)); y += 34; }
+    const two = [
+      "1. Contract consistency — does the interaction conform to the declared task contract?",
+      "2. Identity & provenance — what does the evidence actually establish?",
+    ];
+    y += 6;
+    for (const line of two) { svg.appendChild(el("text", { x: 112, y, "font-size": 24, fill: ACCENT, opacity: at(t, 2.6, 0.6) }, line)); y += 36; }
+    svg.appendChild(el("text", { x: 112, y: 600, "font-size": 22, fill: NO, opacity: at(t, 3.6, 0.8) }, "No trust score. No implicit authorization. Evidence, or an honest \"cannot establish\"."));
+    const bar = el("rect", { x: 110, y: 630, width: 720 * Math.min(1, t / 24), height: 6, fill: ACCENT });
+    svg.appendChild(bar);
+  },
+
+  "s2-domains": (t) => {
+    title({ t }, "Three separate evidence domains");
+    const cards = [
+      { x: 70, label: "Contract Builder", text: "Real build/check of the declared task-contract project. Structured diagnostics. Pinned engine.", color: INK, from: 0.6 },
+      { x: 470, label: "UIA", text: "Identity-version binding, lineage graph, the required proof. Real library, in-process. Pinned.", color: INK, from: 3.5 },
+      { x: 870, label: "Wellknown", text: "Optional discovery / observation context. Supplementary only — never an authority.", color: MUTED, from: 6.5 },
+    ];
+    for (const c of cards) {
+      const a = at(t, c.from, 0.7);
+      svg.appendChild(el("rect", { x: c.x, y: 140, width: 340, height: 240, rx: 10, fill: "#f6f8f7", stroke: "#d5dcd8", opacity: a }));
+      svg.appendChild(el("text", { x: c.x + 22, y: 185, "font-size": 26, "font-weight": "bold", fill: c.color, opacity: a }, c.label));
+      let y = 225;
+      for (const line of wrap(c.text, 300, 19)) {
+        svg.appendChild(el("text", { x: c.x + 22, y, "font-size": 19, fill: c.color, opacity: a }, line));
+        y += 28;
+      }
+    }
+    const p = at(t, 9.5, 0.8);
+    svg.appendChild(el("text", { x: 70, y: 445, "font-size": 22, fill: INK, opacity: p }, "An explicit frozen policy combines them:"));
+    svg.appendChild(el("text", { x: 70, y: 485, "font-size": 26, "font-weight": "bold", fill: ACCENT, opacity: at(t, 10.3, 0.8) }, "accepted · rejected · needs_review — with source-labelled evidence"));
+    svg.appendChild(el("text", { x: 70, y: 560, "font-size": 24, fill: NO, opacity: at(t, 12.5, 0.8) }, "The gateway never invokes the target agent."));
+    svg.appendChild(el("text", { x: 70, y: 596, "font-size": 24, fill: NO, opacity: at(t, 13.2, 0.8) }, "It never issues authority, and it never collapses evidence into a trust score."));
+  },
+
+  "s3-decisions": (t) => {
+    title({ t }, "Decisions fail closed — and say why");
+    const rows = [
+      ["accepted", "every required rule is satisfied by appropriate evidence", ACCENT, 0.6],
+      ["rejected", "a required rule is demonstrably violated", NO, 3.0],
+      ["needs_review", "a required condition cannot be established", REVIEW, 5.5],
+    ];
+    let y = 160;
+    for (const [name, text, color, from] of rows) {
+      const a = at(t, from, 0.6);
+      svg.appendChild(el("rect", { x: 70, y: y - 34, width: 1140, height: 64, rx: 8, fill: "#f6f8f7", stroke: "#d5dcd8", opacity: a }));
+      svg.appendChild(el("text", { x: 92, y: y + 8, "font-size": 26, "font-weight": "bold", fill: color, opacity: a }, name));
+      svg.appendChild(el("text", { x: 320, y: y + 8, "font-size": 22, fill: INK, opacity: a }, text));
+      y += 90;
+    }
+    svg.appendChild(el("text", { x: 70, y: 470, "font-size": 24, "font-weight": "bold", fill: INK, opacity: at(t, 8.5, 0.8) }, "Missing evidence is never positive evidence."));
+    svg.appendChild(el("text", { x: 70, y: 510, "font-size": 22, fill: MUTED, opacity: at(t, 9.5, 0.8) }, "Tooling failures map to error — never to a fabricated failed."));
+    svg.appendChild(el("text", { x: 70, y: 556, "font-size": 22, fill: MUTED, opacity: at(t, 10.5, 0.8) }, "Optional evidence is recorded as a limitation — it cannot flip the decision."));
+  },
+
+  "s5-limitations": (t) => {
+    title({ t }, "What this is not — honest limitations", MUTED);
+    const rows = [
+      ["No proof of runtime behavior of any agent", "CB checks declared consistency, not execution.", 0.6],
+      ["No honesty guarantee, no authorization grant", "Evidence is labelled and scoped to what it proves.", 4.0],
+      ["Discovery is context, never selection", "Ranked, evidence-labelled candidates for a human.", 7.5],
+      ["Missing primitives fail closed", "If upstream does not provide it: unavailable — not invented evidence.", 11.0],
+    ];
+    let y = 170;
+    for (const [head, text, from] of rows) {
+      const a = at(t, from, 0.6);
+      svg.appendChild(el("circle", { cx: 92, cy: y - 8, r: 5, fill: MUTED, opacity: a }));
+      svg.appendChild(el("text", { x: 116, y: y, "font-size": 25, "font-weight": "bold", fill: INK, opacity: a }, head));
+      svg.appendChild(el("text", { x: 116, y: y + 34, "font-size": 20, fill: MUTED, opacity: a }, text));
+      y += 100;
+    }
+    svg.appendChild(el("text", { x: 70, y: 590, "font-size": 22, fill: ACCENT, opacity: at(t, 14.5, 0.8) }, "Trust anchors in the demo are explicit, local and documented — not a global trust decision."));
+  },
+
+  "s6-close": (t) => {
+    const a = at(t, 0.2, 0.7);
+    svg.appendChild(el("text", { x: 110, y: 300, "font-size": 56, "font-weight": "bold", fill: INK, opacity: a }, "Trust-aware Agent Gateway"));
+    const b = at(t, 0.9, 0.7);
+    svg.appendChild(el("text", { x: 112, y: 360, "font-size": 24, fill: ACCENT, opacity: b }, "Repo: https://github.com/agent-federation/trust-aware-agent-gateway"));
+    svg.appendChild(el("text", { x: 112, y: 400, "font-size": 24, fill: ACCENT, opacity: b }, "Demo: https://gateway.zae.life"));
+    svg.appendChild(el("text", { x: 112, y: 470, "font-size": 22, fill: MUTED, opacity: at(t, 1.6, 0.7) }, "MCP: evaluate_delegation · discover_agents — both evidence-labelled, both fail closed"));
+  },
+};
+
+window.__setTime = (t) => {
+  svg.innerHTML = "";
+  const seg = new URLSearchParams(location.search).get("seg");
+  const fn = slides[seg];
+  if (!fn) { svg.appendChild(el("text", { x: 60, y: 100, "font-size": 30, fill: NO }, "unknown seg: " + seg)); return; }
+  fn(t);
+};
+window.__setTime(0);
+</script>
+</body>
+</html>

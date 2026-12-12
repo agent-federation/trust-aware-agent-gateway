@@ -1,0 +1,8 @@
+{
+  "name": "gateway-video-build",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "puppeteer-core": "23"
+  }
+}

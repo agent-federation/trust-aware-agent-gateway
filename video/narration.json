@@ -1,0 +1,62 @@
+{
+  "$comment": "Segments for the submission video. duration_s must be >= voice length; build.sh pads the tail with silence. Voice files live in video/voice/<id>.mp3 (ElevenLabs, one file per segment).",
+  "fps": 24,
+  "width": 1280,
+  "height": 720,
+  "segments": [
+    {
+      "id": "s1-title",
+      "type": "slide",
+      "duration_s": 25,
+      "voice": "AI agents increasingly delegate tasks to other agents. But before delegating, an operator needs two separate answers. First: does the proposed interaction conform to the declared task contract and its constraints? Second: what does identity and provenance evidence actually establish about the target? Collapsing both into one trust score is exactly what this project refuses to do."
+    },
+    {
+      "id": "s2-domains",
+      "type": "slide",
+      "duration_s": 30,
+      "voice": "Trust-aware Agent Gateway is an M C P gateway. Evaluate delegation resolves local registries, then runs three separate evidence domains. Contract Builder performs a real build and check of the declared task-contract project, with structured diagnostics. U I A performs real library operations: identity-version binding, the lineage graph, and the required proof. Wellknown optionally adds discovery and observation context, which is supplementary only. An explicit frozen policy combines them into accepted, rejected, or needs review, with source-labelled evidence. The gateway never invokes the target agent and never issues authority."
+    },
+    {
+      "id": "s3-decisions",
+      "type": "slide",
+      "duration_s": 16,
+      "voice": "Decisions fail closed, and say why. Accepted only when every required rule is satisfied by appropriate evidence. Rejected only on a demonstrable violation. Needs review when a required condition cannot be established. Missing evidence is never positive evidence."
+    },
+    {
+      "id": "d1-accepted",
+      "type": "site",
+      "duration_s": 35,
+      "voice": "This is the hosted demo. One page over the same orchestrator the M C P server uses, and every click runs a real Contract Builder process inside the container. Accepted: the invocation matches the declared contract, the identity binding matches, and the trusted assessment proof holds under the frozen policy. Every check on the page is labelled with its source."
+    },
+    {
+      "id": "d2-rejected",
+      "type": "site",
+      "duration_s": 30,
+      "voice": "Rejected, with a real Contract Builder diagnostic: the invocation payload kind does not match the declared task input kind. This is not a heuristic. It is the engine's own check, preserved verbatim, and the decision names exactly which rule was violated."
+    },
+    {
+      "id": "d3-needs-review",
+      "type": "site",
+      "duration_s": 35,
+      "voice": "Needs review. The assessment evidence a required provenance rule needs is missing. Note what happens with the optional Wellknown observation: it is recorded as supplementary context, it never satisfies identity or provenance rules, and it cannot flip the decision. Missing evidence stays missing. The outcome is a question for a human, not a silent accept."
+    },
+    {
+      "id": "d4-audit",
+      "type": "site",
+      "duration_s": 30,
+      "voice": "Everything is auditable and reproducible. Every decision lands in an append-only ledger with a verified sha two five six chain. The exact pinned revisions of Contract Builder and U I A are published in the repository, and the same three outcomes reproduce locally, ending with a demo pass."
+    },
+    {
+      "id": "s5-limitations",
+      "type": "slide",
+      "duration_s": 30,
+      "voice": "What this is not. The gateway does not prove runtime behavior of any agent. It does not establish honesty, and it does not grant authorization. Discovery results are ranked, evidence-labelled context for a human, never auto-selection. And when a needed upstream primitive does not exist yet, the gateway reports unavailable and fails closed, instead of inventing evidence."
+    },
+    {
+      "id": "s6-close",
+      "type": "slide",
+      "duration_s": 10,
+      "voice": "Trust-aware Agent Gateway. Verifiable, explainable agent-to-agent delegation. The repository and the hosted demo are linked below."
+    }
+  ]
+}
