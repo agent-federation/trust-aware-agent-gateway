@@ -291,6 +291,54 @@ Observed in practice: when the upstream search endpoint hangs, the smoke
 records `unavailable` with a timeout note and the decision is unchanged —
 exactly the degradation behavior the policy was designed for.
 
+## Policy profiles (Issue #24)
+
+The default profile is unchanged `demo.strict` v0.1 (frozen, Issue #5 decision
+5). An optional stricter profile, `demo.strict.local_acceptance` v0.1, makes the
+human-review path explicit: its semantics are described as data in
+`src/registry.ts`, not as code in the UIA adapter. It follows full UIA §9 Local
+Acceptance:
+
+- accepting domain `domain:demo.gateway`, context scope
+  `delegation:evaluate_delegation:v0`, subject bound to the exact identity
+  version;
+- an acceptance record may raise the provenance rule **only** from
+  `insufficient` to `ok`; it never overrides `failed` / `error` /
+  `unavailable`, so `rejected` still dominates and missing evidence is never
+  positive;
+- lifecycle `ACTIVE | SUSPENDED | REINSTATED | REVOKED | EXPIRED` comes from the
+  pinned UIA library: `REVOKED` / `EXPIRED` are terminal and never applicable;
+  `SUSPENDED` is conservatively not applicable until an explicit `REINSTATED`
+  event; transitions go through UIA `applyLifecycle` under the profile's
+  explicit transition policy;
+- temporal basis `DECIDED_AT`; grounding assessments on the record must all be
+  present in the current evaluation (`ALL_GROUNDED_IN_EVALUATION`);
+- `POLICY_REQUIRED` and `NOT_APPLICABLE` — from UIA or from the gateway — are
+  recorded as diagnostics and are never positive evidence. A missing
+  applicability policy (`POLICY_REQUIRED`) therefore stays `needs_review`, it
+  never becomes ok-by-default.
+
+The profile is selected per request through the existing `policyProfile` field
+(no new MCP tool):
+
+```bash
+# record a human verdict (validated by the real UIA boundary validator)
+bun scripts/record-review.ts --target target:demo.analysis-agent-partial \
+  --identity idv:demo.analysis-agent@1 --verdict ACCEPTED \
+  --by operator:demo.human --grounding assess:demo.assessor:1 \
+  --justification "confirmed lineage continuity out-of-band"
+
+# evaluate under the explicit profile
+bun scripts/demo.ts          # scenarios 4-5 demonstrate the profile end to end
+
+# revoke it later; the revoked record is NOT_APPLICABLE from then on
+bun scripts/revoke-acceptance.ts --id <acceptanceId> --reason "operator withdrew the acceptance"
+```
+
+Under `demo.strict` the same store keeps its frozen pre-#24 behaviour: an
+`ACTIVE` record with grounding still upgrades an insufficient provenance, and
+regression tests pin that mechanics did not change.
+
 ## Checks
 
 [![CI](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml)

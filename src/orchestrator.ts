@@ -232,7 +232,10 @@ export async function evaluateDelegation(
     return persistDecision(needsReviewResolution(request, [resolutionError], evaluatedAt), config);
   }
 
-  void policyProfile; // demo.strict v0 is the only registered profile; checked above.
+  // Issue #24: `demo.strict.local_acceptance` carries its local-acceptance
+  // semantics as registry data; `demo.strict` has none and keeps its frozen
+  // v0 behaviour exactly as before.
+  const localAcceptance = policyProfile.localAcceptance ?? null;
 
   const checks: EvidenceCheck[] = [];
 
@@ -271,12 +274,24 @@ export async function evaluateDelegation(
   if (config.reviewStorePath !== undefined && target !== undefined) {
     try {
       const store = new FileReviewStore(config.reviewStorePath);
-      acceptanceRecords = store
-        .list()
-        .filter(
-          (entry) =>
-            String((entry.record as Record<string, unknown>).subject_version_id) === target.identityVersionId,
-        );
+      // Issue #24: lifecycle updates append a new entry with the same
+      // acceptance id; the latest entry per id is authoritative, so a REVOKED
+      // state is what reaches the proof, not the original ACTIVE entry.
+      // Second audit fix: latest-per-id is selected across the WHOLE store
+      // first; only then are the selected entries filtered by the requested
+      // subject. Filtering first would let a newer same-id entry with a
+      // corrupted or foreign subject fall back to an older still-ACTIVE
+      // entry — stale-record resurrection. The latest entry stands even when
+      // it is malformed or belongs to another subject: then it is simply not
+      // applicable, never superseded by history.
+      const latest = new Map<string, StoredAcceptanceRecord>();
+      for (const entry of store.list()) {
+        latest.set(entry.acceptanceId, entry);
+      }
+      acceptanceRecords = [...latest.values()].filter(
+        (entry) =>
+          String((entry.record as Record<string, unknown>).subject_version_id) === target.identityVersionId,
+      );
     } catch (error) {
       checks.push(
         (await import("./evidence.js")).makeCheck({
@@ -305,7 +320,8 @@ export async function evaluateDelegation(
               record: entry.record,
               lifecycleState: entry.lifecycleState,
             })),
-            reviewContextScope: REVIEW_CONTEXT_SCOPE,
+            reviewContextScope: localAcceptance?.contextScope ?? REVIEW_CONTEXT_SCOPE,
+            localAcceptance,
           }),
     },
     REPO_ROOT,
@@ -332,7 +348,7 @@ export async function evaluateDelegation(
     );
   }
 
-  const policy = evaluatePolicy(checks);
+  const policy = evaluatePolicy(checks, policyProfile);
 
   // Observability, not evidence: a leaked workspace is the gateway's own
   // side-effect, so it must not enter `checks`, `limitations` or the policy.
