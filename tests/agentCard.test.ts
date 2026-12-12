@@ -4,7 +4,7 @@
 // (.well-known/agent-card.json, revalidated 2026-12-12 against their live
 // reference card). Descriptions must preserve the frozen boundary wording.
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test } from "bun:test";
 
 interface AgentCard {
   readonly name: string;
@@ -29,45 +29,45 @@ interface AgentCard {
   }[];
 }
 
-const card = JSON.parse(await Bun.file('.well-known/agent-card.json').text()) as AgentCard;
+const card = JSON.parse(await Bun.file(".well-known/agent-card.json").text()) as AgentCard;
 
-describe('agent-card.json', () => {
-  test('has the convention-required top-level fields', () => {
-    expect(card.name).toBe('Trust-aware Agent Gateway');
-    expect(card.version).toBe('0.1.0');
-    expect(card.protocolVersion).toBe('0.3.0');
-    expect(card.url).toContain('github.com/agent-federation/trust-aware-agent-gateway');
-    expect(card.documentationUrl).toContain('README.md');
-    expect(card.provider.organization).toBe('agent-federation');
-    expect(card.defaultInputModes).toEqual(['application/json']);
-    expect(card.defaultOutputModes).toEqual(['application/json']);
+describe("agent-card.json", () => {
+  test("has the convention-required top-level fields", () => {
+    expect(card.name).toBe("Trust-aware Agent Gateway");
+    expect(card.version).toBe("0.1.0");
+    expect(card.protocolVersion).toBe("0.3.0");
+    expect(card.url).toContain("github.com/agent-federation/trust-aware-agent-gateway");
+    expect(card.documentationUrl).toContain("README.md");
+    expect(card.provider.organization).toBe("agent-federation");
+    expect(card.defaultInputModes).toEqual(["application/json"]);
+    expect(card.defaultOutputModes).toEqual(["application/json"]);
   });
 
-  test('describes exactly the two implemented skills', () => {
-    expect(card.skills.map((skill) => skill.id)).toEqual(['evaluate_delegation', 'discover_agents']);
+  test("describes exactly the two implemented skills", () => {
+    expect(card.skills.map((skill) => skill.id)).toEqual(["evaluate_delegation", "discover_agents"]);
   });
 
-  test('descriptions preserve the frozen boundary wording', () => {
-    const evaluate = card.skills.find((skill) => skill.id === 'evaluate_delegation');
-    expect(evaluate?.description).toContain('No authority is issued');
-    expect(evaluate?.description).toContain('needs_review is a meaningful outcome');
-    expect(evaluate?.description).toContain('never substitute for identity or provenance');
-    const discover = card.skills.find((skill) => skill.id === 'discover_agents');
-    expect(discover?.description).toContain('ranking is not trust');
-    expect(discover?.description).toContain('never selects targets');
-    expect(card.description).toContain('no target agent is invoked');
-    expect(card.description).toContain('missing evidence is never treated as positive evidence');
+  test("descriptions preserve the frozen boundary wording", () => {
+    const evaluate = card.skills.find((skill) => skill.id === "evaluate_delegation");
+    expect(evaluate?.description).toContain("No authority is issued");
+    expect(evaluate?.description).toContain("needs_review is a meaningful outcome");
+    expect(evaluate?.description).toContain("never substitute for identity or provenance");
+    const discover = card.skills.find((skill) => skill.id === "discover_agents");
+    expect(discover?.description).toContain("ranking is not trust");
+    expect(discover?.description).toContain("never selects targets");
+    expect(card.description).toContain("no target agent is invoked");
+    expect(card.description).toContain("missing evidence is never treated as positive evidence");
   });
 
-  test('no runtime-behavior or trust-score claims anywhere in the card', () => {
+  test("no runtime-behavior or trust-score claims anywhere in the card", () => {
     const text = JSON.stringify(card).toLowerCase();
-    expect(text).not.toContain('trust score');
-    expect(text).not.toContain('guaranteed behavior');
-    expect(text).not.toContain('proves honesty');
-    expect(text).not.toContain('authorized agent');
+    expect(text).not.toContain("trust score");
+    expect(text).not.toContain("guaranteed behavior");
+    expect(text).not.toContain("proves honesty");
+    expect(text).not.toContain("authorized agent");
   });
 
-  test('capabilities are honest: no streaming, no push, no history', () => {
+  test("capabilities are honest: no streaming, no push, no history", () => {
     expect(card.capabilities).toEqual({
       streaming: false,
       pushNotifications: false,
