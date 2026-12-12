@@ -22,7 +22,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { PathGuardError, readFileInsideRoot } from "./pathGuard.js";
+import { PathGuardError, readFileInsideRoot, resolveInsideRoot } from "./pathGuard.js";
 
 export const TARGET_REGISTRY_VERSION = "targets:local:v1";
 /**
@@ -374,11 +374,13 @@ export function findBuiltInTarget(targetRef: string): RuntimeTargetEntry | null 
  * escapes the root must make the registry unloadable, so the failure is visible
  * at start-up instead of as one odd decision later.
  *
- * Three separate reads on purpose:
+ * Reads on purpose:
  * - registry file: ordinary read, it is the operator's own file;
- * - evidence probes: `resolveInsideRoot`, cheap, no content read;
- * - evidence content itself: still read with `readFileInsideRoot` by the
- *   evaluator, which is where the TOCTOU-safe open matters.
+ * - evidence pointers: `resolveInsideRoot` only — confinement is a property of
+ *   the PATH, so the preflight resolves and checks it without reading content;
+ * - evidence content: read exactly once, by the evaluator through
+ *   `readFileInsideRoot`, which is where the TOCTOU-safe open matters. A second
+ *   read here would be wasted work and, worse, a second snapshot.
  */
 export function loadTargetRegistry(repoRoot: string, relativePath = TARGET_REGISTRY_PATH): TargetRegistry {
   const filePath = path.resolve(repoRoot, relativePath);
@@ -409,7 +411,9 @@ export function loadTargetRegistry(repoRoot: string, relativePath = TARGET_REGIS
   const escapeProblems: string[] = [];
   registry.targets.forEach((target, index) => {
     try {
-      readFileInsideRoot(repoRoot, target.evidenceFixturePath);
+      // Path confinement only: no content read. The evaluator reads the file
+      // once, and that read is the one the digest pin and the proof both use.
+      resolveInsideRoot(repoRoot, target.evidenceFixturePath);
     } catch (error) {
       if (error instanceof PathGuardError) {
         escapeProblems.push(`targets[${String(index)}].evidenceFixturePath: ${error.message}`);
