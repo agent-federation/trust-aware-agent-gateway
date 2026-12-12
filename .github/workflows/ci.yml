@@ -219,8 +219,11 @@ jobs:
       - name: Typecheck
         run: bunx tsc --noEmit
 
+      # The paths are this repository's, for the same reason as the tests: the
+      # pinned checkouts carry their own biome config, and a bare `biome check .`
+      # fails on the nested root the runner sees.
       - name: Lint and format
-        run: bunx biome check .
+        run: bunx biome check src tests biome.json
 
       # Network-free end-to-end run through the real CB and UIA checkouts; the
       # step passes only when the demo prints its own PASS line.

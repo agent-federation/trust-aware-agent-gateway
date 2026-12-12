@@ -104,7 +104,7 @@ exactly the degradation behavior the policy was designed for.
 ```bash
 bun test tests              # full suite (includes real CB/UIA integration runs)
 bun run typecheck    # tsc --noEmit
-bun run lint         # biome check .
+bun run lint         # biome check . (src, tests) — CI runs it on exactly those paths
 bun run demo         # network-free end to end; prints DEMO PASS
 ```
 
