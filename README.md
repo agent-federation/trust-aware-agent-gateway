@@ -122,8 +122,8 @@ network, so it never gates a push.
 | Dependency | Pin | Note |
 |---|---|---|
 | Bun | 1.4.2 (`packageManager`) | CI/runtime parity |
-| Contract Builder | `feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33` (`main` at Slice 6) | engine `0.1.0`; pinned SHA re-selected at the official build-window start |
-| UIA | `ffe2e91c033100c84ecf6414ab180a45b32ed058` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3 |
+| Contract Builder | `6f0d906e784c97503d09099706d8414caeb56745` (`main` at Slice 6) | engine `0.1.0`; re-pinned for CI ([#356](https://github.com/agent-federation/contract-builder/pull/356), [#357](https://github.com/agent-federation/contract-builder/pull/357)); the exact submission SHA is re-selected at the official build-window start |
+| UIA | `4fc579125be9e1e5b9936afdc6432caff789b195` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3; re-pinned for CI ([#92](https://github.com/agent-federation/uia/pull/92)) |
 | MCP SDK | `@modelcontextprotocol/sdk` 1.32.2 | locked via `bun.lock` |
 | Wellknown | fixture bundle only (core demo) | live smoke opt-in via `GATEWAY_WELLKNOWN_LIVE=1`; docs revalidated 2026-12-12 (API v1 shapes, anonymous 30 req/min) |
 
