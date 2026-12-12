@@ -1,38 +1,150 @@
-# trust-aware-agent-gateway
+# Trust-aware Agent Gateway
 
-A verifiable, explainable gateway for agent-to-agent delegation (MVP).
+A verifiable, explainable gateway for agent-to-agent delegation.
 
-Evaluates a proposed agent-to-agent delegation through three separate evidence
+The gateway evaluates a proposed delegation through three separate evidence
 domains and an explicit local policy, returning `accepted`, `rejected` or
-`needs_review` with source-labelled evidence. It never issues authority,
-never invokes the target agent, and never collapses evidence into a trust score.
+`needs_review` with source-labelled evidence. It never issues authority, never
+invokes the target agent, and never collapses evidence into a trust score.
 
 - Issue #1 — Hackathon Project Brief v0.2
 - Issue #2 — MVP Architecture v0.2
-- Issue #5 — Implementation Authorization (Slices 1–3)
+- Issue #5 — Implementation Authorization, Slices 1–3
+- Issue #9 — Implementation Authorization, Slices 4–6
 
-## Status
+## What it does
 
-Slice 1 (contracts, registries, `demo.strict` policy v0, fixtures-as-tests) — in progress.
-No Contract Builder or UIA imports yet; adapters arrive in Slices 2–3.
+One MCP tool, `evaluate_delegation`, runs the full pipeline:
 
-## Development
+1. resolves local `task_ref` / `target_ref` / policy references from checked-in
+   registries (no dynamic discovery in the evaluation path);
+2. runs a real Contract Builder build/check of the task-contract project on a
+   controlled temp workspace and preserves its diagnostics;
+3. runs real UIA library operations: boundary validation of the presented
+   identity/assessment records, exact participant/version binding, lineage
+   graph construction and the required proof under the frozen policy;
+4. optionally attaches a fixture-backed Wellknown discovery/observation
+   (supplementary context only);
+5. applies the frozen `demo.strict` policy and returns the decision.
 
-Requires Bun 1.4+.
+## Decisions (frozen, `demo.strict` v0)
+
+| Decision | When |
+|---|---|
+| `accepted` | every required rule (contract, identity, provenance) is satisfied by appropriate evidence |
+| `rejected` | a required rule is **demonstrably violated**; a violation dominates an unestablishable rule |
+| `needs_review` | a required condition cannot be established: evidence missing, unavailable, unevaluable or ambiguous |
+
+Wellknown observations are optional and supplementary: they never satisfy
+identity/provenance rules and never flip the decision. Missing evidence is
+never treated as positive evidence.
+
+## Run the demo
+
+Requires [Bun](https://bun.sh/) 1.4+. The demo uses the real Contract Builder
+and the real UIA library from pinned sibling checkouts (`../contract-builder`,
+`../uia`; override with `GATEWAY_CB_ROOT` / `GATEWAY_UIA_ROOT`).
 
 ```bash
 bun install --frozen-lockfile
-bun test
+bun run demo
+```
+
+Expected output ends with `DEMO PASS` and demonstrates all three outcomes:
+
+- **accepted** — valid contract input, matching identity binding, trusted
+  assessment proof;
+- **rejected** — real CB diagnostics: the invocation payload kind does not
+  match the task input kind;
+- **needs_review** — assessment evidence removed; a live Wellknown observation
+  is recorded as supplementary while provenance stays insufficient.
+
+## Run as an MCP server
+
+```bash
+bun run start        # stdio MCP server exposing evaluate_delegation
+```
+
+The tool surface is exactly one public tool. `needs_review` is a meaningful
+result and always explains why human review is required.
+
+## Checks
+
+```bash
+bun test             # full suite (includes real CB/UIA integration runs)
 bun run typecheck
 bun run lint
 ```
 
-## Boundaries (frozen decisions, see Issue #5)
+## Pinned revisions
 
-- `demo.strict` v0: `rejected` only for a demonstrably violated required rule;
-  `needs_review` when required evidence is missing/unavailable/unevaluable;
-  `accepted` only when every required rule is satisfied.
-- Wellknown discovery/observation is optional supplementary evidence and never
-  satisfies identity/provenance requirements.
-- Trusted assessor is a local demo anchor (`domain:demo.assessor`); the gateway
-  never self-attests.
+| Dependency | Pin | Note |
+|---|---|---|
+| Bun | 1.4.2 (`packageManager`) | CI/runtime parity |
+| Contract Builder | `feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33` (`main` at Slice 6) | engine `0.1.0`; pinned SHA re-selected at the official build-window start |
+| UIA | `ffe2e91c033100c84ecf6414ab180a45b32ed058` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3 |
+| MCP SDK | `@modelcontextprotocol/sdk` 1.32.2 | locked via `bun.lock` |
+| Wellknown | fixture bundle only | no network in this MVP; live smoke requires separate docs revalidation |
+
+Both canonical repositories are used as **pinned dependencies** with organizer
+approval; their specifications and repositories remain unchanged.
+
+## Trust basis (read this)
+
+- The trusted assessor `domain:demo.assessor` is a **local demo anchor** fixed
+  in the checked-in fixtures. Trusting it is a local demo assumption, not a
+  protocol or global trust decision. The gateway (`domain:demo.gateway`) and
+  the target never self-attest.
+- `demo.strict` v0 configures no UIA `conflictPredicate`: contested status is
+  unreachable by design. Introducing one requires a documented, domain-specific
+  contradiction rule.
+- Cycles and unresolved parents in the lineage graph are recorded as facts; the
+  decision is affected only when they break the **required** proof.
+
+## What the gateway does not claim
+
+- No universal trust, reputation score, or identity authority.
+- No grants, capabilities, or transferable authorization.
+- Contract Builder is not a runtime invocation validator: it checks the
+  consistency of the declared task-contract project and the declared invocation
+  document against the profile's schemas and rules. It says nothing about the
+  runtime behavior of any agent.
+- UIA evidence does not prove that an agent's declared behavior matches its
+  runtime behavior.
+- Wellknown `live`, ranking and `record_control_verified` (control of record,
+  not runtime identity) are observations, not identity, safety or authorization.
+- No target agent is invoked; no Wellknown network calls in the core demo.
+
+## Evidence provenance
+
+Every check in a decision carries: source label, adapter/source revision where
+applicable, diagnostics preserved verbatim from the upstream tool, and evidence
+references. `decisionId` is a deterministic sha256 over the canonicalized
+request, checks and decision — it binds a decision to its inputs, it is not a
+trust token.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/types.ts` | evidence status vocabulary |
+| `src/policy.ts` | frozen `demo.strict` decision function |
+| `src/registry.ts` | local task/target/policy registries, trust constants |
+| `src/evidence.ts` | normalized evidence check constructors |
+| `src/adapters/cbAdapter.ts` | Contract Builder CLI adapter |
+| `src/adapters/uiaAdapter.ts` | UIA in-process adapter |
+| `src/adapters/wellknownAdapter.ts` | Wellknown fixture adapter |
+| `src/orchestrator.ts` | `evaluateDelegation` pipeline |
+| `src/mcpServer.ts` | MCP server (one tool) |
+| `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
+| `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
+| `fixtures/wellknown/observations.json` | pinned Wellknown fixture bundle |
+| `docs/spike-cb-adapter.md` | CB outcome shapes, verified by spike |
+| `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
+| `scripts/demo.ts` | end-to-end demo |
+
+## License
+
+Apache-2.0. Contract Builder and UIA are Apache-2.0 projects used as pinned
+dependencies; their license notices remain in their repositories, and no code
+or fixtures were copied into this repository.
