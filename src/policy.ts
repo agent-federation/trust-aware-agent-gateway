@@ -10,6 +10,7 @@
 //
 // Optional evidence (discovery_observation) never affects the decision.
 
+import type { PolicyProfileEntry } from "./registry.js";
 import type { Decision, EvidenceCheck, EvidenceStatus } from "./types.js";
 import { isUnestablishableStatus } from "./types.js";
 
@@ -40,8 +41,8 @@ export interface PolicyRuleOutcome {
 
 export interface PolicyEvaluation {
   readonly decision: Decision;
-  readonly profile: typeof POLICY_PROFILE;
-  readonly policyRevision: typeof POLICY_REVISION;
+  readonly profile: string;
+  readonly policyRevision: string;
   readonly matchedRules: readonly PolicyRuleOutcome[];
   readonly unmetRules: readonly PolicyRuleOutcome[];
   readonly reasons: readonly string[];
@@ -58,8 +59,19 @@ function isRequired(check: EvidenceCheck): check is EvidenceCheck & { check: Req
  * Priority (frozen): a demonstrable violation (`failed`) of any required rule
  * dominates an unestablishable required rule. Missing evidence never becomes a
  * rejection, and unknown/optional evidence never becomes acceptance.
+ *
+ * Issue #24: `profileEntry` names the registered profile being evaluated. It
+ * changes only the reported profile/revision labels; the decision math is
+ * identical for every profile. Profile-specific provenance semantics (the
+ * local-acceptance path) live in the UIA adapter, before this function runs:
+ * an acceptance record may raise provenance from `insufficient` to `ok` and
+ * never touches `failed`/`error`/`unavailable` — so `failed` still dominates
+ * and missing evidence is never positive, for every profile.
  */
-export function evaluatePolicy(checks: readonly EvidenceCheck[]): PolicyEvaluation {
+export function evaluatePolicy(
+  checks: readonly EvidenceCheck[],
+  profileEntry?: Pick<PolicyProfileEntry, "policyProfile" | "revision">,
+): PolicyEvaluation {
   const matched: PolicyRuleOutcome[] = [];
   const unmet: PolicyRuleOutcome[] = [];
   const reasons: string[] = [];
@@ -174,8 +186,8 @@ export function evaluatePolicy(checks: readonly EvidenceCheck[]): PolicyEvaluati
 
   return Object.freeze({
     decision,
-    profile: POLICY_PROFILE,
-    policyRevision: POLICY_REVISION,
+    profile: profileEntry?.policyProfile ?? POLICY_PROFILE,
+    policyRevision: profileEntry?.revision ?? POLICY_REVISION,
     matchedRules: Object.freeze(matched),
     unmetRules: Object.freeze(unmet),
     reasons: Object.freeze(reasons),

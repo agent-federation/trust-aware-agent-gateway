@@ -22,7 +22,7 @@
 
 import path from "node:path";
 import { makeCheck } from "../evidence.js";
-import { DISALLOWED_CLAIMS, REQUIRED_CLAIMS } from "../registry.js";
+import { DISALLOWED_CLAIMS, type LocalAcceptanceProfile, REQUIRED_CLAIMS } from "../registry.js";
 import type { EvidenceCheck } from "../types.js";
 
 export const UIA_SOURCE = "uia-refimpl";
@@ -74,6 +74,18 @@ export interface UiaModule {
       readonly trust: Readonly<Record<string, never>>;
     },
     policy?: { readonly isApplicable: (input: unknown) => boolean },
+  ): UiaResult;
+  createLocalAcceptanceLifecycleEvent(value: unknown): UiaResult;
+  applyLifecycle(
+    record: unknown,
+    event: unknown,
+    previousState: string,
+    ctx: {
+      readonly basis: string;
+      readonly declared: Readonly<Record<string, never>>;
+      readonly trust: Readonly<Record<string, never>>;
+    },
+    policy?: { readonly allowsTransition: (input: unknown) => boolean },
   ): UiaResult;
 }
 
@@ -182,6 +194,12 @@ export interface UiaProofRequest {
   readonly acceptanceRecords?: readonly { readonly record: unknown; readonly lifecycleState: string }[];
   /** The local context scope the acceptance records must match. */
   readonly reviewContextScope?: string;
+  /**
+   * Issue #24: `demo.strict.local_acceptance` profile data. Present only when
+   * the request ran under that profile; `null`/absent keeps the frozen
+   * demo.strict v0 behaviour exactly as it was.
+   */
+  readonly localAcceptance?: LocalAcceptanceProfile | null;
 }
 
 export interface UiaProofOutcome {
@@ -417,85 +435,164 @@ export async function evaluateUiaProof(
     });
   }
 
-  // Human review loop (Issue #18): an applicable operator acceptance record
-  // may satisfy an *insufficient* provenance rule — never a demonstrable
-  // violation (`failed`) or a tooling `error`. Grounding assessments must be
-  // present among the validated assessment records; applicability comes from
-  // the real UIA isAcceptable under an explicit gateway policy.
+  // Human review loop (Issue #18, Issue #24): operator acceptance records may
+  // satisfy an *insufficient* provenance rule — never a demonstrable violation
+  // (`failed`) or a tooling `error`. Under `demo.strict` the frozen v0
+  // behaviour applies unchanged; under `demo.strict.local_acceptance` the
+  // applicability semantics come from the registry profile data.
   if (provenance.status === "insufficient" && (request.acceptanceRecords?.length ?? 0) > 0) {
-    const assessmentIds = new Set(
-      assessments.map((assessment) => String((assessment as Record<string, unknown>).assessment_id)),
-    );
-    const scope = request.reviewContextScope ?? "delegation:evaluate_delegation:v0";
-    const upgradeNotes: string[] = [];
-    for (const entry of request.acceptanceRecords ?? []) {
-      const record = entry.record as Record<string, unknown> | null;
-      if (record === null || typeof record !== "object") continue;
-      // Gateway-side grounding check: every grounding assessment id must be a
-      // validated assessment record in this evaluation.
-      const grounding = Array.isArray(record.grounding_assessments)
-        ? (record.grounding_assessments as unknown[]).map(String)
-        : [];
-      const grounded = grounding.length > 0 && grounding.every((id) => assessmentIds.has(id));
-      if (!grounded) {
-        upgradeNotes.push(
-          `Acceptance ${String(record.acceptance_id)} ignored: grounding assessments are not present in this evaluation.`,
-        );
-        continue;
-      }
-      // Explicit gateway-local applicability policy: an ACTIVE operator record
-      // is applicable while its lifecycle state is ACTIVE; revocation is a
-      // separate lifecycle event handled by the state below.
-      const applicability = uia.isAcceptable(
-        record,
-        entry.lifecycleState,
-        {
-          accepting_domain: String(record.accepting_domain),
-          context_scope: scope,
-          subject_version_id: request.binding.identityVersionId,
-        },
-        { basis: "published_at", declared: {}, trust: {} },
-        { isApplicable: () => entry.lifecycleState === "ACTIVE" },
-      );
-      if (!applicability.ok) {
-        upgradeNotes.push(
-          `Acceptance ${String(record.acceptance_id)} could not be evaluated: ${applicability.error?.message ?? "unknown"}`,
-        );
-        continue;
-      }
-      const result = applicability.value as { status: string; reason?: string };
-      if (result.status === "APPLICABLE") {
-        provenance = makeCheck({
-          check: "provenance",
-          status: "ok",
-          source: UIA_SOURCE,
-          diagnostics: [
-            `Provenance satisfied by applicable operator acceptance record ${String(record.acceptance_id)} (source: operator-review, policy ${String(record.policy_rule_ref)}).`,
-            "Operator acceptance supplements missing assessment evidence; it never overrides a demonstrable violation.",
-            ...graphFacts,
-          ],
-          evidenceRefs: [
-            `acceptance:${String(record.acceptance_id)}`,
-            "operator-review",
-            "binding-evaluation",
-          ],
-        });
-        break;
-      }
-      upgradeNotes.push(
-        `Acceptance ${String(record.acceptance_id)} is ${result.status}${result.reason === undefined ? "" : ` (${result.reason})`}; it is not positive evidence.`,
-      );
-    }
-    if (provenance.status !== "ok" && upgradeNotes.length > 0) {
-      provenance = makeCheck({
-        check: provenance.check,
-        status: provenance.status,
-        source: provenance.source,
-        diagnostics: [...provenance.diagnostics, ...upgradeNotes],
-        evidenceRefs: provenance.evidenceRefs,
-      });
-    }
+    provenance = applyAcceptanceUpgrade(provenance, request.acceptanceRecords ?? [], {
+      uia,
+      identityVersionId: request.binding.identityVersionId,
+      assessmentIds: new Set(
+        assessments.map((assessment) => String((assessment as Record<string, unknown>).assessment_id)),
+      ),
+      scope: request.reviewContextScope ?? "delegation:evaluate_delegation:v0",
+      profile: request.localAcceptance ?? null,
+    });
   }
 
   return { identity: identityOk(), provenance };
+}
+
+/**
+ * Issue #24: the acceptance-record upgrade over an *insufficient* provenance
+ * check, parameterized by profile data.
+ *
+ * Invariant (holds for both profiles): an acceptance record may raise the
+ * status ONLY from `insufficient` to `ok`; `POLICY_REQUIRED` and
+ * `NOT_APPLICABLE` (from UIA or from the gateway's own checks) are recorded as
+ * diagnostics and are never positive evidence, on any layer.
+ *
+ * `profile === null` keeps the frozen demo.strict v0 behaviour: the gateway's
+ * hardcoded applicability policy (`ACTIVE` only), the record's own
+ * accepting_domain echoed into the UIA query, and the `published_at` temporal
+ * basis. Under `demo.strict.local_acceptance` the domain/context/subject query
+ * comes from the profile, so a mismatching record is reported by UIA as
+ * NOT_APPLICABLE with the matching reason.
+ */
+export function applyAcceptanceUpgrade(
+  provenance: EvidenceCheck,
+  records: readonly { readonly record: unknown; readonly lifecycleState: string }[],
+  ctx: {
+    readonly uia: UiaModule;
+    readonly identityVersionId: string;
+    readonly assessmentIds: ReadonlySet<string>;
+    readonly scope: string;
+    readonly profile: LocalAcceptanceProfile | null;
+  },
+): EvidenceCheck {
+  if (provenance.status !== "insufficient") {
+    // Fail-closed guard: the upgrade path must never run on a non-insufficient
+    // status, whatever calls it in the future.
+    return provenance;
+  }
+  const upgradeNotes: string[] = [];
+  let upgraded: EvidenceCheck | null = null;
+  const profile = ctx.profile;
+  // Issue #24 audit: the grounding policy is explicitly consumed. Only the
+  // registered variant is supported; any other value (e.g. a future or
+  // hand-written profile document) fails closed — no record may upgrade,
+  // because its grounding was never evaluated under a known rule.
+  const groundingPolicy = profile?.groundingPolicy ?? "ALL_GROUNDED_IN_EVALUATION";
+  const groundingPolicySupported = groundingPolicy === "ALL_GROUNDED_IN_EVALUATION";
+  if (!groundingPolicySupported) {
+    upgradeNotes.push(
+      `Grounding policy ${groundingPolicy} is not supported by this gateway; acceptance records are not evaluated (fail-closed).`,
+    );
+  }
+  for (const entry of records) {
+    const record = entry.record as Record<string, unknown> | null;
+    if (record === null || typeof record !== "object") continue;
+    // Gateway-side grounding check (rule ALL_GROUNDED_IN_EVALUATION, also the
+    // demo.strict v0 rule): every grounding assessment id must be a validated
+    // assessment record in this evaluation, and the list must be non-empty.
+    // An empty grounding never upgrades.
+    const grounding = Array.isArray(record.grounding_assessments)
+      ? (record.grounding_assessments as unknown[]).map(String)
+      : [];
+    const grounded =
+      groundingPolicySupported && grounding.length > 0 && grounding.every((id) => ctx.assessmentIds.has(id));
+    if (!grounded) {
+      if (!groundingPolicySupported) {
+        continue;
+      }
+      upgradeNotes.push(
+        `Acceptance ${String(record.acceptance_id)} ignored: grounding assessments are not present in this evaluation.`,
+      );
+      continue;
+    }
+    // Applicability: profile-driven for the new profile (allowed lifecycle
+    // states from registry data), frozen demo.strict policy otherwise.
+    const policy = profile
+      ? {
+          isApplicable: (input: unknown) =>
+            (profile.applicableLifecycleStates as readonly string[]).includes(
+              (input as { state: string }).state,
+            ),
+        }
+      : { isApplicable: () => entry.lifecycleState === "ACTIVE" };
+    const applicability = ctx.uia.isAcceptable(
+      record,
+      entry.lifecycleState,
+      {
+        accepting_domain: profile ? profile.acceptingDomain : String(record.accepting_domain),
+        context_scope: profile ? profile.contextScope : ctx.scope,
+        subject_version_id: ctx.identityVersionId,
+      },
+      {
+        basis: profile ? profile.temporalBasis : "published_at",
+        declared: {},
+        trust: {},
+      },
+      policy,
+    );
+    if (!applicability.ok) {
+      upgradeNotes.push(
+        `Acceptance ${String(record.acceptance_id)} could not be evaluated: ${applicability.error?.message ?? "unknown"}`,
+      );
+      continue;
+    }
+    const result = applicability.value as { status: string; reason?: string };
+    if (result.status === "APPLICABLE") {
+      upgraded = makeCheck({
+        check: "provenance",
+        status: "ok",
+        source: UIA_SOURCE,
+        diagnostics: [
+          `Provenance satisfied by applicable operator acceptance record ${String(record.acceptance_id)} (source: operator-review, policy ${String(record.policy_rule_ref)}).`,
+          "Operator acceptance supplements missing assessment evidence; it never overrides a demonstrable violation.",
+          ...upgradeNotes,
+        ],
+        evidenceRefs: [`acceptance:${String(record.acceptance_id)}`, "operator-review", "binding-evaluation"],
+      });
+      break;
+    }
+    if (result.status === "POLICY_REQUIRED") {
+      // UIA found no applicability policy. Missing policy must not make the
+      // profile softer: this is never positive evidence and keeps the
+      // provenance insufficient (needs_review upstream). The marker lets
+      // tests and audits see the exact outcome.
+      upgradeNotes.push(
+        `Acceptance ${String(record.acceptance_id)} is POLICY_REQUIRED (local-acceptance:POLICY_REQUIRED); no applicability policy decided it, so it is not positive evidence.`,
+      );
+      continue;
+    }
+    upgradeNotes.push(
+      `Acceptance ${String(record.acceptance_id)} is ${result.status}${result.reason === undefined ? "" : ` (${result.reason})`}; it is not positive evidence.`,
+    );
+  }
+  if (upgraded !== null) {
+    return upgraded;
+  }
+  if (upgradeNotes.length > 0) {
+    return makeCheck({
+      check: provenance.check,
+      status: provenance.status,
+      source: provenance.source,
+      diagnostics: [...provenance.diagnostics, ...upgradeNotes],
+      evidenceRefs: provenance.evidenceRefs,
+    });
+  }
+  return provenance;
 }
