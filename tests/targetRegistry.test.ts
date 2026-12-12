@@ -911,9 +911,7 @@ describe("#45 round 3 F-05: an unestablishable definition is not a violation", (
         }
       }
       const notEvaluated = result.checks.find((check) =>
-        check.diagnostics
-          .join(" ")
-          .includes("no unambiguous target definition was established"),
+        check.diagnostics.join(" ").includes("no unambiguous target definition was established"),
       );
       expect(notEvaluated).toBeDefined();
       // The contract check did run (it is independent of the target definition).
