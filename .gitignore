@@ -3,3 +3,4 @@ node_modules/
 .bun-install/
 coverage/
 *.log
+data/

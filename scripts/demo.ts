@@ -4,6 +4,7 @@
 // real UIA proof, fixture-backed Wellknown, frozen policy. No target agent is
 // invoked; no authority is issued; no network is used.
 
+import { FileAuditLedger, verifyChain } from '../src/audit.js';
 import { evaluateDelegation, type DelegationDecision } from '../src/orchestrator.js';
 
 // The Wellknown fixture bundle is pinned to one observation instant; the demo
@@ -33,7 +34,8 @@ function summarize(result: DelegationDecision): Record<string, unknown> {
 }
 
 async function main(): Promise<void> {
-  console.log('=== Trust-aware Agent Gateway demo (demo.strict v0) ===\n');
+  console.log('=== Trust-aware Agent Gateway demo (demo.strict v0.1) ===\n');
+  const auditPath = 'data/audit-demo.jsonl';
 
   console.log('Scenario 1: valid delegation (expected: accepted)');
   const accepted = await evaluateDelegation(
@@ -43,7 +45,7 @@ async function main(): Promise<void> {
       invocations: VALID_INVOCATIONS,
       policyProfile: 'demo.strict',
     },
-    { now: DEMO_NOW },
+    { now: DEMO_NOW, auditLedgerPath: auditPath },
   );
   console.log(JSON.stringify(summarize(accepted), null, 2), '\n');
 
@@ -55,7 +57,7 @@ async function main(): Promise<void> {
       invocations: INVALID_INVOCATIONS,
       policyProfile: 'demo.strict',
     },
-    { now: DEMO_NOW },
+    { now: DEMO_NOW, auditLedgerPath: auditPath },
   );
   console.log(JSON.stringify(summarize(rejected), null, 2), '\n');
 
@@ -68,13 +70,18 @@ async function main(): Promise<void> {
       policyProfile: 'demo.strict',
       includeWellknownObservation: true,
     },
-    { now: DEMO_NOW },
+    { now: DEMO_NOW, auditLedgerPath: auditPath },
   );
   console.log(JSON.stringify(summarize(needsReview), null, 2), '\n');
 
+  const ledger = new FileAuditLedger(auditPath);
+  const chainVerdict = verifyChain(ledger.list());
+  console.log(
+    `Audit trail: ${String(ledger.list().length)} decision(s) appended to ${auditPath}; chain ${chainVerdict.valid ? 'VERIFIED' : 'BROKEN'}.\n`,
+  );
   const decisions = [accepted.decision, rejected.decision, needsReview.decision];
   const expected = ['accepted', 'rejected', 'needs_review'];
-  const ok = decisions.every((decision, index) => decision === expected[index]);
+  const ok = decisions.every((decision, index) => decision === expected[index]) && chainVerdict.valid;
   console.log(ok ? 'DEMO PASS: all three outcomes demonstrated.' : 'DEMO FAIL: unexpected decisions.');
   if (!ok) {
     process.exitCode = 1;
