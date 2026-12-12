@@ -1,0 +1,12 @@
+{
+  "observations": {
+    "@demo/analysis-agent": {
+      "handle": "@demo/analysis-agent",
+      "fixtureStatus": "live",
+      "declared": { "capabilities": ["analysis.report"] },
+      "derived": { "confidence": 0.42 },
+      "observed": { "endpointResponded": true, "latencyMs": 120, "observedAt": 1700000000000 },
+      "recordControl": { "recordControlVerified": true, "method": "dns-challenge" }
+    }
+  }
+}

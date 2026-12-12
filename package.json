@@ -14,11 +14,17 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "format": "biome format --write .",
-    "format:check": "biome format ."
+    "format:check": "biome format .",
+    "demo": "bun scripts/demo.ts",
+    "start": "bun src/mcpServer.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
     "@types/bun": "1.4.4",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
   }
 }

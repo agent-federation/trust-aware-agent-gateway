@@ -1,0 +1,267 @@
+// Orchestrator (Issue #9, Slice 5).
+//
+// evaluateDelegation resolves the local registries, runs the real CB check
+// (Slice 2), the real UIA proof (Slice 3), optionally attaches a fixture-backed
+// Wellknown observation (Slice 4), applies the frozen demo.strict policy
+// (Slice 1) and returns the explainable decision with source-labelled checks.
+//
+// Fail-closed: registry resolution errors and adapter- thrown unexpected
+// errors yield `needs_review`, never an implicit accept.
+
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { runContractCheck } from "./adapters/cbAdapter.js";
+import { evaluateUiaProof } from "./adapters/uiaAdapter.js";
+import {
+  evaluateWellknownObservation,
+  type WellknownEvaluationInput,
+  type WellknownFixtureSource,
+  type WellknownObservationFixture,
+} from "./adapters/wellknownAdapter.js";
+import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
+import {
+  GATEWAY_DOMAIN,
+  RegistryResolutionError,
+  resolvePolicyProfile,
+  resolveTargetRef,
+  resolveTaskRef,
+  TRUSTED_ASSESSOR,
+} from "./registry.js";
+import type { Decision, EvidenceCheck } from "./types.js";
+
+export interface DelegationRequest {
+  readonly taskRef: string;
+  readonly targetRef: string;
+  /** Proposed invocation entities checked by the task-contract CB profile. */
+  readonly invocations: readonly {
+    readonly id: string;
+    readonly payload_kind: string;
+    readonly relations: { readonly target_task: string };
+  }[];
+  readonly policyProfile: string;
+  /** Optional discovery/observation context (fixture-backed in this MVP). */
+  readonly includeWellknownObservation?: boolean;
+}
+
+export interface DelegationDecision {
+  readonly decision: Decision;
+  readonly decisionId: string;
+  readonly evaluatedAt: string;
+  readonly taskRef: string;
+  readonly targetRef: string;
+  readonly policyProfile: string;
+  readonly policyRevision: string;
+  readonly checks: readonly EvidenceCheck[];
+  readonly policy: PolicyEvaluation | null;
+  readonly resolutionErrors: readonly string[];
+  readonly reasons: readonly string[];
+  readonly limitations: readonly string[];
+  readonly reproducibility: {
+    readonly gatewaySource: string;
+    readonly cbSource: string;
+    readonly uiaSource: string;
+    readonly wellknownSource: string;
+    readonly trustedAssessor: string;
+    readonly gatewayDomain: string;
+    readonly note: string;
+  };
+}
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+
+export interface OrchestratorConfig {
+  readonly cbRepoRoot?: string;
+  readonly uiaRoot?: string;
+  /** Overrides the fixture bundle path for Wellknown observations. */
+  readonly wellknownFixturePath?: string;
+  /** Wall-clock now in ms; injectable for deterministic tests. */
+  readonly now?: number;
+}
+
+function loadWellknownSource(config: OrchestratorConfig): WellknownFixtureSource {
+  const fixturePath = path.resolve(
+    REPO_ROOT,
+    config.wellknownFixturePath ?? "fixtures/wellknown/observations.json",
+  );
+  const document = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+    unavailable?: boolean;
+    observations: Record<string, WellknownObservationFixture>;
+  };
+  return {
+    fetch: (handle: string) => document.observations[handle] ?? null,
+    ...(document.unavailable === true ? { unavailable: true } : {}),
+  };
+}
+
+/**
+ * Canonical JSON (sorted keys) used for the deterministic decision id. The id
+ * binds the request, the checks and the decision; it is not a trust token.
+ */
+function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalize).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(",")}}`;
+}
+
+function decisionIdFor(
+  request: DelegationRequest,
+  checks: readonly EvidenceCheck[],
+  decision: Decision,
+  evaluatedAt: string,
+): string {
+  const digest = createHash("sha256")
+    .update(canonicalize({ checks, decision, evaluatedAt, request }))
+    .digest("hex");
+  return `decision:sha256:${digest.slice(0, 16)}`;
+}
+
+function reproducibilityMetadata(): DelegationDecision["reproducibility"] {
+  return {
+    gatewaySource: "trust-aware-agent-gateway (this checkout; pinned at submission)",
+    cbSource: "contract-builder (pinned SHA at build-window start; see docs/spike-cb-adapter.md)",
+    uiaSource: "uia ffe2e91 rev 0.3.3 (pinned at submission; see docs/spike-uia-adapter.md)",
+    wellknownSource: "wellknown-fixture (no network in this MVP)",
+    trustedAssessor: TRUSTED_ASSESSOR,
+    gatewayDomain: GATEWAY_DOMAIN,
+    note: "Trust in the demo assessor is a local demo anchor, not a protocol or global trust decision.",
+  };
+}
+
+function needsReviewResolution(
+  request: DelegationRequest,
+  errors: readonly string[],
+  evaluatedAt: string,
+): DelegationDecision {
+  return {
+    decision: "needs_review",
+    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt),
+    evaluatedAt,
+    taskRef: request.taskRef,
+    targetRef: request.targetRef,
+    policyProfile: "unresolved",
+    policyRevision: "unresolved",
+    checks: [],
+    policy: null,
+    resolutionErrors: errors,
+    reasons: ["Local reference resolution failed; the delegation cannot be evaluated safely.", ...errors],
+    limitations: ["Registry lookups are local and fail closed on unknown references."],
+    reproducibility: reproducibilityMetadata(),
+  };
+}
+
+/**
+ * Evaluates one delegation request end-to-end. No target agent is invoked and
+ * no authority is issued: the result is an explainable local decision.
+ */
+export async function evaluateDelegation(
+  request: DelegationRequest,
+  config: OrchestratorConfig = {},
+): Promise<DelegationDecision> {
+  const evaluatedAt = new Date(config.now ?? Date.now()).toISOString();
+  const errors: string[] = [];
+
+  let task;
+  let target;
+  let policyProfile;
+  try {
+    task = resolveTaskRef(request.taskRef);
+    target = resolveTargetRef(request.targetRef);
+    policyProfile = resolvePolicyProfile(request.policyProfile);
+  } catch (error) {
+    if (error instanceof RegistryResolutionError) {
+      return needsReviewResolution(request, [error.message], evaluatedAt);
+    }
+    return needsReviewResolution(
+      request,
+      [error instanceof Error ? error.message : String(error)],
+      evaluatedAt,
+    );
+  }
+
+  void policyProfile; // demo.strict v0 is the only registered profile; checked above.
+
+  const checks: EvidenceCheck[] = [];
+
+  // R1: real Contract Builder evaluation on a controlled temp workspace.
+  checks.push(
+    await runContractCheck(
+      {
+        contractFixturePath: task.contractFixturePath,
+        repoRoot: REPO_ROOT,
+        invocations: [...request.invocations],
+      },
+      {
+        cbRepoRoot:
+          config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "",
+      },
+    ),
+  );
+
+  // R2/R3: real UIA identity + provenance proof from the target evidence fixture.
+  const evidence = JSON.parse(readFileSync(path.resolve(REPO_ROOT, target.evidenceFixturePath), "utf8")) as {
+    binding: { participantId: string; identityVersionId: string };
+    originVersionId: string;
+    descriptors: unknown[];
+    assessments: unknown[];
+  };
+  const uiaRoot =
+    config.uiaRoot ?? (await import("./adapters/uiaAdapter.js")).defaultUiaRoot(REPO_ROOT) ?? undefined;
+  const uiaOutcome = await evaluateUiaProof(
+    {
+      binding: target
+        ? { participantId: target.participantId, identityVersionId: target.identityVersionId }
+        : evidence.binding,
+      originVersionId: evidence.originVersionId,
+      descriptors: evidence.descriptors,
+      assessments: evidence.assessments,
+    },
+    REPO_ROOT,
+    uiaRoot === undefined ? {} : { uiaRoot },
+  );
+  checks.push(uiaOutcome.identity, uiaOutcome.provenance);
+
+  // R4 (optional): fixture-backed Wellknown discovery/observation context.
+  if (request.includeWellknownObservation === true) {
+    const wellknownInput: WellknownEvaluationInput = {
+      requested: true,
+      ...(target?.wellknownHandle === undefined ? {} : { handle: target.wellknownHandle }),
+      source: loadWellknownSource(config),
+      evaluatedAt: config.now ?? Date.now(),
+    };
+    checks.push(evaluateWellknownObservation(wellknownInput));
+  } else {
+    checks.push(
+      evaluateWellknownObservation({
+        requested: false,
+        source: loadWellknownSource(config),
+        evaluatedAt: config.now ?? Date.now(),
+      }),
+    );
+  }
+
+  const policy = evaluatePolicy(checks);
+  return {
+    decision: policy.decision,
+    decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt),
+    evaluatedAt,
+    taskRef: request.taskRef,
+    targetRef: request.targetRef,
+    policyProfile: policy.profile,
+    policyRevision: policy.policyRevision,
+    checks,
+    policy,
+    resolutionErrors: [],
+    reasons: [...policy.reasons],
+    limitations: [...policy.limitations],
+    reproducibility: reproducibilityMetadata(),
+  };
+}
+
+export { REPO_ROOT as ORCHESTRATOR_REPO_ROOT };
