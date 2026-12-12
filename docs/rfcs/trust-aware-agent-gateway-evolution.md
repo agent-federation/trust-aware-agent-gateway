@@ -1,0 +1,397 @@
+# Trust-aware Agent Gateway v1 RFC
+
+**Status:** PROPOSED
+**Ratification:** PENDING
+**Implementation authorization:** NONE
+
+**Issue:** [agent-federation/trust-aware-agent-gateway#29](https://github.com/agent-federation/trust-aware-agent-gateway/issues/29)
+**Maintainer decisions:** MDR-1 (Issue #29, comment 7657562884)
+**Evidence-semantics ownership:** Issue #49
+**Upstream baselines (as reviewed):** UIA `ffe2e91c033100c84ecf6414ab180a45b32ed058` (UIA-CORE-001 Rev 0.3.3), Contract Builder/PAP `feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33`. `docs/pins.json` is authoritative.
+
+> This document is the reduced v1 scope. It supersedes earlier RFC text **for v1 scope only**. Shared-ledger, ownership, migration and recovery material remains in the Issue #29 comment history as a deferred profile; it is not withdrawn as research and not authorized as implementation.
+
+## 1. Summary
+
+The gateway evaluates a proposed agent-to-agent delegation against native evidence from Contract Builder (CB), UIA and optional observation sources, applies a local trust policy and policy profile, and returns `accepted | rejected | needs_review` with source-labelled evidence.
+
+Central invariant: **evidence may be portable; trust and policy decisions are local.** An accepted preflight result is a historical policy outcome, not an execution authorization and not a trust assertion another domain must inherit.
+
+## 2. Motivation
+
+Delegation boundaries are underspecified. A delegating agent or operator needs two separate answers:
+
+1. whether the proposed interaction data is consistent with the declared task contract;
+2. what identity/provenance evidence exists about the target and whether it suffices under local policy.
+
+These answers must not collapse into one trust score or an implicit authorization.
+
+## 3. Scope and non-goals
+
+### 3.1 In scope
+
+- CB contract consistency for a declared task-contract project and invocation document.
+- UIA identity-version binding, lineage construction and required continuity proof under an explicit local policy.
+- Optional Wellknown discovery/observation context, supplementary only.
+- A pure local policy producing one of three outcomes.
+- An immutable local DecisionRecord and a local append-only decision log.
+- An MCP surface for one evaluation tool; discovery remains a separate read-only tool.
+
+### 3.2 Out of scope
+
+- shared mutable ledger, retirement slots, ownership transfer, fencing, decommission, provider migration;
+- recovery after archive loss or storage rollback;
+- cross-authority ordering;
+- global trust registry, universal trust score, global PKI;
+- credential or capability issuance;
+- target-agent invocation, remote execution or execution enforcement;
+- universal evidence semantics (UIA CORE-004 owns that when it lands).
+
+No guarantee may depend on an out-of-scope component. Excluding infrastructure from the threat model does not preserve a guarantee that relies on it.
+
+## 4. Terminology
+
+- **Evidence:** information presented for evaluation. Transport does not imply acceptance.
+- **Claim:** a proposition made by an identified source. A claim is not true because it is present or signed.
+- **Source/provenance:** where evidence came from, how it was produced, which transformations and attestations apply.
+- **Integrity verification:** mechanical checks of bytes/digests, signatures, structure, canonical form and declared source relationships, with stated coverage and limitations.
+- **Trust assessment:** a decision by an evaluating domain under its own trust policy, using available evidence and verification results.
+- **Authorization decision:** a separate decision whether an action is permitted in a domain and scope. Assessment is an input, not authorization.
+- **Execution result:** the outcome of an authorized operation; distinct from evidence, assessment and authorization.
+
+Never infer one property from another: a digest is not data; a retrieved object is not authentic; a trusted issuer is not a verified claim; an assessment is not authorization.
+
+## 5. Trust and threat model
+
+### 5.1 In scope
+
+- A faulty or malicious evidence presenter.
+- Evidence that is stale, replayed, substituted, truncated or modified in transit.
+- An incorrect local trust configuration.
+- An adapter that misreports a native status.
+
+### 5.2 Out of scope
+
+Compromise of a relying domain's trusted key, a malicious anchor or storage provider, global coordination across independent domains, archive-loss recovery, live shared-ledger migration. These require explicit infrastructure guarantees and a separate design.
+
+### 5.3 Required behavior
+
+The relying domain verifies presented evidence and applies its own policy. Unknown issuer or profile cannot yield a positive result.
+
+- A **demonstrable violation** (for example a malformed required record, a failed integrity check, or a proven binding mismatch) may be `rejected` when the policy profile says so.
+- **Missing, unverifiable, stale or unavailable** required evidence yields `needs_review`, never `accepted`.
+- A document that fails integrity verification is a demonstrable violation of authenticity/integrity; whether that maps to `rejected` or `needs_review` is an explicit policy rule, not an accident of wording.
+
+## 6. Architecture
+
+```text
+MCP client
+  -> evaluate_delegation (gateway)
+       -> local registries (task/target/policy)
+       -> CB adapter (CLI JSON boundary, temp workspace, --no-write)
+       -> UIA adapter (in-process exported library)
+       -> optional Wellknown observation adapter
+       -> pure local policy
+       -> DecisionRecord
+       -> local decision log (append-only)
+  -> discover_agents (separate read-only discovery; never selects a target)
+```
+
+The gateway never invokes the target agent and never issues authority. There is no shared or distributed audit ledger in v1; the local decision log is the durable form of the decision record.
+
+## 7. Normative contracts
+
+### 7.1 EvaluationRequest (MCP input)
+
+- `task_ref`: local task-contract registry ID.
+- `target_ref`: local target registry ID.
+- `invocations[]`: bounded structured invocation entities (`id`, `payload_kind`, `relations.target_task`), validated by the declared task profile.
+- `policy_profile`: local policy profile ID.
+- `include_wellknown_observation?`: boolean.
+
+References are exact local registry keys. No arbitrary path, URL, shell command or caller-supplied policy document.
+
+Client retry semantics (normative for the API documentation): `evaluate_delegation` is **at-least-once** for clients. A retry after a timeout or lost response is a **new evaluation** with a new `operation_id`. Exactly-once recovery applies only to persisted gateway operations. Matching `decision_fingerprint` values remain distinct events. Neither event grants authority or triggers execution.
+
+### 7.2 Evidence input and EvidenceRef
+
+The gateway accepts native evidence documents and preserves them verbatim for evaluation. `EvidenceRef` is a **transport-only envelope**; it assigns no meaning to the evidence and does not compete with UIA CORE-004:
+
+```text
+EvidenceRef = {
+  evidence_type,   // native type label chosen by the adapter, e.g. "uia.continuity-assessment"
+  version,         // native specification revision, copied from the document/adapter
+  source,          // adapter/source label, e.g. "uia-refimpl"
+  digest,          // exact bytes, urn:hash:sha256:<hex>
+  issuer?,         // copied self-declared domain; not authenticated
+  native_id?,      // the document's own identifier, copied verbatim
+  temporal_claims? // copied verbatim native timestamps and their names
+}
+```
+
+- The adapter assigns `evidence_type`, `version` and `source`; they are labels, not normative semantics.
+- `digest` identifies exact bytes. `issuer` is self-declared until authenticated by local trust policy.
+- `native_id` and `temporal_claims` are copied from the native document, never reinterpreted.
+- v1 does **not** depend on UIA CORE-004. If CORE-004 later defines a universal evidence model, this envelope may be migrated to it by a separate decision; until then, native semantics remain upstream-owned.
+
+### 7.3 TrustPolicy (local configuration)
+
+```text
+trust_policy = {
+  schema, id, revision,
+  issuers: [{ domain, keys[], evidence_types[], claim_types[],
+              scope, not_before, not_after, basis, revocation_refs[] }],
+  default: "deny",
+  conflict: { default: "needs_review" }
+}
+```
+
+- `default: "deny"` is an authorization input, not a decision outcome: an issuer not listed is not trusted, which normally leads to `UNKNOWN`/`needs_review`, not to a positive result.
+- `keys[]` are local trust anchors (key id, algorithm, public key). Key validity and revocation are evaluated as evidence at the applicable time.
+- `claim_types[]` and `evidence_types[]` scope what the issuer may speak to. Trusting an issuer for identity does not trust its assessments.
+- `conflict.default` applies only if the policy profile does not set its own conflict rule; the profile takes precedence.
+
+The trust policy is local, versioned and hashed into the DecisionRecord. It is never exchanged as evidence.
+
+### 7.4 PolicyProfile (local configuration)
+
+```text
+policy_profile = {
+  schema, id, revision,
+  rules: [{ id, evidence, requirement, predicate,
+            on_failed, on_missing, waivable }],
+  decision: { outcomes, precedence, unknown },
+  freshness: { per_evidence_type: { max_age, age_basis, on_missing,
+                                    on_stale, on_unavailable } },
+  conflict: { default, per_claim },
+  allow_operator_acceptance: false
+}
+```
+
+- `requirement`: `required` or `optional`.
+- `predicate` uses a **closed v1 vocabulary**: `status_ok`, `status_failed`, `status_in [..]`, `authenticated_by_trusted_issuer`, `claim_verified`, `fresh_within`, `no_conflict`. An unknown predicate invalidates the profile; it is never silently ignored.
+- `on_failed`, `on_missing`: one of `accepted | rejected | needs_review`.
+- `decision.outcomes` is exactly `[accepted, rejected, needs_review]`; `precedence` orders them (default `[rejected, needs_review, accepted]`); `unknown` defaults to `needs_review`.
+- `waivable` has no effect while `allow_operator_acceptance` is false (v1).
+- `conflict` in the profile overrides `trust_policy.conflict`.
+- Extended predicates and rule composition beyond this vocabulary are an **OPEN QUESTION** requiring a later profile revision.
+
+Profiles are data. The selected profile governs evaluation, is recorded by digest, and has no silent fallback.
+
+### 7.5 DecisionRecord v1
+
+A local, versioned audit/replay contract, not a federation envelope:
+
+```text
+DecisionRecord = {
+  schema, decision_fingerprint, evaluation_event_id,
+  request: { task_ref, target_ref, invocation_digest,
+             policy_profile: { id, revision, digest } },
+  evidence: [{ evidence_type, digest, source_revision, issuer?, native_id? }],
+  inputs_manifest_digest,
+  trust_policy_digest, review_snapshot_digest?,
+  temporal: { evaluation_time, clock_basis,
+              per_item_claims_used, freshness_policy_digest,
+              revocation_as_of[] },
+  evaluator: { id, version, implementation_digest,
+               cb_revision, uia_revision, runtime_version },
+  outcome, rule_outcomes: [{ rule, status, basis, reason_code }],
+  reasons, limitations, conflicts,
+  commit_status,
+  supersedes?,
+  authorization: { is_authorization: false, note }
+}
+```
+
+- `decision_fingerprint` is the semantic identity of the decision, with an exact preimage:
+
+```text
+decision_fingerprint =
+  H(DS("tagw.decision-fingerprint.v1") || JCS({
+    schema,
+    request_digest,
+    evidence_digests: [sorted urn:hash:sha256 values],
+    inputs_manifest_digest,
+    trust_policy_digest,
+    review_snapshot_digest,        // null when absent
+    temporal_inputs_digest,        // evaluation_time, clock_basis, revocation_as_of
+    policy_profile_digest,
+    outcome,
+    rule_outcome_digests: [sorted by rule id]
+  }))
+```
+
+- `evaluation_event_id` identifies one occurrence:
+
+```text
+evaluation_event_id =
+  H(DS("tagw.evaluation-event.v1") || JCS({
+    decision_fingerprint, event_time, evaluator_instance_id, nonce
+  }))
+```
+
+- `decision_fingerprint` excludes evaluator build identity and wall-clock event time. `evaluation_event_id` includes them.
+- `decision_fingerprint` is **not** the current implementation's `decisionId`, which hashes request + checks + decision + `evaluatedAt` and is truncated. Whether `decisionId` is replaced or kept as a separate display identifier is an implementation decision; the RFC requires the fingerprint above.
+- Both use full cryptographic digests, RFC 8785 JCS and domain separation.
+
+### 7.6 Local decision log
+
+The local decision log is required. It provides consistent replay and detection of accidental corruption within the local account boundary. It is **not tamper-evidence** against a principal with write access: the chain is unanchored and can be recomputed. It is not rollback resistance against the host administrator, and it is not the OQ-33 archive.
+
+```text
+decision_log_record = {
+  schema, seq, prev_digest,
+  operation_id,
+  decision_fingerprint, evaluation_event_id,
+  evaluation_time, clock_basis, outcome, commit_status,
+  decision_record_digest, replay_inputs_manifest_digest,
+  recorded_at, record_digest
+}
+record_digest = H(DS("tagw.decision-log-record.v1") ||
+                  JCS(body_including_prev_digest))
+```
+
+**Commit ordering (the log append is the commit point).**
+
+1. Write every replay-input object to the content-addressed store; `fsync` each file and its directory.
+2. Read back and verify each object's digest and length.
+3. Write the canonical DecisionRecord; `fsync`; read back and verify.
+4. Append the log entry referencing `decision_record_digest` and `replay_inputs_manifest_digest`; `fsync` the log and its directory.
+5. Return the receipt with `commit_status = committed`.
+
+A committed entry never references an object that was not durable and verified first. A crash before step 4 may leave orphan objects; GC reclaims an orphan only after proving no committed entry references its digest. A crash after step 4 leaves a committed entry, and recovery reconstructs the receipt. A torn tail is uncommitted and truncated only if never acknowledged.
+
+**Commit status is not a policy outcome.** `commit_status = committed | uncommitted | indeterminate` is separate from the decision. An append failure after evaluation does not alter `checks`, policy inputs, outcome semantics, `decision_fingerprint` (or the legacy `decisionId`) or audit decision fields; it is reported through `commit_status`, `warnings` and stderr. An uncommitted result is not authoritative and must not be represented as a completed decision. Pre-evaluation log unavailability is different: a required temporal input is unavailable, and the legitimate policy result is `UNKNOWN` -> `needs_review`.
+
+**Operation identity and retries.** `operation_id` is created once and durably recorded in an `operation_record` (`prepared | appended | committed | indeterminate`) before the first append; it is never regenerated after restart, timeout or lost response. Under the single-writer lock, an existing `operation_id` with the same binding returns the committed result, and a different binding is a conflict. Client resubmission after a lost response is a new evaluation with a new `operation_id` (v1 has no client-supplied retry handle); internal recovery is the only exactly-once path.
+
+**Replay inputs.** The full DecisionRecord and every input needed to replay it (canonical request, native evidence documents, policy/trust/review snapshots, decision-input manifest, clock/revocation as-of records) are retained in the content-addressed store. A digest without retrievable bytes is not replay. Missing or mismatched inputs yield `unverified_historical_record`.
+
+**Retention and high-water.** The authoritative temporal high-water is `max(evaluation_time)` over committed log records whose `clock_basis` is healthy and whose time was inside the admissible bound. Records with an unhealthy or bound-violating clock remain committed and auditable but carry `clock_trusted: false` and do not advance the high-water. A prefix may be deleted only after appending and `fsync`ing a `compaction_genesis` record that preserves `max_evaluation_time_of_deleted_prefix`; otherwise deletion is prohibited. A prefix missing without such a record makes the high-water `unavailable` -> `UNKNOWN` -> `needs_review`; the system never recomputes a lower value and treats it as valid. If a high-water is later shown to be poisoned by a clock fault, correction requires an explicit `clock_correction` record binding the affected records, the evidence, the old and new values and the authorizing principal; it is never silent. Deleted history is no longer replayable.
+
+## 8. Temporal semantics (F-37)
+
+Temporal semantics is a **ratification blocker**. Its limits are part of the contract.
+
+### 8.1 Definitions
+
+- `evaluation_time` (policy time): the trusted instant used by one evaluation, supplied by the declared clock contract and frozen in the record. Never caller-selected. Replay uses the recorded value and is labelled historical.
+- `clock_basis`: source, authority, precision, uncertainty interval `[t_lo, t_hi]`, health status and rollback detection.
+- Native temporal claims (`asserted_at`, `signed_at`, `observed_at`, `published_at`, `assessed_at`, `not_before`, `not_after`, `expires_at` when present) are claims, not facts.
+- `ingested_at`: local receipt time; never substitutes for native time.
+- `revocation_as_of`: per source `{source_id, as_of, head_digest, availability, verification_result}`.
+- `freshness_policy`: per evidence type `{max_age, age_basis, required_fields, on_missing, on_stale, on_unavailable}`.
+
+### 8.2 Three-valued verdict
+
+For each evidence item: `ALLOW | DENY | UNKNOWN`.
+
+- `ALLOW` only if every required temporal predicate holds under conservative interval arithmetic.
+- `DENY` only if a predicate is definitely false.
+- `UNKNOWN` otherwise (missing field, uncertain interval, unavailable source, disagreement).
+
+Conjunction: overall `ALLOW` iff all required items allow; `DENY` if any denies; otherwise `UNKNOWN`. `UNKNOWN` never maps to accepted. A temporal `DENY` is not positive evidence; policy decides whether it is `insufficient` (`needs_review`) or a demonstrable rejection.
+
+### 8.3 Conservative comparisons
+
+Native claim timestamps are treated as **exact asserted values** (`u_claim = 0`) unless the native document declares its own uncertainty. Local clock uncertainty `[t_lo, t_hi]` is always applied, and claim uncertainty is applied in the worst-case direction. The verdict is conditional on the presented claims being accurate: the RFC guarantees the comparison, not the truth of the claims.
+
+- `not_before <= t`: require `t_lo >= not_before + u_claim`.
+- `t < not_after`: require `t_hi + u_claim < not_after`.
+- age `t - observed_at <= max_age`: require `t_hi - (observed_at - u_claim) <= max_age`.
+- If the clock uncertainty is undeclared: no `ALLOW` for time-sensitive required evidence.
+
+### 8.4 Rules
+
+1. No caller-supplied time in the live API. Replay uses recorded time and snapshot, is labelled `historical`, and cannot authorize a live action.
+2. Missing native temporal field: `UNKNOWN` unless the freshness policy declares a conservative default; a default never makes required evidence positive.
+3. A future timestamp beyond declared uncertainty: `UNKNOWN`.
+4. Revocation source unavailable, stale beyond policy, or unverifiable: `UNKNOWN`; no positive decision.
+5. A revocation after `revocation_as_of` is a TOCTOU residual, not prevented. The record stores the as-of values and does not claim absence of later revocations.
+6. Clock rollback below the persistent high-water, forward jump beyond the admissible bound, or disagreement between declared time sources: `UNKNOWN`/fail closed. A record whose clock basis is unhealthy does not advance the high-water (Section 7.6).
+7. Two domains with different freshness policies may legitimately reach different verdicts; each records its policy digest.
+8. The DecisionRecord binds `evaluation_time`, `clock_basis`, per-item claims used, `freshness_policy_digest`, every `revocation_as_of` entry and the temporal verdicts.
+9. A decision has no `valid_until` and is not a bearer authorization. Any consumer needing a current answer re-evaluates.
+
+### 8.5 Clock and high-water assumptions (narrowed guarantee)
+
+- The host clock with a declared uncertainty is the only time source assumed. No external trusted time authority is assumed.
+- The persistent temporal high-water is derived from the committed decision log, over records whose clock basis was healthy and admissible (Section 7.6). A cache of it is a non-authoritative optimization: a cache read/write failure is an operational warning and does not alter the decision, `checks`, policy inputs, fingerprint or audit fields.
+- A failed read/verify of the log or of the clock is a required-input failure: `UNKNOWN` -> `needs_review`.
+- Rollback protection is best effort within the local account boundary. v1 does **not** protect against a host administrator or a compromised account that can rewrite local storage and set the clock. That principal is outside the threat model.
+- The process monotonic clock is used only for elapsed time within its lifetime; it is not evidence across restarts.
+
+### 8.6 Tests
+
+TM01–TM37 as recorded in the Issue #29 revision history (rev 2–7), including: missing field; expiry within uncertainty; future timestamp; clock rollback/forward jump; revocation source unavailable; post-as-of revocation residual; replay labelling; divergent domain policies; record binding; cache failure separated from input failure; log unavailability; torn tail; retention compaction; commit ordering; operation retry; client resubmission semantics.
+
+## 9. Decision semantics and failure behavior
+
+- `rejected`: a required rule is demonstrably violated.
+- `needs_review`: no violation, but a required condition cannot be established.
+- `accepted`: every required rule is satisfied by evidence appropriate to it.
+
+Identical duplicate checks collapse deterministically. Conflicting results for the same required check are an explicit conflict and fail closed (`needs_review` by default; a definitely verified hard violation may still dominate under the profile). First-wins is prohibited. Optional evidence never upgrades a decision.
+
+Tooling failure maps to `error`, never fabricated `failed`. Missing evidence is never positive evidence.
+
+## 10. Human review in v1
+
+Human review is **display/audit only** in v1 (MDR-1.4). Operator verdicts may be recorded and shown, but they are not positive decision evidence, do not satisfy required rules, and carry no anchor or lifecycle guarantee.
+
+Shipped behaviour must be stated precisely: the current repository contains a `demo.strict.local_acceptance` profile and a UIA adapter path in which an applicable active operator acceptance can raise the provenance rule from `insufficient` to `ok`. That behaviour is **outside the v1 baseline** and is not a v1 guarantee. Retaining, restricting or removing it is a separate code decision requiring explicit maintainer approval; until then it must be documented as demo-only and must not be treated as a ratified trust mechanism. Stored acceptance records are retained for audit but are not decision-bearing in v1.
+
+Any decision-bearing acceptance is a later, separately authorized profile with its own authentication, authorization, anchored lifecycle and threat model. The only open item in v1 is the exact local format for display-only verdicts, if they are recorded at all.
+
+## 11. Security considerations and non-authorization
+
+- `accepted` means only that the selected local policy accepted the evaluated evidence for the stated request/context. It is not a capability, credential, grant, invocation instruction or proof of runtime behavior.
+- Execution authorization belongs to the CORE-003 execution runtime and is not implemented here.
+- Signatures and digests establish integrity and, with a managed key and trust binding, origin of a statement. They do not establish truth, competence, honesty or authority.
+- Discovery metadata and Wellknown observations are untrusted context, never identity or trust.
+
+## 12. Conformance
+
+- Deterministic fixtures for accepted, rejected and needs_review outcomes.
+- An independent verifier (Experiment B) implementing this contract from text alone, reproducing DecisionRecord fingerprints for the fixture corpus.
+- Experiment A (two configurations of one implementation) is optional and demonstrates policy isolation only, not interoperability.
+- Unit tests, named test IDs and normative prose are not conformance evidence.
+
+## 13. Open questions
+
+- Exact freshness policy per evidence type.
+- TrustPolicy representation and key/identity binding.
+- Scope and retention of the independent verifier experiment.
+- Exact local format for display-only human verdicts.
+- Archive/provider decisions (OQ-33) remain outside v1; no recoverability is claimed.
+
+## 14. Acceptance criteria for ratification
+
+- [ ] F-37 temporal contract accepted.
+- [ ] Ownership boundaries per Issue #49 accepted.
+- [ ] No v1 text claims ledger, recovery or execution guarantees.
+- [ ] Every normative rule maps to a deterministic test.
+- [ ] Independent verifier scope agreed.
+- [ ] Implementation authorization remains a separate maintainer decision.
+
+## Appendix A — Upstream boundaries
+
+- UIA (CORE-001) owns identity/credentials/lineage/assessment/acceptance; CORE-004 owns generic evidence semantics.
+- CB/PAP owns declared-contract compilation, build identity, diagnostics and the PAP verification contract.
+- `p-e` coordinates vocabulary only; its single-authority semantics are not a distributed-fencing precedent.
+- The gateway owns local trust enforcement and this DecisionRecord; the execution runtime owns invocation and authority.
+
+## Appendix B — Deferred ledger profile
+
+The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38–F-54, and F-19's provider-dependent parts) remain valid for a possible later RFC; they are not v1 evidence. **F-37 is explicitly excluded from that deferral:** it remains a v1 ratification blocker and is specified in Section 8. F-36 retention policy is a policy statement only; recoverability remains open. All deferred material requires a separate RFC, threat model and maintainer authorization.
+
+## Appendix C — Revision history
+
+- v1 reduced outline: Issue #29 comment 7657643473.
+- Rev 2 (consistency with MDR-1): comment 7657725297.
+- Rev 3 (clock input versus cache side effect): comment 7657842188.
+- Rev 4 (local decision log, not shared ledger): comment 7657989914.
+- Rev 5 (append status, replay inputs): comment 7658100336.
+- Rev 6 (commit ordering, retry identity, retention high-water): comment 7658172040.
+- Rev 7 (retry scope is internal recovery only): comment 7658210626.
+- Documentation requirement (at-least-once client semantics): comment 7658238393.
