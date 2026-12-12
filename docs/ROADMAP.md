@@ -4,9 +4,9 @@ Post-MVP ideas, ordered by (hackathon value ÷ effort). Each keeps the frozen
 invariants: separate evidence domains, fail-closed decisions, no authority
 issuance, no target invocation.
 
-## Tier 1 — high value, small effort (good next steps)
+## Tier 1 — high value, small effort — **all shipped** (keep for history)
 
-### 1. `discover_agents` as a second MCP tool
+### 1. `discover_agents` as a second MCP tool — **implemented** (Issue #15, PR #32)
 Wellknown live search is already implemented (`wellknownLive.ts`); expose it as
 a read-only discovery tool returning ranked candidates **with evidence labels**
 (declared/derived/observed/record-control). Discovery stays strictly separate
@@ -14,26 +14,26 @@ from evaluation: candidates are context for a human, never selected as targets
 by the gateway. Small effort, big demo value ("the gateway can find agents but
 refuses to bless them").
 
-### 2. Agent Card submission / interop
+### 2. Agent Card submission / interop — **implemented** (Issue #16, PR #33)
 Wellknown publishes `agent-card.json` conventions. Publish our own agent card
 so other agents can discover the gateway itself — the gateway becomes a
 participant in the ecosystem it evaluates.
 
-### 3. Decision audit trail (gateway-local, CORE-002-flavored)
+### 3. Decision audit trail (gateway-local, CORE-002-flavored) — **implemented** (Issue #17, `src/audit.ts`)
 Append-only local ledger of decisions: `decisionId`, evidence references,
 policy revision, timestamps. Enables "why did the gateway decide differently
 yesterday?" and gives the Human+Tech track a concrete artifact: an operator
 can audit every decision without trusting the gateway's memory.
 
-### 4. Human review loop closure
+### 4. Human review loop closure — **implemented** (Issue #18, `src/reviews.ts`)
 `needs_review` → operator verdict → recorded as a **local acceptance record**
 (UIA `LocalAcceptanceRecord`, already exported by the pinned library) that
 subsequent evaluations consult as explicit, source-labelled evidence. This
 completes the Human+Tech story: human judgment enters the pipeline as first-
 class evidence, not as an invisible override.
 
-### 5. CI on GitHub Actions
-Currently checks run locally. One workflow: checkout + `bun install
+### 5. CI on GitHub Actions — **implemented** (Issue #19, PR #34, `.github/workflows/ci.yml`)
+Started as local checks; see the workflow for the as-built pipeline. One workflow: checkout + `bun install
 --frozen-lockfile` + `bun test` with CB/UIA cached at pinned SHAs. Makes the
 repo trustworthy to judges at a glance.
 
