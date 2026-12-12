@@ -1287,6 +1287,46 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     expect(text).toContain("upstream 401");
     expect(text).toContain("retry scheduled in 5s; workspace /tmp/x cleaned");
     expect(text).not.toContain("NTk0ZjJhZT");
+    // JSON-serialized headers: the credential value goes, sibling keys stay.
+    const jsonHeaders = exceptionDetail(
+      new Error(
+        'upstream 401; headers {"authorization": "Bearer sk-json-444", "x-trace-id": "trace-42", "accept": "text/html"}',
+      ),
+    );
+    const jsonLogged = JSON.stringify({ exception: jsonHeaders });
+    expect(jsonLogged).not.toContain("sk-json-444");
+    // Sibling headers stay readable, in the message itself and serialized.
+    expect(jsonHeaders.message).toContain('"x-trace-id": "trace-42"');
+    expect(jsonHeaders.message).toContain('"accept": "text/html"');
+    expect(jsonHeaders.message).toContain('"authorization": "[REDACTED]"');
+
+    const jsonBasic = exceptionDetail(
+      new Error('{"Authorization": "Basic dXNlcjpwYXNz", "x-request-id": "rid-9"}'),
+    );
+    const basicLogged = JSON.stringify({ exception: jsonBasic });
+    expect(basicLogged).not.toContain("dXNlcjpwYXNz");
+    expect(jsonBasic.message).toContain('"x-request-id": "rid-9"');
+    expect(jsonBasic.message).toContain('"Authorization": "[REDACTED]"');
+
+    // A JSON object holding several headers: every authorization is redacted,
+    // everything else survives; escaped quotes inside the value are consumed.
+    // A JSON object holding several headers: every authorization is redacted,
+    // everything else survives; escaped quotes inside the value are consumed.
+    const headerJson = JSON.stringify({
+      accept: "text/html",
+      Authorization: 'Digest username="ops-user", nonce="NTk0ZjJhZT", response="9f86d081"',
+      authorization: "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7/20261212/us-east-1, Signature=5f7b1a4c",
+    });
+    const jsonMulti = exceptionDetail(new Error(`upstream rejected; body ${String(headerJson)}`));
+    const multiMessage = String(jsonMulti.message);
+    const multiLogged = JSON.stringify({ exception: jsonMulti });
+    expect(multiLogged).not.toContain("ops-user");
+    expect(multiLogged).not.toContain("NTk0ZjJhZT");
+    expect(multiLogged).not.toContain("9f86d081");
+    expect(multiLogged).not.toContain("AKIAIOSFODNN7");
+    expect(multiLogged).not.toContain("5f7b1a4c");
+    expect(multiMessage).toContain("text/html");
+    expect((multiMessage.match(/\[REDACTED\]/g) ?? []).length).toBe(2);
     // API keys / tokens / passwords / secrets keep their existing behaviour.
     const mixed = exceptionDetail(new Error("api_key=abc123 token=tok-9 password=pw-7 secret=s-5"));
     expect(JSON.stringify(mixed)).toContain("api_key=[REDACTED]");

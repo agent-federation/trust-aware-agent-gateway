@@ -492,12 +492,20 @@ export function newRequestId(): string {
  * half a line. Standalone `Bearer <secret>` and the other labelled forms keep
  * their single-token behaviour.
  */
+/**
+ * JSON-serialized headers first: `"authorization": "…"` is redacted value-only,
+ * up to the value's closing quote — sibling keys in the same JSON object stay
+ * readable. Escaped quotes inside the value are consumed correctly.
+ */
+const JSON_AUTHORIZATION_PATTERN = /("authorization"\s*:\s*")(?:\\.|[^"\\\n])*"/gi;
+/** Plain-text header form: the whole rest of the line is the field's value. */
 const AUTHORIZATION_PATTERN = /(authorization\s*[:=][^\n]*)/gi;
 const CREDENTIAL_PATTERN =
   /(bearer\s+|api[-_]?key\s*[=:]\s*|token\s*[=:]\s*|secret\s*[=:]\s*|password\s*[=:]\s*)(\S+)/gi;
 
 function redact(text: string): string {
   return text
+    .replace(JSON_AUTHORIZATION_PATTERN, '$1[REDACTED]"')
     .replace(AUTHORIZATION_PATTERN, "authorization=[REDACTED]")
     .replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
 }
