@@ -107,12 +107,11 @@ ends in `DEMO PASS` if you touched the pipeline, policy, adapters or fixtures.
 
 - Submission pins are done (PR #41); issue #21 still needs the video and slides
   (deadline 2026-12-13 16:00 UTC).
-- Closed: #35 — the pinned-checkout scoping rule lives in ci.yml comments and in
-  "Pinned upstreams — gotchas" below.
-- Open PRs: #39 (issue 24, `demo.strict.local_acceptance`), #40 (issue 22,
-  assessor registry) — merge these before starting overlapping work.
-- Tier-2 backlog: #23 signed evidence bundles, #24/#22 (in PR), #38 structured
-  server logging with correlation IDs.
+- Closed: #35 (pinned-checkout scoping rule lives in ci.yml comments and in
+  "Pinned upstreams — gotchas" below), #38 (server-side structured logging with
+  correlation ids, PR #42), #22/#24 (assessor registry, local_acceptance
+  profile — PRs #40/#39).
+- Tier-2 backlog: #23 signed evidence bundles.
 - RFC #29 (Two-Domain Trust Federation) — discussion only, NOT AUTHORIZED.
 
 Check `gh issue list` / `gh pr list` before starting work; this list rots.
