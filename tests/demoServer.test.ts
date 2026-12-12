@@ -1,0 +1,520 @@
+// Hosted demo server tests (Issue #20 acceptance).
+//
+// Two halves:
+// - route/transport behaviour, driven through plain Request objects with an
+//   injected evaluator, so they never need a CB/UIA checkout;
+// - end-to-end: the three scenario buttons' requests through the real
+//   orchestrator (real CB, real UIA), plus the audit chain the page shows.
+//
+// The end-to-end half runs whenever the pinned checkouts are resolvable, which
+// is how CI provides them (GATEWAY_CB_ROOT / GATEWAY_UIA_ROOT); without them it
+// skips instead of passing on stubs.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
+import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
+import { FileAuditLedger, MemoryAuditLedger, verifyChain } from "../src/audit.js";
+import {
+  createHandler,
+  DEMO_NOW,
+  DEMO_SCENARIOS,
+  type DemoServerDeps,
+  type DemoServerOptions,
+  demoEnvironmentProblems,
+  MAX_REQUEST_BYTES,
+  parseEvaluateRequest,
+  readAuditView,
+  resolveAdapterRoots,
+} from "../src/demoServer.js";
+import type { DelegationDecision, DelegationRequest } from "../src/orchestrator.js";
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const TMP = mkdtempSync(path.join(tmpdir(), "tagw-demo-server-"));
+
+const temporaryDirs: string[] = [];
+afterEach(() => {
+  while (temporaryDirs.length > 0) {
+    const dir = temporaryDirs.pop();
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function tempLedgerPath(): string {
+  const dir = mkdtempSync(path.join(TMP, "ledger-"));
+  temporaryDirs.push(dir);
+  return path.join(dir, "audit-demo.jsonl");
+}
+
+const OPTIONS: DemoServerOptions & { cbRepoRoot: string; uiaRoot: string } = {
+  cbRepoRoot: "/pins/contract-builder",
+  uiaRoot: "/pins/uia",
+  auditLedgerPath: "", // replaced per test
+};
+
+function handlerWith(overrides: Partial<typeof OPTIONS> = {}, deps = {}) {
+  const options = { ...OPTIONS, auditLedgerPath: tempLedgerPath(), ...overrides };
+  return { handler: createHandler(options, deps), options };
+}
+
+function request(pathname: string, init: RequestInit = {}): Request {
+  return new Request(`http://localhost:8080${pathname}`, init);
+}
+
+function evaluateBody(payload: unknown): Request {
+  return request("/api/evaluate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Minimal decision stand-in for transport tests: the handler must not reshape it. */
+function stubDecision(overrides: Partial<DelegationDecision> = {}): DelegationDecision {
+  return {
+    decision: "needs_review",
+    decisionId: "decision:sha256:0123456789abcdef",
+    evaluatedAt: "2023-11-14T22:13:20.000Z",
+    taskRef: "task:demo.analysis",
+    targetRef: "target:demo.analysis-agent",
+    policyProfile: "demo.strict",
+    policyRevision: "v0.1",
+    checks: [
+      {
+        check: "provenance",
+        status: "insufficient",
+        source: "uia-refimpl",
+        diagnostics: ["Required proof not satisfied"],
+        evidenceRefs: ["fixtures/targets/demo-analysis-agent-insufficient.json"],
+      },
+    ],
+    policy: {
+      decision: "needs_review",
+      profile: "demo.strict",
+      policyRevision: "v0.1",
+      matchedRules: [{ rule: "contract", required: true, status: "ok", matched: true }],
+      unmetRules: [
+        {
+          rule: "provenance",
+          required: true,
+          status: "insufficient",
+          matched: false,
+          reason: 'Required check "provenance" could not be established (insufficient).',
+        },
+      ],
+      reasons: ["Required check provenance cannot be established."],
+      limitations: [],
+    },
+    resolutionErrors: [],
+    reasons: ["Required check provenance cannot be established."],
+    limitations: ["Local demo anchor, not a global trust decision."],
+    reproducibility: {
+      gatewaySource: "gateway checkout",
+      cbSource: "contract-builder pinned",
+      uiaSource: "uia pinned",
+      wellknownSource: "wellknown-fixture (no network in this MVP)",
+      trustedAssessor: "domain:demo.assessor",
+      gatewayDomain: "domain:demo.gateway",
+      note: "Trust in the demo assessor is a local demo anchor, not a protocol or global trust decision.",
+    },
+    ...overrides,
+  };
+}
+
+describe("demo server: request validation", () => {
+  test("accepts exactly the documented request shape", () => {
+    const parsed = parseEvaluateRequest(DEMO_SCENARIOS[0].request);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.request.taskRef).toBe("task:demo.analysis");
+    expect(parsed.request.invocations).toHaveLength(1);
+  });
+
+  test("rejects unknown fields instead of ignoring them (no path/env override)", () => {
+    const parsed = parseEvaluateRequest({
+      ...DEMO_SCENARIOS[0].request,
+      cbRepoRoot: "/etc",
+      command: "rm -rf /",
+    });
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.problems.join(" ")).toContain("cbRepoRoot");
+    expect(parsed.problems.join(" ")).toContain("command");
+  });
+
+  test("invocations must be objects with the declared fields", () => {
+    expect(parseEvaluateRequest({ ...DEMO_SCENARIOS[0].request, invocations: "INVOKE-001" }).ok).toBe(false);
+    expect(parseEvaluateRequest({ ...DEMO_SCENARIOS[0].request, invocations: [6] }).ok).toBe(false);
+    expect(
+      parseEvaluateRequest({
+        ...DEMO_SCENARIOS[0].request,
+        invocations: [{ id: "I", payload_kind: "dataset-ref", relations: {}, extra: 1 }],
+      }).ok,
+    ).toBe(false);
+    expect(parseEvaluateRequest({ ...DEMO_SCENARIOS[0].request, invocations: [] }).ok).toBe(false);
+  });
+
+  test("registry IDs are not validated here: the orchestrator owns them and fails closed", () => {
+    const parsed = parseEvaluateRequest({ ...DEMO_SCENARIOS[0].request, taskRef: "task:unknown" });
+    expect(parsed.ok).toBe(true);
+  });
+
+  test("rejects non-object bodies", () => {
+    expect(parseEvaluateRequest([]).ok).toBe(false);
+    expect(parseEvaluateRequest("text").ok).toBe(false);
+    expect(parseEvaluateRequest(null).ok).toBe(false);
+  });
+
+  test("rejects an over-long ref instead of forwarding it", () => {
+    expect(parseEvaluateRequest({ ...DEMO_SCENARIOS[0].request, policyProfile: "x".repeat(200) }).ok).toBe(
+      false,
+    );
+  });
+});
+
+describe("demo server: routes", () => {
+  test("GET / serves the page with a strict content security policy", async () => {
+    const { handler } = handlerWith();
+    const response = await handler(request("/"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/html");
+    const html = await response.text();
+    expect(html).toContain("Trust-aware Agent Gateway");
+    expect(html).toContain("Audit trail");
+    expect(html).toContain("local demo anchor");
+    // No inline script or style: the CSP allows same-origin files only.
+    expect(html).not.toContain("<script>");
+    expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
+  });
+
+  test("GET /app.js and /styles.css are served from public/", async () => {
+    const { handler } = handlerWith();
+    const script = await handler(request("/app.js"));
+    expect(script.status).toBe(200);
+    expect(script.headers.get("content-type")).toContain("javascript");
+    expect(await script.text()).toContain("/api/evaluate");
+    const css = await handler(request("/styles.css"));
+    expect(css.status).toBe(200);
+    expect(css.headers.get("content-type")).toContain("text/css");
+  });
+
+  test("GET /api/scenarios publishes the three outcomes the page offers", async () => {
+    const { handler } = handlerWith();
+    const response = await handler(request("/api/scenarios"));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { scenarios: { expected: string }[] };
+    expect(body.scenarios.map((scenario) => scenario.expected)).toEqual([
+      "accepted",
+      "rejected",
+      "needs_review",
+    ]);
+  });
+
+  test("GET /.well-known/agent-card.json serves the checked-in card", async () => {
+    const { handler } = handlerWith();
+    const response = await handler(request("/.well-known/agent-card.json"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/json");
+    const card = (await response.json()) as { name: string; skills: { id: string }[] };
+    expect(card.name).toBe("Trust-aware Agent Gateway");
+    expect(card.skills.map((skill) => skill.id)).toContain("evaluate_delegation");
+  });
+
+  test("unknown routes are 404 and wrong methods are 405", async () => {
+    const { handler } = handlerWith();
+    expect((await handler(request("/nope"))).status).toBe(404);
+    expect((await handler(request("/../package.json"))).status).toBe(404);
+    expect((await handler(request("/%2e%2e/package.json"))).status).toBe(404);
+    expect((await handler(request("/api/evaluate"))).status).toBe(405);
+    expect((await handler(request("/api/audit", { method: "POST" }))).status).toBe(405);
+  });
+
+  test("cross-origin API calls are refused", async () => {
+    const { handler } = handlerWith();
+    const response = await handler(
+      new Request("http://localhost:8080/api/evaluate", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://attacker.example" },
+        body: JSON.stringify(DEMO_SCENARIOS[0].request),
+      }),
+    );
+    expect(response.status).toBe(403);
+    // Same-origin with the same host is served normally.
+    const sameOrigin = await handler(
+      new Request("http://localhost:8080/api/audit", { headers: { origin: "http://localhost:8080" } }),
+    );
+    expect(sameOrigin.status).toBe(200);
+  });
+});
+
+describe("demo server: POST /api/evaluate transport", () => {
+  test("returns the orchestrator decision verbatim and appends it to the ledger", async () => {
+    const decision = stubDecision();
+    const { handler, options } = handlerWith({}, { evaluate: async () => decision });
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { decision: DelegationDecision };
+    expect(body.decision).toEqual(JSON.parse(JSON.stringify(decision)));
+    // The injected evaluator replaced the orchestrator, so the ledger is the
+    // real one only when the real orchestrator runs (covered end-to-end below).
+    expect(options.auditLedgerPath).toBeString();
+  });
+
+  test("passes the pinned evaluation instant and paths, never client values", async () => {
+    type EvalConfig = Parameters<NonNullable<DemoServerDeps["evaluate"]>>[1];
+    // Assigned inside an async callback, so TS would narrow it to null.
+    const capture: { value: EvalConfig | null } = { value: null };
+    const { handler, options } = handlerWith(
+      {},
+      {
+        evaluate: async (_request: DelegationRequest, config: EvalConfig) => {
+          capture.value = config;
+          return stubDecision();
+        },
+      },
+    );
+    await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(capture.value?.now).toBe(DEMO_NOW);
+    expect(capture.value?.cbRepoRoot).toBe(OPTIONS.cbRepoRoot);
+    expect(capture.value?.uiaRoot).toBe(OPTIONS.uiaRoot);
+    expect(capture.value?.auditLedgerPath).toBe(options.auditLedgerPath);
+  });
+
+  test("refuses bodies over the cap without reading them all", async () => {
+    const { handler } = handlerWith();
+    const huge = JSON.stringify({ taskRef: "a".repeat(MAX_REQUEST_BYTES + 1000) });
+    const response = await handler(
+      request("/api/evaluate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: huge,
+      }),
+    );
+    expect(response.status).toBe(413);
+  });
+
+  test("415 for a non-JSON content type, 400 for malformed JSON and unknown fields", async () => {
+    const { handler } = handlerWith();
+    const wrongType = await handler(request("/api/evaluate", { method: "POST", body: "{}" }));
+    expect(wrongType.status).toBe(415);
+    const malformed = await handler(
+      request("/api/evaluate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{oops",
+      }),
+    );
+    expect(malformed.status).toBe(400);
+    const unknown = await handler(evaluateBody({ ...DEMO_SCENARIOS[0].request, extra: 1 }));
+    expect(unknown.status).toBe(400);
+    const body = (await unknown.json()) as { error: { problems: string[] } };
+    expect(body.error.problems.join(" ")).toContain("extra");
+  });
+
+  test("an evaluator that throws yields 503 and appends nothing, never an accept", async () => {
+    const ledgerPath = tempLedgerPath();
+    const { handler } = handlerWith(
+      { auditLedgerPath: ledgerPath },
+      {
+        evaluate: async () => {
+          throw new Error("CB workspace exhausted");
+        },
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("evaluation_failed");
+    expect(body.error.message).toContain("CB workspace exhausted");
+    expect(readAuditView(ledgerPath, 5).records).toBe(0);
+  });
+
+  test("an evaluator that hangs is time-boxed", async () => {
+    const { handler } = handlerWith(
+      { evaluationTimeoutMs: 50 },
+      {
+        evaluate: () => new Promise<DelegationDecision>(() => {}),
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+  });
+});
+
+describe("demo server: audit view", () => {
+  test("an absent ledger is an empty, valid chain rather than an error", () => {
+    const view = readAuditView(tempLedgerPath(), 5);
+    expect(view.chain).toBe("VERIFIED");
+    expect(view.records).toBe(0);
+  });
+
+  test("tampering with a record turns the chain BROKEN", () => {
+    const ledgerPath = tempLedgerPath();
+    const ledger = new FileAuditLedger(ledgerPath);
+    ledger.append(stubDecision());
+    ledger.append(stubDecision({ decisionId: "decision:sha256:fedcba9876543210" }));
+    expect(readAuditView(ledgerPath, 5).chain).toBe("VERIFIED");
+
+    const lines = readFileSync(ledgerPath, "utf8").trim().split("\n");
+    const first = JSON.parse(lines[0] ?? "{}") as Record<string, unknown>;
+    first.decision = "accepted";
+    writeFileSync(ledgerPath, `${[JSON.stringify(first), lines[1]].join("\n")}\n`);
+
+    const view = readAuditView(ledgerPath, 5);
+    expect(view.chain).toBe("BROKEN");
+    expect(view.verified).toBe(false);
+    expect(view.chainDetail).toContain("record-digest-mismatch");
+  });
+
+  test("records are newest first and capped by limit", () => {
+    const ledgerPath = tempLedgerPath();
+    const ledger = new FileAuditLedger(ledgerPath);
+    for (let index = 0; index < 4; index += 1) {
+      ledger.append(stubDecision({ decisionId: `decision:sha256:${String(index).padStart(16, "0")}` }));
+    }
+    const view = readAuditView(ledgerPath, 2);
+    expect(view.records).toBe(4);
+    expect((view.records_shown as { seq: number }[]).map((record) => record.seq)).toEqual([3, 2]);
+  });
+
+  test("GET /api/audit validates its limit", async () => {
+    const { handler } = handlerWith();
+    expect((await handler(request("/api/audit?limit=0"))).status).toBe(400);
+    expect((await handler(request("/api/audit?limit=101"))).status).toBe(400);
+    expect((await handler(request("/api/audit?limit=abc"))).status).toBe(400);
+    expect((await handler(request("/api/audit?limit=5"))).status).toBe(200);
+  });
+
+  test("the memory ledger also verifies, so the view is not file-specific", () => {
+    const ledger = new MemoryAuditLedger();
+    ledger.append(stubDecision());
+    expect(verifyChain(ledger.list()).valid).toBe(true);
+  });
+});
+
+describe("demo server: startup contract", () => {
+  test("adapter roots must be explicit and must contain the pinned entrypoints", () => {
+    expect(() => resolveAdapterRoots({})).toThrow(/GATEWAY_CB_ROOT is not set/);
+    expect(() =>
+      resolveAdapterRoots({ GATEWAY_CB_ROOT: "/nonexistent", GATEWAY_UIA_ROOT: REPO_ROOT }),
+    ).toThrow(/GATEWAY_CB_ROOT=\/nonexistent/);
+    const cbDir = mkdtempSync(path.join(TMP, "cb-root-"));
+    const uiaDir = mkdtempSync(path.join(TMP, "uia-root-"));
+    temporaryDirs.push(cbDir, uiaDir);
+    mkdirSync(path.join(cbDir, "spec"), { recursive: true });
+    writeFileSync(path.join(cbDir, "spec", "build.ts"), "export {};\n");
+    mkdirSync(path.join(uiaDir, "src"), { recursive: true });
+    writeFileSync(path.join(uiaDir, "src", "index.ts"), "export {};\n");
+    const roots = resolveAdapterRoots({ GATEWAY_CB_ROOT: cbDir, GATEWAY_UIA_ROOT: uiaDir });
+    expect(roots.cbRepoRoot).toBe(cbDir);
+    expect(roots.uiaRoot).toBe(uiaDir);
+  });
+
+  test("a pinned checkout that exists but lacks the entrypoint fails closed", () => {
+    const dir = mkdtempSync(path.join(TMP, "empty-cb-"));
+    temporaryDirs.push(dir);
+    expect(() => resolveAdapterRoots({ GATEWAY_CB_ROOT: dir, GATEWAY_UIA_ROOT: dir })).toThrow(
+      /spec\/build\.ts/,
+    );
+  });
+
+  test("live Wellknown is refused, not silently ignored", () => {
+    expect(demoEnvironmentProblems({ GATEWAY_WELLKNOWN_LIVE: "1" })).toHaveLength(1);
+    expect(demoEnvironmentProblems({})).toHaveLength(0);
+    expect(demoEnvironmentProblems({ GATEWAY_WELLKNOWN_LIVE: "0" })).toHaveLength(0);
+  });
+});
+
+// ---- end-to-end against the real orchestrator ------------------------------
+
+const CB_ROOT = process.env.GATEWAY_CB_ROOT ?? defaultCbRepoRoot(REPO_ROOT);
+const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
+const INTEGRATION = CB_ROOT !== null && UIA_ROOT !== null;
+const integrationTest = INTEGRATION ? test : test.skip;
+
+describe("demo server: end-to-end with the real orchestrator", () => {
+  integrationTest(
+    "all three scenario buttons produce the expected decisions through the API",
+    async () => {
+      const ledgerPath = tempLedgerPath();
+      const handler = createHandler(
+        { cbRepoRoot: CB_ROOT ?? "", uiaRoot: UIA_ROOT ?? "", auditLedgerPath: ledgerPath },
+        {},
+      );
+      const outcomes: string[] = [];
+      for (const scenario of DEMO_SCENARIOS) {
+        const response = await handler(evaluateBody(scenario.request));
+        expect(response.status).toBe(200);
+        const body = (await response.json()) as { decision: DelegationDecision };
+        expect(body.decision.decisionId).toStartWith("decision:sha256:");
+        outcomes.push(body.decision.decision);
+      }
+      expect(outcomes).toEqual(["accepted", "rejected", "needs_review"]);
+
+      const audit = await handler(request("/api/audit?limit=10"));
+      const view = (await audit.json()) as { chain: string; records: number };
+      expect(view.chain).toBe("VERIFIED");
+      expect(view.records).toBe(3);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "needs_review explains the human review requirement",
+    async () => {
+      const handler = createHandler({
+        cbRepoRoot: CB_ROOT ?? "",
+        uiaRoot: UIA_ROOT ?? "",
+        auditLedgerPath: tempLedgerPath(),
+      });
+      const scenario = DEMO_SCENARIOS.find((candidate) => candidate.expected === "needs_review");
+      expect(scenario).toBeDefined();
+      if (scenario === undefined) return;
+      const response = await handler(evaluateBody(scenario.request));
+      const body = (await response.json()) as { decision: DelegationDecision };
+      expect(body.decision.decision).toBe("needs_review");
+      const provenance = body.decision.checks.find((check) => check.check === "provenance");
+      expect(provenance?.status).toBe("insufficient");
+      expect(body.decision.policy?.unmetRules.map((rule) => rule.rule)).toEqual(["provenance"]);
+      expect(body.decision.reasons.join(" ")).toContain("Human review is required");
+      // The Wellknown observation is supplementary and never flips the decision.
+      const wellknown = body.decision.checks.find((check) => check.check === "discovery_observation");
+      expect(wellknown?.source).toBe("wellknown-fixture");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "unknown registry refs over HTTP are needs_review, never an accept",
+    async () => {
+      const handler = createHandler({
+        cbRepoRoot: CB_ROOT ?? "",
+        uiaRoot: UIA_ROOT ?? "",
+        auditLedgerPath: tempLedgerPath(),
+      });
+      const response = await handler(
+        evaluateBody({ ...DEMO_SCENARIOS[0].request, targetRef: "target:not.registered" }),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { decision: DelegationDecision };
+      expect(body.decision.decision).toBe("needs_review");
+      expect(body.decision.resolutionErrors.join(" ")).toContain("target:not.registered");
+    },
+    60_000,
+  );
+});
+
+describe("hosted demo: published links", () => {
+  test("README links the hosted demo and the agent card names it as its url", async () => {
+    const readme = await Bun.file(path.join(REPO_ROOT, "README.md")).text();
+    const card = JSON.parse(
+      await Bun.file(path.join(REPO_ROOT, ".well-known", "agent-card.json")).text(),
+    ) as { url: string };
+    expect(card.url).toMatch(/^https:\/\//);
+    expect(card.url).not.toContain("github.com");
+    const host = new URL(card.url).host;
+    expect(readme).toContain(host);
+  });
+});

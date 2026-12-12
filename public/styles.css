@@ -1,0 +1,765 @@
+/* Hosted demo styles (Issue #20). Plain CSS, no external fonts or assets. */
+
+:root {
+  color-scheme: light;
+  --bg: #f7f7f5;
+  --surface: #ffffff;
+  --ink: #17181c;
+  --ink-soft: #4a4d57;
+  --ink-muted: #6d717d;
+  --line: #e2e2dd;
+  --line-strong: #c9c9c2;
+  --accepted: #16653a;
+  --accepted-bg: #e6f4ec;
+  --rejected: #8f1d1d;
+  --rejected-bg: #fbe9e9;
+  --review: #8a5200;
+  --review-bg: #fdf1dc;
+  --accent: #1f4b99;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --radius: 10px;
+  --shadow: 0 1px 2px rgb(23 24 28 / 6%), 0 8px 24px rgb(23 24 28 / 4%);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* `hidden` must win over the layout rules below: a display value on a class
+   (grid on .result, flex on .ledgerline) silently cancels the attribute. */
+[hidden] {
+  display: none !important;
+}
+
+html {
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--bg);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+  text-rendering: optimizeLegibility;
+}
+
+code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  background: #eeeceb;
+  border-radius: 4px;
+  padding: 0.05em 0.35em;
+}
+
+a {
+  color: var(--accent);
+}
+
+.wrap {
+  width: min(1120px, 100% - 2.5rem);
+  margin-inline: auto;
+}
+
+.skip {
+  position: absolute;
+  left: -9999px;
+}
+.skip:focus {
+  left: 1rem;
+  top: 1rem;
+  z-index: 10;
+  background: var(--surface);
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* ---- masthead ---------------------------------------------------------- */
+
+.masthead {
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  padding: 2.5rem 0 2rem;
+}
+
+.eyebrow {
+  margin: 0 0 0.35rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+h1 {
+  margin: 0 0 0.75rem;
+  font-size: clamp(1.7rem, 1.2rem + 2vw, 2.5rem);
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.lede {
+  margin: 0;
+  max-width: 78ch;
+  color: var(--ink-soft);
+  font-size: 1.03rem;
+}
+
+.ledgerline {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.5rem;
+  margin: 1.35rem 0 0;
+  padding: 0;
+  font-size: 0.9rem;
+  color: var(--ink-soft);
+}
+
+.ledgerline li {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accepted);
+}
+
+/* ---- sections ---------------------------------------------------------- */
+
+main {
+  padding: 2rem 0 3rem;
+  display: grid;
+  gap: 2rem;
+}
+
+h2 {
+  margin: 0 0 0.4rem;
+  font-size: 1.15rem;
+  letter-spacing: -0.01em;
+}
+
+h3 {
+  margin: 0 0 0.3rem;
+  font-size: 1rem;
+}
+
+h4 {
+  margin: 0.9rem 0 0.35rem;
+  font-size: 0.8rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.hint,
+.card-hint {
+  margin: 0 0 0.9rem;
+  color: var(--ink-muted);
+  font-size: 0.9rem;
+  max-width: 78ch;
+}
+
+.muted {
+  color: var(--ink-muted);
+  font-size: 0.88rem;
+}
+
+/* ---- scenario buttons -------------------------------------------------- */
+
+.buttons {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.75rem;
+}
+
+.scenario {
+  text-align: left;
+  cursor: pointer;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 0.9rem 1rem;
+  box-shadow: var(--shadow);
+  font: inherit;
+  color: inherit;
+  display: grid;
+  gap: 0.25rem;
+  border-left: 4px solid var(--line-strong);
+  transition: transform 120ms ease, border-color 120ms ease;
+}
+
+.scenario:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--ink-muted);
+}
+
+.scenario:disabled {
+  cursor: progress;
+  opacity: 0.65;
+}
+
+.scenario[data-expected="accepted"] {
+  border-left-color: var(--accepted);
+}
+.scenario[data-expected="rejected"] {
+  border-left-color: var(--rejected);
+}
+.scenario[data-expected="needs_review"] {
+  border-left-color: var(--review);
+}
+
+.scenario .t {
+  font-weight: 650;
+}
+
+.scenario .s {
+  font-size: 0.86rem;
+  color: var(--ink-muted);
+}
+
+.scenario .e {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.status {
+  min-height: 1.5rem;
+  margin: 0.9rem 0 0;
+  font-size: 0.9rem;
+  color: var(--ink-soft);
+}
+
+.status[data-kind="error"] {
+  color: var(--rejected);
+  font-weight: 600;
+}
+
+/* ---- verdict ----------------------------------------------------------- */
+
+.result {
+  display: grid;
+  gap: 1rem;
+}
+
+.verdict {
+  display: grid;
+  grid-template-columns: minmax(240px, 320px) 1fr;
+  gap: 1.5rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1.4rem 1.5rem;
+  box-shadow: var(--shadow);
+  border-top: 6px solid var(--line-strong);
+}
+
+.verdict[data-decision="accepted"] {
+  border-top-color: var(--accepted);
+}
+.verdict[data-decision="rejected"] {
+  border-top-color: var(--rejected);
+}
+.verdict[data-decision="needs_review"] {
+  border-top-color: var(--review);
+}
+
+.verdict-label {
+  margin: 0;
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.verdict-word {
+  margin: 0.15rem 0 0.35rem;
+  font-size: clamp(2rem, 1.4rem + 2.4vw, 3.1rem);
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+}
+
+.verdict[data-decision="accepted"] .verdict-word {
+  color: var(--accepted);
+}
+.verdict[data-decision="rejected"] .verdict-word {
+  color: var(--rejected);
+}
+.verdict[data-decision="needs_review"] .verdict-word {
+  color: var(--review);
+}
+
+.verdict-expected {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--ink-muted);
+}
+
+.human-box {
+  border: 1px solid var(--review);
+  background: var(--review-bg);
+  border-radius: 8px;
+  padding: 0.8rem 0.95rem;
+  margin-bottom: 0.8rem;
+}
+
+.human-box strong {
+  display: block;
+  margin-bottom: 0.2rem;
+  color: var(--review);
+}
+
+.human-box p {
+  margin: 0;
+}
+
+.reasons {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.reasons:empty::after {
+  content: "None.";
+  color: var(--ink-muted);
+  font-size: 0.88rem;
+  margin-left: -1.15rem;
+}
+
+.rulelist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.rulelist:empty::after {
+  content: "None.";
+  color: var(--ink-muted);
+  font-size: 0.88rem;
+}
+
+.rulelist li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+  flex-wrap: wrap;
+}
+
+.rulelist .rule {
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  background: #eeeceb;
+  border-radius: 4px;
+  padding: 0.05em 0.35em;
+}
+
+/* ---- cards & grid ------------------------------------------------------ */
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1rem;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1.1rem 1.2rem;
+  box-shadow: var(--shadow);
+  min-width: 0;
+}
+
+.card-wide {
+  grid-column: 1 / -1;
+}
+
+/* ---- tables ------------------------------------------------------------ */
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+  table-layout: fixed;
+}
+
+/* The checks table: narrow, predictable columns for the labels; the two
+   evidence columns take the rest, because that is the part people read. */
+table.checks:not(.audit-table) col.col-check {
+  width: 21%;
+}
+table.checks:not(.audit-table) col.col-status {
+  width: 13%;
+}
+table.checks:not(.audit-table) col.col-source {
+  width: 14%;
+}
+table.checks:not(.audit-table) col.col-refs {
+  width: 20%;
+}
+table.checks:not(.audit-table) col.col-diag {
+  width: 32%;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+th {
+  font-size: 0.74rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+td code {
+  word-break: break-word;
+}
+
+.checks td:first-child code {
+  display: inline-block;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.pill {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 0.74rem;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+
+.pill[data-status="ok"] {
+  color: var(--accepted);
+  background: var(--accepted-bg);
+}
+.pill[data-status="failed"] {
+  color: var(--rejected);
+  background: var(--rejected-bg);
+}
+.pill[data-status="insufficient"],
+.pill[data-status="unavailable"],
+.pill[data-status="unknown"],
+.pill[data-status="error"] {
+  color: var(--review);
+  background: var(--review-bg);
+}
+.pill[data-status="not_requested"] {
+  color: var(--ink-muted);
+  background: #f0efec;
+}
+
+.diag {
+  display: block;
+  color: var(--ink-soft);
+}
+
+.diag + .diag {
+  margin-top: 0.25rem;
+}
+
+.optional {
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+  margin-left: 0.35rem;
+}
+
+/* ---- key/value --------------------------------------------------------- */
+
+.kv {
+  display: grid;
+  grid-template-columns: minmax(160px, 220px) 1fr;
+  gap: 0.35rem 1rem;
+  margin: 0 0 0.9rem;
+  font-size: 0.88rem;
+}
+
+.kv dt {
+  color: var(--ink-muted);
+}
+
+.kv dd {
+  margin: 0;
+  word-break: break-word;
+}
+
+.decision-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding-top: 0.8rem;
+  border-top: 1px dashed var(--line-strong);
+  margin: 0 0 0.6rem;
+}
+
+.kv-key {
+  font-size: 0.74rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.trust-note {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--review);
+  background: var(--review-bg);
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+}
+
+button.copy,
+button.ghost {
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 0.2rem 0.6rem;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  color: var(--ink-soft);
+}
+
+button.copy:hover,
+button.ghost:hover {
+  border-color: var(--ink-muted);
+  color: var(--ink);
+}
+
+button.ghost {
+  margin-top: 0.9rem;
+}
+
+/* ---- audit ------------------------------------------------------------- */
+
+.audit {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1.2rem 1.3rem;
+  box-shadow: var(--shadow);
+}
+
+.audit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.4rem;
+}
+
+.chain {
+  font-family: var(--mono);
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 0.35rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  white-space: nowrap;
+}
+
+.chain[data-chain="VERIFIED"] {
+  color: var(--accepted);
+  background: var(--accepted-bg);
+  border-color: var(--accepted);
+}
+
+.chain[data-chain="BROKEN"] {
+  color: var(--rejected);
+  background: var(--rejected-bg);
+  border-color: var(--rejected);
+}
+
+.audit-table td {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  /* Identifiers wrap between tokens, never inside one: "needs_review" stays a
+     single word and each hex digest is one long token. */
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.audit-table td:nth-child(4),
+.audit-table td:nth-child(5),
+.audit-table td:nth-child(6) {
+  font-size: 0.74rem;
+}
+
+.audit-table td.decision-cell {
+  font-family: inherit;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+/* ---- boundary & footer ------------------------------------------------- */
+
+.boundary {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1.2rem 1.3rem;
+}
+
+.boundary ul {
+  margin: 0 0 0.8rem;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.92rem;
+  color: var(--ink-soft);
+}
+
+.foot {
+  padding: 0 0 2.5rem;
+  font-size: 0.86rem;
+  color: var(--ink-muted);
+}
+
+.foot p {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  .verdict {
+    grid-template-columns: 1fr;
+  }
+  .kv {
+    grid-template-columns: 1fr;
+  }
+  .kv dt {
+    margin-top: 0.4rem;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scenario {
+    transition: none;
+  }
+  .scenario:hover:not(:disabled) {
+    transform: none;
+  }
+}
+.flash {
+  animation: flash 900ms ease-out 1;
+}
+
+@keyframes flash {
+  from {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+  to {
+    outline: 2px solid transparent;
+    outline-offset: 3px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flash {
+    animation: none;
+  }
+}
+
+.placeholder {
+  background: var(--surface);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  padding: 1rem 1.2rem;
+}
+
+.placeholder-line {
+  margin: 0;
+  font-size: 1rem;
+  color: var(--ink-soft);
+}
+
+/* The audit table: six narrow columns, the digest and decision id take the rest. */
+table.audit-table col.col-seq {
+  width: 5%;
+}
+table.audit-table col.col-recorded {
+  width: 14%;
+}
+table.audit-table col.col-decision {
+  width: 13%;
+}
+table.audit-table col.col-target {
+  width: 16%;
+}
+table.audit-table col.col-decision-id {
+  width: 25%;
+}
+table.audit-table col.col-digest {
+  width: 27%;
+}
+
+/* A 40-hex digest does not fit a narrow column: it is shown truncated with the
+   full value in the title attribute, and wraps instead of shoving its
+   neighbours. */
+.audit-table th {
+  white-space: normal;
+}
+.audit-table td:nth-child(4),
+.audit-table td:nth-child(5),
+.audit-table td:nth-child(6) {
+  font-size: 0.74rem;
+}
+
+/* Identifiers wrap between records, never inside a word: "needs_review" must
+   stay one token, the hex digests are one long token each. */
+.audit-table td {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.audit-table td.decision-cell {
+  white-space: nowrap;
+}
