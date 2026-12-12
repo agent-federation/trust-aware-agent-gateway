@@ -49,7 +49,7 @@ describe('agent-card.json', () => {
 
   test('descriptions preserve the frozen boundary wording', () => {
     const evaluate = card.skills.find((skill) => skill.id === 'evaluate_delegation');
-    expect(evaluate?.description).toContain('no authority is issued');
+    expect(evaluate?.description).toContain('No authority is issued');
     expect(evaluate?.description).toContain('needs_review is a meaningful outcome');
     expect(evaluate?.description).toContain('never substitute for identity or provenance');
     const discover = card.skills.find((skill) => skill.id === 'discover_agents');
