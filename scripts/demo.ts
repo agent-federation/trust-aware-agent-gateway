@@ -7,6 +7,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { FileAuditLedger, verifyChain } from '../src/audit.js';
+import { formatConformance } from '../src/conformance.js';
 import { evaluateDelegation, type DelegationDecision } from '../src/orchestrator.js';
 
 // The Wellknown fixture bundle is pinned to one observation instant; the demo
@@ -27,6 +28,20 @@ const VALID_INVOCATIONS = [
 const INVALID_INVOCATIONS = [
   { id: 'INVOKE-001', payload_kind: 'audio-blob', relations: { target_task: 'TASK-ANALYSIS' } },
 ];
+
+/**
+ * Issue #25: a rejected contract is explained in CB's own terms — which rule
+ * newly fails against the task's reference example, where, and what to change.
+ */
+function conformanceText(result: DelegationDecision): string {
+  if (result.conformance === undefined) {
+    return 'conformance: not reported (the contract check did not fail, or no reference is known)';
+  }
+  if (result.conformance.outcome === 'unavailable') {
+    return `conformance: unavailable — ${result.conformance.reason}`;
+  }
+  return formatConformance(result.conformance);
+}
 
 function summarize(result: DelegationDecision): Record<string, unknown> {
   return {
@@ -70,9 +85,11 @@ async function main(): Promise<void> {
       invocations: INVALID_INVOCATIONS,
       policyProfile: 'demo.strict',
     },
-    { now: DEMO_NOW, auditLedgerPath: auditPath },
+    { now: DEMO_NOW, auditLedgerPath: auditPath, explainConformance: true },
   );
-  console.log(JSON.stringify(summarize(rejected), null, 2), '\n');
+  console.log(JSON.stringify(summarize(rejected), null, 2));
+  console.log('\nWhy the contract was rejected (CB conformance diff vs the reference invocation):');
+  console.log(conformanceText(rejected), '\n');
 
   console.log('Scenario 3: insufficient evidence (expected: needs_review)');
   const needsReview = await evaluateDelegation(

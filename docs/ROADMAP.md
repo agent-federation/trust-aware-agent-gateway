@@ -56,10 +56,14 @@ Full UIA §9 Local Acceptance semantics (accepting domain, context scope,
 grounding assessments, temporal basis, lifecycle + applicability policies) as
 an optional stricter profile, exactly as scoped in Issue #5 decision 5.
 
-### 9. Contract-conformance diffing
+### 9. Contract-conformance diffing — implemented (Issue #25)
 Two CB builds (proposed invocation vs reference example) → explain **what
 changed** in conformance terms (which profile rules newly fail). Turns
 `rejected` from a verdict into actionable diagnostics for the delegating agent.
+As built: `src/conformance.ts` (`diffConformance` pure, `explainConformance`
+two `--no-write` runs), attached to `evaluate_delegation` as an optional
+`conformance` field via `explain_conformance: true`. Deliberately not included:
+auto-fix, and a separate MCP tool.
 
 ## Tier 3 — bigger swings (post-hackathon)
 

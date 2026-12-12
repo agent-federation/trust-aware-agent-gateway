@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { makeCheck } from "../evidence.js";
 import type { EvidenceCheck } from "../types.js";
+import { type CbDiagnosticEntry, diagnosticMessage, parseDiagnostic } from "./cbDiagnostics.js";
 
 export const CB_SOURCE = "contract-builder-cli";
 /** Frozen: evaluation runs with --no-write; --check is reserved for artifact comparison. */
@@ -37,6 +38,14 @@ export interface CbAdapterConfig {
   readonly run?: (command: CbRunCommand) => Promise<CbRunOutput>;
   /** Additional CLI arguments appended verbatim (e.g. to force a usage error in tests). */
   readonly extraArgs?: readonly string[];
+  /**
+   * Injectable workspace factory for tests (a cleanup failure is otherwise
+   * impossible to trigger deterministically without breaking the temp dir).
+   */
+  readonly materialize?: (request: ContractCheckRequest) => Promise<{
+    readonly workspaceDir: string;
+    readonly cleanup: () => Promise<void>;
+  }>;
 }
 
 export interface CbRunCommand {
@@ -58,10 +67,28 @@ export type CbOutcome =
   | {
       readonly kind: "failed";
       readonly identity: Record<string, unknown> | null;
+      /** The frozen evidence shape: messages only, in CB order. */
       readonly diagnostics: readonly string[];
+      /** The same entries as CB reported them (code, file, pointer, message). */
+      readonly entries: readonly CbDiagnosticEntry[];
       readonly raw: unknown;
     }
   | { readonly kind: "error"; readonly reason: string; readonly raw: unknown };
+
+/** One CB CLI run, before it is mapped to an evidence check. */
+export interface CbRunResult {
+  readonly outcome: CbOutcome;
+  /** Diagnostic entries for a `failed` run; empty for `ok` and `error`. */
+  readonly diagnostics: readonly CbDiagnosticEntry[];
+  /** CB's input digest for a completed build; null otherwise. */
+  readonly inputDigest: string | null;
+  /**
+   * Why the controlled temp workspace could not be removed, when it could not.
+   * It is not evidence about the contract and does not change the outcome; it
+   * is reported so a leaked workspace is visible instead of silent.
+   */
+  readonly cleanupError: string | null;
+}
 
 export interface ContractCheckRequest {
   /** Repo-relative path of the task-contract CB project fixture (e.g. from the registry). */
@@ -119,11 +146,10 @@ export function classifyCbOutput(output: CbRunOutput): CbOutcome {
     };
   }
   const diagnostics = Array.isArray(record.diagnostics)
-    ? (record.diagnostics as unknown[]).map((diagnostic) =>
-        typeof diagnostic === "object" && diagnostic !== null
-          ? String((diagnostic as Record<string, unknown>).message ?? JSON.stringify(diagnostic))
-          : String(diagnostic),
-      )
+    ? (record.diagnostics as unknown[]).map((diagnostic) => diagnosticMessage(diagnostic))
+    : [];
+  const entries = Array.isArray(record.diagnostics)
+    ? (record.diagnostics as unknown[]).map((diagnostic) => parseDiagnostic(diagnostic))
     : [];
   const identity =
     record.identity !== null && typeof record.identity === "object" && !Array.isArray(record.identity)
@@ -132,7 +158,7 @@ export function classifyCbOutput(output: CbRunOutput): CbOutcome {
   if (record.exitCode === 0 && record.blockedBy === null) {
     return { kind: "ok", identity, raw: document };
   }
-  return { kind: "failed", identity, diagnostics, raw: document };
+  return { kind: "failed", identity, diagnostics, entries, raw: document };
 }
 
 function defaultRunner(command: CbRunCommand): Promise<CbRunOutput> {
@@ -172,12 +198,19 @@ export async function materializeWorkspace(
 ): Promise<{ readonly workspaceDir: string; readonly cleanup: () => Promise<void> }> {
   const fixtureSource = path.resolve(request.repoRoot, request.contractFixturePath);
   const workspaceDir = await mkdtemp(path.join(tmpdir(), "tagw-contract-"));
-  await cp(fixtureSource, workspaceDir, { recursive: true });
-  const invocationDocument = { invocations: request.invocations.map((invocation) => ({ ...invocation })) };
-  await writeFile(
-    path.join(workspaceDir, "invocation.yml"),
-    `${JSON.stringify(invocationDocument, null, 2)}\n`,
-  );
+  try {
+    await cp(fixtureSource, workspaceDir, { recursive: true });
+    const invocationDocument = { invocations: request.invocations.map((invocation) => ({ ...invocation })) };
+    await writeFile(
+      path.join(workspaceDir, "invocation.yml"),
+      `${JSON.stringify(invocationDocument, null, 2)}\n`,
+    );
+  } catch (error) {
+    // A half-populated workspace is never handed out: remove what was created
+    // so a failed copy cannot leave a partial project behind in the temp dir.
+    await rm(workspaceDir, { recursive: true, force: true });
+    throw error;
+  }
   return {
     workspaceDir,
     cleanup: async () => {
@@ -186,17 +219,68 @@ export async function materializeWorkspace(
   };
 }
 
+/** Maps one completed CB run to the frozen contract evidence check. */
+export function contractCheckFromRun(run: CbRunResult, evidenceRef: string): EvidenceCheck {
+  const outcome = run.outcome;
+  if (outcome.kind === "ok") {
+    return makeCheck({
+      check: "contract",
+      status: "ok",
+      source: CB_SOURCE,
+      diagnostics: [],
+      evidenceRefs: [evidenceRef],
+    });
+  }
+  if (outcome.kind === "failed") {
+    return makeCheck({
+      check: "contract",
+      status: "failed",
+      source: CB_SOURCE,
+      diagnostics: outcome.diagnostics,
+      evidenceRefs: [evidenceRef],
+    });
+  }
+  return makeCheck({
+    check: "contract",
+    status: "error",
+    source: CB_SOURCE,
+    diagnostics: [outcome.reason],
+  });
+}
+
 /**
- * Runs one real CB evaluation and maps it to a normalized evidence check.
- * Always cleans up the temp workspace, including on failure.
+ * Runs one real CB evaluation on a controlled temp workspace and returns the
+ * raw run. Always cleans up the workspace, including on failure; a spawn
+ * exception is classified as an `error` outcome, never as a failure.
  */
-export async function runContractCheck(
+export async function runCbEvaluation(
   request: ContractCheckRequest,
   config: CbAdapterConfig,
-): Promise<EvidenceCheck> {
+): Promise<CbRunResult> {
   const runner = config.run ?? defaultRunner;
   const timeoutMs = config.timeoutMs ?? 30_000;
-  const workspace = await materializeWorkspace(request);
+  // Materialization runs before the try block: a failure here (no temp space,
+  // missing fixture, unwritable file) is an `error` outcome like any other, not
+  // an exception that unwinds the caller. Materialize itself cleans up a
+  // partially created workspace.
+  let workspace: { readonly workspaceDir: string; readonly cleanup: () => Promise<void> };
+  try {
+    workspace = await (config.materialize ?? materializeWorkspace)(request);
+  } catch (error) {
+    return {
+      outcome: {
+        kind: "error",
+        reason: `CB workspace could not be materialized: ${error instanceof Error ? error.message : String(error)}`,
+        raw: null,
+      },
+      diagnostics: [],
+      inputDigest: null,
+      cleanupError: null,
+    };
+  }
+  // Assigned by the body; cleanup runs after it and may report on the result.
+  let result: CbRunResult;
+  let cleanupError: string | null = null;
   try {
     const output = await runner({
       file: config.bunBinary ?? "bun",
@@ -216,40 +300,51 @@ export async function runContractCheck(
       timeoutMs,
     });
     const outcome = classifyCbOutput(output);
-    if (outcome.kind === "ok") {
-      return makeCheck({
-        check: "contract",
-        status: "ok",
-        source: CB_SOURCE,
-        diagnostics: [],
-        evidenceRefs: [request.contractFixturePath],
-      });
-    }
-    if (outcome.kind === "failed") {
-      return makeCheck({
-        check: "contract",
-        status: "failed",
-        source: CB_SOURCE,
-        diagnostics: outcome.diagnostics,
-        evidenceRefs: [request.contractFixturePath],
-      });
-    }
-    return makeCheck({
-      check: "contract",
-      status: "error",
-      source: CB_SOURCE,
-      diagnostics: [outcome.reason],
-    });
+    result = {
+      outcome,
+      diagnostics: outcome.kind === "failed" ? outcome.entries : [],
+      inputDigest: inputDigestOf(outcome),
+      cleanupError: null,
+    };
   } catch (error) {
-    return makeCheck({
-      check: "contract",
-      status: "error",
-      source: CB_SOURCE,
-      diagnostics: [error instanceof Error ? error.message : String(error)],
-    });
-  } finally {
-    await workspace.cleanup();
+    result = {
+      outcome: { kind: "error", reason: error instanceof Error ? error.message : String(error), raw: null },
+      diagnostics: [],
+      inputDigest: null,
+      cleanupError: null,
+    };
   }
+  // Cleanup must neither throw past a classified outcome nor be swallowed: the
+  // outcome stands, and a failed removal is reported on the run.
+  try {
+    await workspace.cleanup();
+  } catch (error) {
+    cleanupError = `Controlled temp workspace could not be removed: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+  return cleanupError === null ? result : { ...result, cleanupError };
+}
+
+/** CB's identity digest for a completed build; it is CB's build identity, not evidence. */
+function inputDigestOf(outcome: CbOutcome): string | null {
+  if (outcome.kind === "error") {
+    return null;
+  }
+  const digest = outcome.identity?.inputDigest;
+  return typeof digest === "string" ? digest : null;
+}
+
+/**
+ * Runs one real CB evaluation and maps it to a normalized evidence check.
+ * Always cleans up the temp workspace, including on failure.
+ */
+export async function runContractCheck(
+  request: ContractCheckRequest,
+  config: CbAdapterConfig,
+): Promise<EvidenceCheck> {
+  const run = await runCbEvaluation(request, config);
+  return contractCheckFromRun(run, request.contractFixturePath);
 }
 
 /**

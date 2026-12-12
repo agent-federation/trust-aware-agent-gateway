@@ -7,11 +7,17 @@
 //
 // Fail-closed: registry resolution errors and adapter- thrown unexpected
 // errors yield `needs_review`, never an implicit accept.
+//
+// Issue #25 adds an optional conformance explanation to a rejected contract:
+// when `explainConformance` is requested and the contract check demonstrably
+// failed, the orchestrator runs the second (reference) CB evaluation and
+// attaches `conformance` — derived context for the caller. It is computed
+// after the decision and is not an input to it.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { runContractCheck } from "./adapters/cbAdapter.js";
+import { type CbAdapterConfig, contractCheckFromRun, runCbEvaluation } from "./adapters/cbAdapter.js";
 import { defaultUiaRoot, evaluateUiaProof, loadUia, type UiaAdapterConfig } from "./adapters/uiaAdapter.js";
 import {
   evaluateWellknownObservation,
@@ -20,6 +26,7 @@ import {
   type WellknownObservationFixture,
 } from "./adapters/wellknownAdapter.js";
 import { type AuditLedger, FileAuditLedger } from "./audit.js";
+import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -62,6 +69,20 @@ export interface DelegationDecision {
   readonly resolutionErrors: readonly string[];
   readonly reasons: readonly string[];
   readonly limitations: readonly string[];
+  /**
+   * Operational warnings about the gateway's own side effects (e.g. a temp
+   * workspace that could not be removed). Never evidence, never a policy
+   * input, and not part of the audit record; reported so a leak is visible
+   * instead of silent. Absent (not empty) when there is nothing to report.
+   */
+  readonly warnings?: readonly string[];
+  /**
+   * Issue #25: what changed between the proposed invocation and the task's
+   * reference example, in CB's own terms. Present only when it was requested
+   * and the contract check failed; derived, not evidence, and never a policy
+   * input. Absent (not null) otherwise.
+   */
+  readonly conformance?: ConformanceExplanation;
   readonly reproducibility: {
     readonly gatewaySource: string;
     readonly cbSource: string;
@@ -88,6 +109,20 @@ export interface OrchestratorConfig {
   readonly auditLedger?: AuditLedger;
   /** Wall-clock now in ms; injectable for deterministic tests. */
   readonly now?: number;
+  /**
+   * Issue #25: additionally explain a rejected contract by diffing the
+   * proposed invocation against the task's reference example (two extra CB
+   * runs, both --no-write on temp workspaces). Off by default.
+   */
+  readonly explainConformance?: boolean;
+  /** Contract Builder root for the conformance runs; defaults to the contract check's root. */
+  readonly conformanceCbRepoRoot?: string;
+  /**
+   * Injectable workspace factory for the contract check; defaults to the real
+   * temp workspace. Test seam for operational failures (e.g. a cleanup that
+   * cannot remove the workspace).
+   */
+  readonly cbMaterialize?: CbAdapterConfig["materialize"];
 }
 
 function loadWellknownSource(config: OrchestratorConfig): WellknownFixtureSource {
@@ -200,19 +235,23 @@ export async function evaluateDelegation(
   const checks: EvidenceCheck[] = [];
 
   // R1: real Contract Builder evaluation on a controlled temp workspace.
-  checks.push(
-    await runContractCheck(
-      {
-        contractFixturePath: task.contractFixturePath,
-        repoRoot: REPO_ROOT,
-        invocations: [...request.invocations],
-      },
-      {
-        cbRepoRoot:
-          config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "",
-      },
-    ),
+  const cbRepoRoot =
+    config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "";
+  // The run is kept, not just its evidence check: a workspace that could not
+  // be removed is reported below, outside the evidence the policy reads.
+  const contractRun = await runCbEvaluation(
+    {
+      contractFixturePath: task.contractFixturePath,
+      repoRoot: REPO_ROOT,
+      invocations: [...request.invocations],
+    },
+    {
+      cbRepoRoot,
+      ...(config.cbMaterialize === undefined ? {} : { materialize: config.cbMaterialize }),
+    },
   );
+  const contractCheck = contractCheckFromRun(contractRun, task.contractFixturePath);
+  checks.push(contractCheck);
 
   // R2/R3: real UIA identity + provenance proof from the target evidence fixture.
   const evidence = JSON.parse(readFileSync(path.resolve(REPO_ROOT, target.evidenceFixturePath), "utf8")) as {
@@ -292,6 +331,29 @@ export async function evaluateDelegation(
   }
 
   const policy = evaluatePolicy(checks);
+
+  // Observability, not evidence: a leaked workspace is the gateway's own
+  // side-effect, so it must not enter `checks`, `limitations` or the policy.
+  const warnings: string[] = [];
+  if (contractRun.cleanupError !== null) {
+    warnings.push(`Contract Builder run: ${contractRun.cleanupError}`);
+    // The MCP server speaks JSON-RPC on stdout, so a human operator only sees
+    // this on stderr; it never affects the response.
+    console.warn(`[trust-aware-agent-gateway] ${warnings[warnings.length - 1]}`);
+  }
+
+  // Issue #25: explain a demonstrably failed contract. Computed after the
+  // policy, never fed into it; an explanation that cannot be produced is
+  // reported as such by explainConformance and changes nothing about the
+  // decision.
+  let conformance: ConformanceExplanation | undefined;
+  if (config.explainConformance === true && contractCheck.status === "failed") {
+    conformance = await explainConformance(
+      { taskRef: request.taskRef, repoRoot: REPO_ROOT, invocations: [...request.invocations] },
+      { cbRepoRoot: config.conformanceCbRepoRoot ?? cbRepoRoot },
+    );
+  }
+
   const result = {
     decision: policy.decision,
     decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt),
@@ -305,6 +367,8 @@ export async function evaluateDelegation(
     resolutionErrors: [],
     reasons: [...policy.reasons],
     limitations: [...policy.limitations],
+    ...(warnings.length === 0 ? {} : { warnings }),
+    ...(conformance === undefined ? {} : { conformance }),
     reproducibility: reproducibilityMetadata(),
   };
   if (config.auditLedger !== undefined) {

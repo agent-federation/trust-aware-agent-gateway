@@ -1,6 +1,6 @@
 # Architecture — Trust-aware Agent Gateway (MVP as-built)
 
-This document records the architecture **as implemented** (PRs #6–#13). For the
+This document records the architecture **as implemented** (PRs #6–#34). For the
 proposal history see Issue #2 (v0.2/v0.3) and the spike reports
 ([CB](spike-cb-adapter.md), [UIA](spike-uia-adapter.md)).
 
@@ -25,7 +25,71 @@ evaluate_delegation (MCP, src/mcpServer.ts)
        ├─ UIA adapter (src/adapters/uiaAdapter.ts)    real library in-process
        ├─ Wellknown fixture/live (src/adapters/wellknown*)  optional, supplementary
        └─ demo.strict policy (src/policy.ts)          pure decision function
+
+explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
+  ├─ CB run A: proposed invocation   (temp workspace, --no-write)
+  ├─ CB run B: reference example     (same project, temp workspace, --no-write)
+  └─ diffConformance (pure)          CB codes/locations → ordered deltas + hints
 ```
+
+### Where conformance diffing sits (Issue #25)
+
+`rejected` on the contract rule is turned into a direction by running the CB
+project twice and diffing what CB reported in each run.
+
+- **Input**: the same `taskRef` and proposed invocations; the reference example
+  comes from the task registry entry (`baselineInvocation`, kept identical to
+  the fixture's `invocation.yml` by a test).
+- **Runs**: both go through the CB adapter (`runCbEvaluation`) on separate
+  materialized temp workspaces, `--json --no-write`; neither writes into the
+  repository, and both are cleaned up.
+- **Run status**: each captured run is `ok`, `blocked`, `blocked_without_diagnostics`
+  or `no_build_result`. A run that failed without reporting any diagnostic
+  cannot support a verdict: the comparison is then `inconclusive`, with a
+  `reason`, and `conformant` is always false. An empty diff from a successful
+  run stays distinguishable from an unexplained failure.
+- **Diff**: `diffConformance` is pure over two captured runs. Deltas are
+  `rule_appeared | rule_cleared | rule_unchanged | document_missing`, ordered by
+  kind then code, with codes counted once per distinct reported issue. Every
+  finding carries CB's code, file, pointer and message verbatim, plus the
+  invocation id taken from CB's JSON pointer; for CB's rule diagnostics
+  (`pointer: ""`) the id is matched as a whole token in the message and the
+  index is withheld when the match is ambiguous. Diagnostics without a code are
+  reported under `unclassified` and never grouped as rules; one at error
+  severity makes the comparison `inconclusive` (it is an unattributable
+  failure, and its absence from the reference cannot be established).
+- **Output**: `DelegationDecision.conformance?: { outcome, reason, baselineRef,
+  baselineDescription, baselineFixturePath, proposed, baseline, diffs,
+  conformant, digest, limitations, source, version }`, present only when it was
+  requested and the contract check failed. `outcome` is `compared`,
+  `inconclusive` or `unavailable`. The MCP tool exposes it through
+  `explain_conformance: true` and appends the human-readable form to its text
+  content; no existing response field changes.
+- **Position in the pipeline**: strictly downstream of the policy. It is not
+  evidence, is not policy input, cannot produce `accepted`, and does not appear
+  in the audit ledger's decision fields. A run that produces no build result on
+  either side yields `outcome: "unavailable"`, never an empty diff, and a
+  workspace that cannot be materialized is an adapter `error` outcome, not an
+  exception that would abort the evaluation.
+
+## Operational warnings (not evidence)
+
+`evaluateDelegation` keeps the raw CB run, not only the `EvidenceCheck` derived
+from it, so an operational failure of the gateway's own side effects stays
+visible in the **main policy path** as well:
+
+- a workspace that cannot be removed is reported as `DelegationDecision.warnings`
+  (`string[]`, absent when empty), and to stderr for an operator watching the
+  MCP server; the conformance explanation reports it under `limitations` too;
+- `warnings` never enter `checks`, `reasons`, `limitations`, the policy input,
+  the `decisionId` (which hashes request + checks + decision only) or the audit
+  ledger record, and the MCP response shape is unchanged;
+- a cleanup failure never changes an outcome or a decision — it is not evidence
+  about the contract.
+
+CB diagnostics keep two representations: the frozen `EvidenceCheck.diagnostics`
+(`string[]`, unchanged) and, on the run result, the structured entries the diff
+reads (`src/adapters/cbDiagnostics.ts`). Neither is inferred from the other.
 
 | Evidence domain | Source | What it proves | What it never proves |
 |---|---|---|---|
@@ -69,7 +133,10 @@ facts recorded as limitations only.
 - `decisionId` = sha256 over the canonicalized request + checks + decision;
   it binds a decision to its inputs and is not a trust token;
 - pins live in `docs/pins.json` (Bun, CB SHA, UIA SHA, MCP SDK); the exact
-  submission SHAs are re-selected at the start of the official build window.
+  submission SHAs are re-selected at the start of the official build window;
+- the conformance diff is a pure function of the two CB runs: canonically
+  ordered, no paths or timestamps in it, and `conformanceDigest` is stable
+  across runs and across a changed diagnostic order.
 
 ## Fail-closed surfaces
 
@@ -101,5 +168,6 @@ facts recorded as limitations only.
 | `tests/adapters/uiaAdapter.test.ts` | real-library proof evaluation across the acceptance matrix |
 | `tests/adapters/wellknownAdapter.test.ts` | fixture states + policy-level liveness invariants |
 | `tests/adapters/wellknownLive.test.ts` | bounded-fetch contract + live-gated integration test |
-| `tests/orchestrator.test.ts` | end-to-end decisions and response invariants |
+| `tests/conformance.test.ts` | Issue #25: pure diff (determinism, verbatim, ordering, no invented codes) + real two-run explanation |
+| `tests/orchestrator.test.ts` | end-to-end decisions and response invariants; conformance is additive to them |
 | `tests/mcpServer.test.ts` | MCP protocol surface (single tool) over InMemoryTransport |

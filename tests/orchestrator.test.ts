@@ -4,6 +4,11 @@
 // three decisions plus response invariants.
 
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { materializeWorkspace } from "../src/adapters/cbAdapter.js";
+import { FileAuditLedger } from "../src/audit.js";
 import { type DelegationDecision, evaluateDelegation } from "../src/orchestrator.js";
 
 const _REPO_ROOT = `${import.meta.dir}/..`;
@@ -130,6 +135,183 @@ describe("evaluateDelegation (end-to-end, real CB + UIA)", () => {
     );
     expect(result.decision).toBe("needs_review");
     expect(result.resolutionErrors[0]).toContain("Unknown target_ref");
+  });
+});
+
+describe("cleanup observability in the main policy path (follow-up audit)", () => {
+  /** A real workspace whose removal fails after the run, as a locked/sticky dir would. */
+  const rejectingCleanup = () => async (request: Parameters<typeof materializeWorkspace>[0]) => {
+    const real = await materializeWorkspace(request);
+    return {
+      workspaceDir: real.workspaceDir,
+      cleanup: async () => {
+        await real.cleanup();
+        throw new Error("injected cleanup failure");
+      },
+    };
+  };
+
+  test("a cleanup failure is observable without touching the decision, checks or decisionId", async () => {
+    const request = {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent",
+      invocations: VALID,
+      policyProfile: "demo.strict",
+    };
+    const clean = await evaluateDelegation(request, config());
+    const leaky = await evaluateDelegation(request, { ...config(), cbMaterialize: rejectingCleanup() });
+
+    // The decision path is untouched.
+    expect(leaky.decision).toBe(clean.decision);
+    expect(leaky.decisionId).toBe(clean.decisionId);
+    expect(leaky.checks).toEqual(clean.checks);
+    expect(leaky.policy).toEqual(clean.policy);
+    expect(leaky.reasons).toEqual(clean.reasons);
+    expect(leaky.limitations).toEqual(clean.limitations);
+    expect("conformance" in leaky).toBe(false);
+
+    // The leak is reported on its own channel.
+    expect(clean.warnings).toBeUndefined();
+    expect(leaky.warnings).toEqual([expect.stringContaining("injected cleanup failure")]);
+    expect(leaky.warnings?.[0]).toContain("Contract Builder run");
+  });
+
+  test("a failed CB run with a cleanup failure keeps its rejection and still reports the leak", async () => {
+    const request = {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent",
+      invocations: INVALID,
+      policyProfile: "demo.strict",
+    };
+    const clean = await evaluateDelegation(request, config());
+    const leaky = await evaluateDelegation(request, { ...config(), cbMaterialize: rejectingCleanup() });
+    expect(leaky.decision).toBe("rejected");
+    expect(leaky.decisionId).toBe(clean.decisionId);
+    expect(leaky.checks).toEqual(clean.checks);
+    expect(leaky.reasons).toEqual(clean.reasons);
+    expect(leaky.warnings?.some((line) => line.includes("injected cleanup failure"))).toBe(true);
+  });
+
+  test("the warning is not written into the audit ledger record", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "tagw-audit-"));
+    const ledgerPath = path.join(dir, "audit.jsonl");
+    try {
+      const request = {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: VALID,
+        policyProfile: "demo.strict",
+      };
+      const result = await evaluateDelegation(request, {
+        ...config(),
+        auditLedgerPath: ledgerPath,
+        cbMaterialize: rejectingCleanup(),
+      });
+      expect(result.warnings?.length).toBe(1);
+      const [record] = new FileAuditLedger(ledgerPath).list();
+      expect(record).toBeDefined();
+      expect(JSON.stringify(record)).not.toContain("injected cleanup failure");
+      expect(record?.decision).toBe("accepted");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("conformance explanation (Issue #25)", () => {
+  test("off by default: no conformance field, response shape unchanged", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: INVALID,
+        policyProfile: "demo.strict",
+      },
+      config(),
+    );
+    expect(result.decision).toBe("rejected");
+    expect("conformance" in result).toBe(false);
+  });
+
+  test("requested on a rejected contract: the diff explains what changed, decision unchanged", async () => {
+    const request = {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent",
+      invocations: INVALID,
+      policyProfile: "demo.strict",
+    };
+    const withExplanation = await evaluateDelegation(request, { ...config(), explainConformance: true });
+    const without = await evaluateDelegation(request, config());
+    expect(withExplanation.decision).toBe("rejected");
+    expect(withExplanation.decisionId).toBe(without.decisionId);
+    expect(withExplanation.conformance?.outcome).toBe("compared");
+    if (withExplanation.conformance?.outcome !== "compared") return;
+    expect(withExplanation.conformance.baselineRef).toBe("task:demo.analysis");
+    expect(withExplanation.conformance.diffs.map((delta) => delta.kind)).toEqual(["rule_appeared"]);
+    expect(withExplanation.conformance.diffs[0]?.code).toBe("demo.invocation.payload-kind-mismatch");
+  });
+
+  test("requested on an accepted delegation: nothing to explain, no field", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: VALID,
+        policyProfile: "demo.strict",
+      },
+      { ...config(), explainConformance: true },
+    );
+    expect(result.decision).toBe("accepted");
+    expect("conformance" in result).toBe(false);
+  });
+
+  test("requested on an identity rejection: the contract passed, so no contract diff", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.mismatched-agent",
+        invocations: VALID,
+        policyProfile: "demo.strict",
+      },
+      { ...config(), explainConformance: true },
+    );
+    expect(result.decision).toBe("rejected");
+    expect(result.checks.find((check) => check.check === "contract")?.status).toBe("ok");
+    expect("conformance" in result).toBe(false);
+  });
+
+  test("a failing explanation never turns a computed decision into an orchestrator error", async () => {
+    // The conformance runs point at a CB root that cannot produce a build,
+    // while the contract check itself still ran: the explanation must degrade
+    // to `unavailable` and the decision must come back intact.
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: INVALID,
+        policyProfile: "demo.strict",
+      },
+      { ...config(), explainConformance: true, conformanceCbRepoRoot: "/nonexistent/contract-builder" },
+    );
+    expect(result.decision).toBe("rejected");
+    expect(result.conformance?.outcome).toBe("unavailable");
+    expect(result.conformance?.baselineRef).toBe("task:demo.analysis");
+  });
+
+  test("no reference known / CB unavailable: the decision is untouched and nothing is invented", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: INVALID,
+        policyProfile: "demo.strict",
+      },
+      // A CB root that does not exist: the contract check errors, so the
+      // explanation is not attempted at all (fail-closed, no fabricated diff).
+      { now: DEMO_NOW, explainConformance: true, cbRepoRoot: "/nonexistent/contract-builder" },
+    );
+    expect(result.decision).toBe("needs_review");
+    expect("conformance" in result).toBe(false);
   });
 });
 
