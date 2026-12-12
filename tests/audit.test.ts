@@ -74,6 +74,8 @@ function fakeDecision(
       assessorRegistryDigest: "sha256:test-fixture",
       targetRegistry: "built-in (src/targetRegistry.ts, reviewed demo fixtures)",
       targetRegistryDigest: "sha256:test-fixture",
+      keyAuthorizationPolicy: "keyauth:v1",
+      trustedKeyIds: "demo:evidence-key-2026-12",
       gatewayDomain: "domain:demo.gateway",
       note: "n",
     },

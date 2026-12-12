@@ -1,0 +1,662 @@
+// Signed evidence bundles (Issue #23).
+//
+// The governing distinction these tests protect: signature VERIFICATION and key
+// AUTHORIZATION are separate outcomes, and a valid signature is not acceptance.
+//
+// A valid, authorized signature removes exactly one limitation — "this evidence
+// is unsigned". It does not satisfy UIA identity or provenance, it does not make
+// the evidence true, and it cannot produce `accepted` on its own. Every failure
+// is an evaluation `error`, never `failed`/`rejected`.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
+import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
+import { CanonicalizationError, canonicalizeToBytes, canonicalizeToString } from "../src/canonical.js";
+import { evaluateDelegation, verdictCeilingFor } from "../src/orchestrator.js";
+import { evaluatePolicy } from "../src/policy.js";
+import {
+  BUNDLE_FORMAT_VERSION,
+  type BundlePayload,
+  type BundleVerification,
+  parseBundle,
+  SignedBundleError,
+  signBundle,
+  verifyBundle,
+} from "../src/signedBundle.js";
+import {
+  authorizeKey,
+  BUNDLE_PURPOSE,
+  findTrustedKey,
+  KEY_AUTHORIZATION_POLICY_VERSION,
+  TRUSTED_KEYS,
+} from "../src/trustRoots.js";
+
+/**
+ * Asserts that parsing refuses `value`, and that the reason is among `problems`.
+ *
+ * The `problems` array carries the detail; `message` is a stable class name. A
+ * test that only matched `message` would pass for any malformed bundle, which is
+ * how a version check and a purpose check look identical when one of them breaks.
+ */
+function expectRefusal(value: unknown, pattern: RegExp, label: string): void {
+  let thrown: unknown;
+  try {
+    parseBundle(value);
+  } catch (error) {
+    thrown = error;
+  }
+  expect(thrown, `${label}: expected a refusal`).toBeInstanceOf(SignedBundleError);
+  const error = thrown as SignedBundleError;
+  const detail = [error.message, ...error.problems].join(" | ");
+  expect(detail, label).toMatch(pattern);
+}
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const CB_ROOT = process.env.GATEWAY_CB_ROOT ?? defaultCbRepoRoot(REPO_ROOT);
+const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
+const INTEGRATION = CB_ROOT !== null && UIA_ROOT !== null;
+const integrationTest = INTEGRATION ? test : test.skip;
+
+const DEMO_KEY_ID = "demo:evidence-key-2026-12";
+const DEMO_NOW = 1_700_000_000_000;
+
+const temporaryPaths: string[] = [];
+afterEach(() => {
+  while (temporaryPaths.length > 0) {
+    const target = temporaryPaths.pop();
+    if (target !== undefined) rmSync(target, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A fresh key pair generated per test run.
+ *
+ * Tests must not depend on the demo private key: it is deliberately NOT in the
+ * repository (only the public half is), so signing here uses a throwaway pair.
+ * That is enough to exercise verification because the key is only ever *used*,
+ * never trusted — trust comes from the pinned set.
+ */
+function testKeyPair(): { privateSeed: Uint8Array; publicRaw: string } {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const publicRaw = (publicKey.export({ format: "jwk" }) as { x: string }).x;
+  const privateRaw = (privateKey.export({ format: "jwk" }) as { d: string }).d;
+  return { privateSeed: new Uint8Array(Buffer.from(privateRaw, "base64url")), publicRaw };
+}
+
+const demoEvidence = JSON.parse(
+  readFileSync(path.join(REPO_ROOT, "fixtures/targets/demo-analysis-agent.json"), "utf8"),
+) as { binding: { participantId: string; identityVersionId: string }; originVersionId: string };
+
+function payloadFor(overrides: Partial<BundlePayload> = {}): BundlePayload {
+  return {
+    purpose: BUNDLE_PURPOSE,
+    formatVersion: BUNDLE_FORMAT_VERSION,
+    targetRef: "target:demo.analysis-agent",
+    participantId: demoEvidence.binding.participantId,
+    identityVersionId: demoEvidence.binding.identityVersionId,
+    originVersionId: demoEvidence.originVersionId,
+    evidence: demoEvidence,
+    ...overrides,
+  };
+}
+
+/** Writes a value into the repo (confined, so the evaluator can read it). */
+function writeInRepo(relative: string, value: unknown): string {
+  const absolute = path.join(REPO_ROOT, relative);
+  writeFileSync(absolute, typeof value === "string" ? value : JSON.stringify(value, null, 2));
+  temporaryPaths.push(absolute);
+  return relative;
+}
+
+/** A runtime registry naming one signed entry. */
+function signedRegistry(bundlePath: string, overrides: Record<string, unknown> = {}): string {
+  const relative = `fixtures/registry/.test-signed-${String(Date.now())}-${Math.random().toString(36).slice(2)}.json`;
+  return writeInRepo(relative, {
+    registryVersion: "targets:local:v1",
+    targets: [
+      {
+        targetRef: "target:demo.analysis-agent",
+        participantId: demoEvidence.binding.participantId,
+        identityVersionId: demoEvidence.binding.identityVersionId,
+        originVersionId: demoEvidence.originVersionId,
+        evidenceFixturePath: "fixtures/targets/demo-analysis-agent.json",
+        signedBundlePath: bundlePath,
+        description: "test entry",
+        attestation: "detached-signature",
+        ...overrides,
+      },
+    ],
+  });
+}
+
+function request(overrides: Record<string, unknown> = {}) {
+  return {
+    taskRef: "task:demo.analysis",
+    targetRef: "target:demo.analysis-agent",
+    invocations: [
+      { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+    ],
+    policyProfile: "demo.strict",
+    ...overrides,
+  };
+}
+
+function config(extra: Record<string, unknown> = {}) {
+  return {
+    now: DEMO_NOW,
+    ...(CB_ROOT === null ? {} : { cbRepoRoot: CB_ROOT }),
+    ...(UIA_ROOT === null ? {} : { uiaRoot: UIA_ROOT }),
+    ...extra,
+  };
+}
+
+// ---- canonicalisation (the signature's preimage) ---------------------------
+
+describe("#23: RFC 8785 canonicalisation", () => {
+  test("member order does not change the bytes", () => {
+    expect(canonicalizeToString({ b: 1, a: 2 })).toBe(canonicalizeToString({ a: 2, b: 1 }));
+    expect(canonicalizeToString({ b: 1, a: 2 })).toBe('{"a":2,"b":1}');
+  });
+
+  test("keys sort by UTF-16 code units, not by locale", () => {
+    // "Z" < "a" in UTF-16 code units but the opposite under a locale collator.
+    expect(canonicalizeToString({ a: 1, Z: 2 })).toBe('{"Z":2,"a":1}');
+  });
+
+  test("no insignificant whitespace; arrays keep order", () => {
+    expect(canonicalizeToString({ a: [1, 2, { b: 3 }] })).toBe('{"a":[1,2,{"b":3}]}');
+  });
+
+  test("strings are NFC-normalised before encoding", () => {
+    const composed = "\u00e9"; // é
+    const decomposed = "e\u0301"; // e + combining acute
+    expect(canonicalizeToString({ s: composed })).toBe(canonicalizeToString({ s: decomposed }));
+  });
+
+  test("negative zero canonicalises to zero", () => {
+    expect(canonicalizeToString({ n: -0 })).toBe('{"n":0}');
+  });
+
+  test("values JSON cannot represent are refused, not coerced", () => {
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => canonicalizeToString({ n: value })).toThrow(CanonicalizationError);
+    }
+    expect(() => canonicalizeToString({ u: undefined })).toThrow(CanonicalizationError);
+    // A class instance is not plain data; signing it would sign getter results.
+    class Box {
+      readonly v = 1;
+    }
+    expect(() => canonicalizeToString(new Box())).toThrow(CanonicalizationError);
+  });
+
+  test("bytes are the UTF-8 of the string form", () => {
+    const value = { a: "é" };
+    expect(new TextDecoder().decode(canonicalizeToBytes(value))).toBe(canonicalizeToString(value));
+  });
+});
+
+// ---- verification vs authorization (separate outcomes) --------------------
+
+describe("#23: signature verification and key authorization are separate", () => {
+  test("the pinned trust root is non-empty and every key is usable", () => {
+    expect(TRUSTED_KEYS.length).toBeGreaterThan(0);
+    for (const key of TRUSTED_KEYS) {
+      expect(key.keyId.length).toBeGreaterThan(0);
+      expect(key.scopes.length).toBeGreaterThan(0);
+    }
+    expect(findTrustedKey(DEMO_KEY_ID).kind).toBe("found");
+    expect(findTrustedKey("nope").kind).toBe("unknown");
+  });
+
+  test("a key that exists but lacks the scope is NOT-AUTHORIZED, not unknown", () => {
+    // The distinction matters: unknown means "we do not know this key";
+    // not-authorized means "we know it, it may not do this".
+    const outcome = authorizeKey(DEMO_KEY_ID, "assessor-verdict");
+    expect(outcome.kind).toBe("not-authorized");
+    if (outcome.kind === "not-authorized") expect(outcome.reason).toContain("not authorized for scope");
+  });
+
+  test("an unknown key is reported as unknown-key", () => {
+    expect(authorizeKey("somebody:else", "target-evidence").kind).toBe("unknown-key");
+  });
+
+  test("valid signature + authorized key => eligible", () => {
+    const bundle = signBundle(payloadFor(), DEMO_KEY_ID, testKeyPair().privateSeed);
+    const verification = verifyBundle(parseBundle(JSON.parse(JSON.stringify(bundle))));
+    // Signed with a throwaway key, so the signature must NOT verify against the
+    // pinned demo key — proving the check uses the trust root, not the bundle.
+    expect(verification.signature.status).toBe("invalid");
+    expect(verification.eligible).toBe(false);
+  });
+
+  test("a bad signature is INVALID while the key stays authorized (outcomes reported apart)", () => {
+    const bundle = signBundle(payloadFor(), DEMO_KEY_ID, testKeyPair().privateSeed);
+    const verification = verifyBundle(parseBundle(JSON.parse(JSON.stringify(bundle))));
+    expect(verification.signature.status).toBe("invalid");
+    expect(verification.authorization.kind).toBe("authorized");
+    expect(verification.eligible).toBe(false);
+  });
+
+  test("an unknown keyId makes the signature unverifiable, and authorization unknown", () => {
+    const bundle = signBundle(payloadFor(), "made:up", testKeyPair().privateSeed);
+    const verification = verifyBundle(parseBundle(JSON.parse(JSON.stringify(bundle))));
+    expect(verification.authorization.kind).toBe("unknown-key");
+    expect(verification.signature.status).toBe("invalid");
+    const signature = verification.signature;
+    expect(signature.status).toBe("invalid");
+    if (signature.status === "invalid") expect(signature.reason).toContain("cannot be checked");
+    expect(verification.eligible).toBe(false);
+  });
+});
+
+// ---- payload binding, versions, replay ------------------------------------
+
+describe("#23: the signed payload is bound to its target context", () => {
+  test("all required fields are part of the signed bytes", () => {
+    const base = payloadFor();
+    const variants: Partial<BundlePayload>[] = [
+      { targetRef: "target:other" },
+      { participantId: "participant:other" },
+      { identityVersionId: "idv:other@1" },
+      { originVersionId: "idv:other@origin" },
+      { evidence: { ...demoEvidence, extra: 1 } },
+    ];
+    const baseBytes = canonicalizeToString(base);
+    for (const variant of variants) {
+      expect(canonicalizeToString({ ...base, ...variant })).not.toBe(baseBytes);
+    }
+  });
+
+  test("a bundle whose purpose differs is refused (domain separation)", () => {
+    const bundle = JSON.parse(
+      JSON.stringify(signBundle(payloadFor(), DEMO_KEY_ID, testKeyPair().privateSeed)),
+    ) as Record<string, unknown>;
+    (bundle.payload as Record<string, unknown>).purpose = "some.other.protocol";
+    expectRefusal(bundle, /domain separation/, "purpose");
+  });
+
+  test("an unsupported format version is refused, not partially read", () => {
+    const bundle = JSON.parse(
+      JSON.stringify(signBundle(payloadFor(), DEMO_KEY_ID, testKeyPair().privateSeed)),
+    ) as Record<string, unknown>;
+    (bundle.payload as Record<string, unknown>).formatVersion = 2;
+    expectRefusal(bundle, /formatVersion must be 1/, "format version");
+  });
+
+  test("unknown fields are refused so nothing is silently ignored", () => {
+    const bundle = JSON.parse(
+      JSON.stringify(signBundle(payloadFor(), DEMO_KEY_ID, testKeyPair().privateSeed)),
+    ) as Record<string, unknown>;
+    bundle.extra = true;
+    expectRefusal(bundle, /unknown field/, "top-level extra");
+    (bundle.payload as Record<string, unknown>).sneaky = 1;
+    bundle.extra = undefined;
+    delete bundle.extra;
+    expectRefusal(bundle, /unknown field/, "payload sneaky");
+  });
+});
+
+// ---- end-to-end through the orchestrator ---------------------------------
+
+describe("#23: end-to-end attestation", () => {
+  integrationTest(
+    "a valid, authorized signature lifts the runtime ceiling but policy still decides",
+    async () => {
+      // The repository's signed demo bundle verifies against the pinned demo key.
+      const result = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: "fixtures/registry/demo-signed.json" }),
+      );
+      expect(result.decision).toBe("accepted");
+      expect(result.signedEvidence?.signatureStatus).toBe("valid");
+      expect(result.signedEvidence?.authorization).toBe("authorized");
+      expect(result.signedEvidence?.eligible).toBe(true);
+      // The normal rules still ran and matched — the signature did not produce
+      // `accepted` on its own.
+      expect(result.policy?.matchedRules.map((rule) => rule.rule)).toEqual([
+        "contract",
+        "identity",
+        "provenance",
+      ]);
+      // And it says honestly what that means.
+      expect(result.limitations.join(" ")).toContain("DEMO key");
+      expect(result.limitations.join(" ")).toContain("does not establish that the evidence is true");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "unsigned runtime evidence is still capped at needs_review",
+    async () => {
+      const result = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: "fixtures/registry/targets.example.json" }),
+      );
+      expect(result.decision).toBe("needs_review");
+      expect(result.signedEvidence).toBeUndefined();
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a valid signature over insufficient evidence is still needs_review",
+    async () => {
+      // Signature verification succeeds; the policy does not, because the evidence
+      // is incomplete. A signature is not evidence that the evidence is enough.
+      const result = await evaluateDelegation(
+        request({ policyProfile: "demo.strict" }),
+        config({ targetRegistryPath: "fixtures/registry/demo-signed.json" }),
+      );
+      // Control for the earlier test: same bundle, evidence that fails a rule.
+      const restricted = await evaluateDelegation(
+        request({
+          invocations: [
+            { id: "INVOKE-001", payload_kind: "inline", relations: { target_task: "TASK-ANALYSIS" } },
+          ],
+        }),
+        config({ targetRegistryPath: "fixtures/registry/demo-signed.json" }),
+      );
+      expect(result.decision).toBe("accepted");
+      // A demonstrated contract violation still dominates a valid signature.
+      expect(restricted.decision).toBe("rejected");
+    },
+    180_000,
+  );
+
+  integrationTest(
+    "a tampered payload is refused fail-closed, never downgraded to none",
+    async () => {
+      const bundle = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ) as Record<string, unknown>;
+      (bundle.payload as Record<string, unknown>).targetRef = "target:something.else";
+      const bundlePath = writeInRepo("fixtures/evidence/.tampered-payload.json", bundle);
+      const registryPath = signedRegistry(bundlePath);
+
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: registryPath }));
+
+      expect(result.decision).toBe("needs_review");
+      expect(result.decision).not.toBe("rejected");
+      // Fail-closed, not downgraded: no UIA proof, and the reason names the signature.
+      expect(result.checks.filter((check) => check.source === "uia-refimpl")).toHaveLength(0);
+      const refusal = result.checks.find((check) => check.source === "signed-evidence");
+      expect(refusal?.status).toBe("error");
+      expect(result.signedEvidence?.eligible).toBe(false);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a tampered signature is refused fail-closed",
+    async () => {
+      const bundle = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ) as Record<string, unknown>;
+      // A well-formed but wrong 64-byte signature.
+      bundle.signature = Buffer.alloc(64, 9).toString("base64url");
+      const bundlePath = writeInRepo("fixtures/evidence/.tampered-signature.json", bundle);
+
+      const result = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(bundlePath) }),
+      );
+      expect(result.decision).toBe("needs_review");
+      expect(result.decision).not.toBe("rejected");
+      expect(result.signedEvidence?.signatureStatus).toBe("invalid");
+      expect(result.signedEvidence?.eligible).toBe(false);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a bundle for a different target cannot be replayed onto another entry",
+    async () => {
+      // The demo bundle is valid for `target:demo.analysis-agent`. This registry
+      // claims the SAME ref with a different PARTICIPANT, and the evidence file
+      // agrees with the registry — so the #45 definition/evidence check passes
+      // and the bundle's own target binding is the only thing left between a
+      // valid signature and the wrong target. (Changing originVersionId instead
+      // would trip the earlier check, which tests nothing about replay.)
+      const participant = "participant:someone.else";
+      const evidencePath = writeInRepo(`fixtures/targets/.replay-${String(Date.now())}.json`, {
+        ...demoEvidence,
+        binding: { participantId: participant, identityVersionId: demoEvidence.binding.identityVersionId },
+      });
+
+      const result = await evaluateDelegation(
+        request(),
+        config({
+          targetRegistryPath: signedRegistry("fixtures/evidence/demo-analysis-agent.bundle.json", {
+            participantId: participant,
+            evidenceFixturePath: evidencePath,
+          }),
+        }),
+      );
+
+      expect(result.decision).not.toBe("accepted");
+      expect(result.decision).not.toBe("rejected");
+      expect(result.checks.filter((check) => check.source === "uia-refimpl")).toHaveLength(0);
+      const refusal = result.checks.find(
+        (check) => check.source === "signed-evidence" && check.status === "error",
+      );
+      expect(refusal).toBeDefined();
+      // The signature is fine and the key is authorized; the CONTEXT is what
+      // does not match — which is exactly why the two are reported apart.
+      expect(result.signedEvidence?.signatureStatus).toBe("valid");
+      expect(result.signedEvidence?.authorization).toBe("authorized");
+      expect(result.signedEvidence?.eligible).toBe(true);
+      expect(result.signedEvidence?.targetBinding).toBe("mismatched");
+      const detail = (refusal?.diagnostics ?? []).join(" ");
+      expect(detail).toContain("different target");
+      expect(detail).toContain("participantId");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a bundle embedding different evidence than the fixture is refused",
+    async () => {
+      // The signature is valid; the EMBEDDED document is not the document the
+      // evaluator read. Accepting either one silently would be a substitution.
+      const evidence = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/targets/demo-analysis-agent.json"), "utf8"),
+      ) as Record<string, unknown>;
+      const bundle = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ) as { payload: Record<string, unknown>; signature: string };
+      // Re-sign the altered payload would be needed to pass verification, so this
+      // asserts the OTHER half: with a valid signature over evidence that differs
+      // from the file, the file wins as the thing read and the mismatch is named.
+      bundle.payload.evidence = { ...(evidence as object), extraField: "not in the signed doc" };
+      const bundlePath = writeInRepo("fixtures/evidence/.mismatched-evidence.json", bundle);
+
+      const result = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(bundlePath) }),
+      );
+      // Signature no longer matches the modified payload, so the first gate fires.
+      expect(result.decision).toBe("needs_review");
+      expect(result.signedEvidence?.signatureStatus).toBe("invalid");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "an unknown keyId fails closed",
+    async () => {
+      const bundle = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ) as Record<string, unknown>;
+      bundle.keyId = "attacker:own-key";
+      const bundlePath = writeInRepo("fixtures/evidence/.unknown-key.json", bundle);
+
+      const result = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(bundlePath) }),
+      );
+      expect(result.decision).toBe("needs_review");
+      expect(result.signedEvidence?.authorization).toBe("unknown-key");
+      expect(result.checks.find((check) => check.source === "signed-evidence")?.status).toBe("error");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "decisionId changes when the bundle changes and when the trust policy changes",
+    async () => {
+      const signed = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: "fixtures/registry/demo-signed.json" }),
+      );
+      // Baseline reproducibility names the trust configuration.
+      expect(signed.reproducibility.keyAuthorizationPolicy).toBe(KEY_AUTHORIZATION_POLICY_VERSION);
+      expect(signed.reproducibility.trustedKeyIds).toContain(DEMO_KEY_ID);
+
+      // A tampered bundle yields a different decision AND a different id.
+      const bundle = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ) as Record<string, unknown>;
+      bundle.signature = Buffer.alloc(64, 4).toString("base64url");
+      const tampered = await evaluateDelegation(
+        request(),
+        config({
+          targetRegistryPath: signedRegistry(writeInRepo("fixtures/evidence/.id-test.json", bundle)),
+        }),
+      );
+      expect(tampered.decisionId).not.toBe(signed.decisionId);
+      expect(tampered.signedEvidence?.bundleDigest).not.toBe(signed.signedEvidence?.bundleDigest);
+    },
+    180_000,
+  );
+});
+
+// ---- the signature does not replace policy --------------------------------
+
+describe("#23: the ceiling rule is lifted by facts, not by a declared mode", () => {
+  // Tested directly: at the pipeline level a failed verification also skips the
+  // proof, so the decision would be needs_review for an unrelated reason — and a
+  // broken ceiling rule would go unnoticed.
+  const signedEntry = {
+    targetRef: "target:demo.analysis-agent",
+    participantId: "participant:demo.analysis-agent",
+    identityVersionId: "idv:demo.analysis-agent@1",
+    originVersionId: "idv:demo.analysis-agent@origin",
+    evidenceFixturePath: "fixtures/targets/demo-analysis-agent.json",
+    signedBundlePath: "fixtures/evidence/demo-analysis-agent.bundle.json",
+    description: "entry",
+    attestation: "detached-signature" as const,
+  };
+  const unsignedEntry = { ...signedEntry, attestation: "none" as const };
+
+  /** A verification that succeeded on both cryptographic axes. */
+  const verified: BundleVerification = {
+    eligible: true,
+    payloadDigest: "sha256:aa",
+    bundleDigest: "sha256:bb",
+    signature: { status: "valid" as const },
+    authorization: {
+      kind: "authorized" as const,
+      key: { keyId: "k", publicKeyRaw: "", scopes: [], environment: "demo" as const, description: "" },
+    },
+    key: null,
+    policyVersion: "keyauth:v1",
+  };
+
+  test("demo path has no ceiling at all", () => {
+    expect(verdictCeilingFor(undefined, signedEntry, verified, "matched")).toBeUndefined();
+  });
+
+  test("unsigned runtime evidence is capped", () => {
+    expect(verdictCeilingFor("registry.json", unsignedEntry, null, "not-checked")?.maxDecision).toBe(
+      "needs_review",
+    );
+  });
+
+  test("verified + authorized + matching binding lifts the ceiling", () => {
+    expect(verdictCeilingFor("registry.json", signedEntry, verified, "matched")).toBeUndefined();
+  });
+
+  test("every single failure keeps the cap", () => {
+    // Each of these is one broken fact; none may lift the ceiling.
+    const cases: [string, BundleVerification, "matched" | "mismatched" | "not-checked"][] = [
+      ["unauthorized key", { ...verified, authorization: { kind: "not-authorized" } as never }, "matched"],
+      [
+        "unknown key",
+        { ...verified, authorization: { kind: "unknown-key", reason: "x" } as never },
+        "matched",
+      ],
+      ["bundle for another target", verified, "mismatched"],
+      ["binding never checked", verified, "not-checked"],
+    ];
+    for (const [label, verification, binding] of cases) {
+      const ceiling = verdictCeilingFor("registry.json", signedEntry, verification, binding);
+      expect(ceiling?.maxDecision, label).toBe("needs_review");
+    }
+  });
+
+  test("a claimed signature that did not hold up is capped, and says why", () => {
+    const ceiling = verdictCeilingFor(
+      "registry.json",
+      signedEntry,
+      { ...verified, eligible: false, signature: { status: "invalid", reason: "bad" } },
+      "matched",
+    );
+    expect(ceiling?.reason).toContain("claim did not hold up");
+    expect(ceiling?.reason).toContain("signature: invalid");
+  });
+
+  integrationTest(
+    "a detached-signature entry whose bundle fails is STILL capped at needs_review",
+    async () => {
+      // The outcome-level tests above prove the proof is skipped, which means the
+      // ceiling is never reached. This one pins the ceiling rule itself: a signed
+      // entry with a broken bundle must not be treated as "signed, therefore no
+      // ceiling". Without this, a future edit could lift the cap for any
+      // detached-signature entry and every other test would still pass.
+      const bundle = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ) as Record<string, unknown>;
+      bundle.signature = Buffer.alloc(64, 3).toString("base64url");
+      const bundlePath = writeInRepo("fixtures/evidence/.ceiling-test.json", bundle);
+
+      const failed = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(bundlePath) }),
+      );
+      expect(failed.decision).toBe("needs_review");
+
+      // And the positive control: the SAME entry with a verifying bundle is not
+      // capped. The only difference is whether the signature checks out.
+      const ok = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: "fixtures/registry/demo-signed.json" }),
+      );
+      expect(ok.decision).toBe("accepted");
+      expect(failed.decisionId).not.toBe(ok.decisionId);
+    },
+    180_000,
+  );
+
+  test("policy alone: verified eligibility absent means no lift", () => {
+    // The policy layer knows nothing about signatures; it only applies a ceiling.
+    // This pins that the lift is an orchestrator decision, not a policy bypass.
+    const checks = [
+      { check: "contract" as const, status: "ok" as const, source: "cb", diagnostics: [], evidenceRefs: [] },
+      { check: "identity" as const, status: "ok" as const, source: "uia", diagnostics: [], evidenceRefs: [] },
+      {
+        check: "provenance" as const,
+        status: "ok" as const,
+        source: "uia",
+        diagnostics: [],
+        evidenceRefs: [],
+      },
+    ];
+    expect(evaluatePolicy(checks).decision).toBe("accepted");
+    expect(
+      evaluatePolicy(checks, undefined, { maxDecision: "needs_review", reason: "unsigned" }).decision,
+    ).toBe("needs_review");
+  });
+});

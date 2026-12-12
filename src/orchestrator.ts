@@ -38,8 +38,10 @@ import {
   trustedAssessorIds,
 } from "./assessors.js";
 import { type AuditLedger, FileAuditLedger } from "./audit.js";
+import { canonicalizeToString } from "./canonical.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { makeCheck } from "./evidence.js";
+import { readFileInsideRoot } from "./pathGuard.js";
 import { evaluatePolicy, type PolicyEvaluation, type VerdictCeiling } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -53,6 +55,13 @@ import {
 } from "./registry.js";
 import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } from "./reviews.js";
 import {
+  type BundleVerification,
+  parseBundle,
+  type SignedBundle,
+  SignedBundleError,
+  verifyBundle,
+} from "./signedBundle.js";
+import {
   BUILT_IN_TARGET_REGISTRY,
   canonicalId,
   loadTargetRegistry,
@@ -62,6 +71,7 @@ import {
   type TargetRegistry,
   TargetRegistryError,
 } from "./targetRegistry.js";
+import { isDemoKey, KEY_AUTHORIZATION_POLICY_VERSION, TRUSTED_KEYS } from "./trustRoots.js";
 import type { Decision, EvidenceCheck } from "./types.js";
 
 export interface DelegationRequest {
@@ -120,6 +130,14 @@ export interface DelegationDecision {
     readonly originVersionId: string;
     readonly evidenceFixturePath: string;
   };
+  /**
+   * The signed-evidence verification context (Issue #23), when the target's
+   * evidence was attested by a detached signature. Present for every attempt —
+   * a failed verification is recorded too, so an operator can see WHY the
+   * evidence was not accepted, and the signature status and key authorization
+   * are reported separately.
+   */
+  readonly signedEvidence?: SignedEvidenceIdentity;
   readonly reproducibility: {
     readonly gatewaySource: string;
     readonly cbSource: string;
@@ -139,6 +157,9 @@ export interface DelegationDecision {
     /** Runtime target registry the target was resolved against (Issue #45). */
     readonly targetRegistry: string;
     readonly targetRegistryDigest: string | null;
+    /** Issue #23: the key-authorization policy and the pinned key set. */
+    readonly keyAuthorizationPolicy: string;
+    readonly trustedKeyIds: string;
     readonly gatewayDomain: string;
     readonly note: string;
   };
@@ -238,6 +259,15 @@ export interface DecisionIdMaterial {
    * binds, so two decisions made under different registries cannot share an id.
    */
   readonly targetRegistry: string | null;
+  /**
+   * The signed-evidence verification context (Issue #23).
+   *
+   * Required by the authorization note: the id must bind at least the bundle
+   * digest, the keyId, the attestation mode and the key-authorization policy
+   * version. Two decisions made with the same bundle but a different trust root
+   * are different decisions, and `null` (no signature involved) is a value.
+   */
+  readonly signedEvidence: string | null;
 }
 
 export function decisionIdFromMaterial(material: DecisionIdMaterial): string {
@@ -249,6 +279,33 @@ function targetRegistryIdentityOf(registry: TargetRegistry | null): string | nul
   return registry?.digest ?? null;
 }
 
+/**
+ * What the decision id binds about a signed bundle (Issue #23, constraint 5):
+ * the bundle digest, the keyId, the attestation mode, the authorization policy
+ * version and the verification outcome. A canonical string, so it hashes
+ * deterministically and reads clearly when dumped.
+ */
+export interface SignedEvidenceIdentity {
+  readonly attestation: string;
+  /**
+   * Whether the bundle described THIS target and embedded THIS evidence.
+   * Separate from `eligible` (signature + key authorization): a bundle can be
+   * perfectly signed and still be for someone else's target.
+   */
+  readonly targetBinding: "matched" | "mismatched" | "not-checked";
+  readonly bundleDigest: string;
+  readonly payloadDigest: string;
+  readonly keyId: string;
+  readonly policyVersion: string;
+  readonly signatureStatus: string;
+  readonly authorization: string;
+  readonly eligible: boolean;
+}
+
+function signedEvidenceIdentityOf(identity: SignedEvidenceIdentity | null): string | null {
+  return identity === null ? null : canonicalize(identity);
+}
+
 function decisionIdFor(
   request: DelegationRequest,
   checks: readonly EvidenceCheck[],
@@ -256,6 +313,7 @@ function decisionIdFor(
   evaluatedAt: string,
   registry: AssessorRegistry | null,
   targets: TargetRegistry | null,
+  signedEvidence: SignedEvidenceIdentity | null = null,
 ): string {
   return decisionIdFromMaterial({
     checks,
@@ -263,6 +321,7 @@ function decisionIdFor(
     evaluatedAt,
     request,
     targetRegistry: targetRegistryIdentityOf(targets),
+    signedEvidence: signedEvidenceIdentityOf(signedEvidence),
     // A decision that could not read the registry still binds "no registry":
     // null is a value, not an omission.
     trustBasis: registry?.digest ?? null,
@@ -287,6 +346,10 @@ function reproducibilityMetadata(
     assessorRegistryDigest: registry?.digest ?? null,
     targetRegistry: targets?.source ?? "unresolved",
     targetRegistryDigest: targets?.digest ?? null,
+    // Issue #23: which trust configuration and which bundle produced this
+    // decision. Both are pinned in code, so a verifier can re-run it.
+    keyAuthorizationPolicy: KEY_AUTHORIZATION_POLICY_VERSION,
+    trustedKeyIds: TRUSTED_KEYS.map((key) => key.keyId).join(", "),
     gatewayDomain: GATEWAY_DOMAIN,
     note:
       registry === null
@@ -345,6 +408,174 @@ export function targetDefinitionDrift(staticEntry: TargetEntry, builtIn: Runtime
     }
   }
   return null;
+}
+
+/**
+ * The runtime verdict ceiling for this evaluation (Issue #45, extended in #23).
+ *
+ * THREE CASES, and the third is the one that matters:
+ *
+ *   demo path / no target        — no ceiling; demo.strict is the only authority.
+ *   runtime, unsigned evidence   — ceiling at needs_review: declared evidence is
+ *                                  not verified evidence.
+ *   runtime, signed evidence     — ceiling removed ONLY when the bundle verified
+ *                                  AND its key was authorized AND it described
+ *                                  this very target and this very evidence.
+ *
+ * That last condition is written as a conjunction of three independent facts
+ * rather than "the mode is detached-signature". A declared mode is a claim; the
+ * ceiling is lifted by facts. Any combination short of all three — a bad
+ * signature, an unauthorized key, a bundle for another target — keeps the cap.
+ *
+ * Exported so the rule can be tested directly: at the pipeline level a failed
+ * verification also skips the proof, which makes the decision `needs_review`
+ * for a different reason and would hide a broken ceiling rule.
+ */
+export function verdictCeilingFor(
+  runtimePath: string | undefined,
+  target: RuntimeTargetEntry | null,
+  verification: BundleVerification | null,
+  binding: "matched" | "mismatched" | "not-checked",
+): VerdictCeiling | undefined {
+  if (runtimePath === undefined || target === null) return undefined;
+  // Re-derived from the FACTS rather than trusting `eligible`, which is a summary
+  // of two of them. If a future change made `eligible` optimistic — or if a
+  // caller constructed a verification by hand — the ceiling must still hold.
+  const signedAndVerified =
+    target.attestation === "detached-signature" &&
+    verification?.signature.status === "valid" &&
+    verification.authorization.kind === "authorized" &&
+    binding === "matched";
+  if (signedAndVerified) return undefined;
+  // Unsigned evidence, or a signature claim that did not hold up: the cap stays.
+  return {
+    maxDecision: "needs_review",
+    reason:
+      target.attestation === "detached-signature"
+        ? `target ${target.targetRef} claims a detached signature, but the claim did not hold up (signature: ${
+            verification?.signature.status ?? "not-checked"
+          }, key: ${verification?.authorization.kind ?? "not-checked"}, binding: ${binding}); evidence that is not verified cannot make a target accepted`
+        : `target ${target.targetRef} came from a runtime registry with attestation "none": its evidence is declared, not verified, so no combination of passing checks can make it accepted until a verifier exists (#23)`,
+  };
+}
+
+/**
+ * Checks the entry's attestation claim, before any proof runs (Issue #23).
+ *
+ * Three things must all hold for a `detached-signature` entry:
+ *   1. the bundle parses and its signature verifies against a pinned key;
+ *   2. that key is AUTHORIZED for the `target-evidence` scope;
+ *   3. the bundle describes THIS target — same ref, participant, versions — and
+ *      embeds the same evidence bytes the evaluator read.
+ *
+ * (3) is the replay guard: without it a valid bundle for target A could be
+ * attached to entry B, and every cryptographic check would still pass. The
+ * target context is bound inside the signed payload, so a substitution breaks
+ * the signature too — but the comparison is done explicitly as well, because a
+ * failure here must read as "wrong bundle", not as "forged signature".
+ *
+ * Any failure is fail-closed: `established: false`, an `error` check (never
+ * `failed` — an unverifiable claim is not a demonstrated violation), and the
+ * evaluation stops before the proof. Nothing downgrades to "none".
+ */
+async function evaluateAttestation(
+  entry: RuntimeTargetEntry,
+  snapshot: TargetEvidence,
+  checks: EvidenceCheck[],
+): Promise<{
+  established: boolean;
+  verification: BundleVerification | null;
+  binding: "matched" | "mismatched" | "not-checked";
+}> {
+  if (entry.attestation !== "detached-signature") {
+    return { established: true, verification: null, binding: "not-checked" };
+  }
+  const refuse = (
+    diagnostic: string,
+    verification: BundleVerification | null = null,
+    binding: "matched" | "mismatched" | "not-checked" = "not-checked",
+  ) => {
+    checks.push(
+      makeCheck({ check: "identity", status: "error", source: "signed-evidence", diagnostics: [diagnostic] }),
+    );
+    return { established: false, verification, binding };
+  };
+
+  const bundlePath = entry.signedBundlePath;
+  if (bundlePath === undefined) {
+    // The loader refuses this, so reaching it means a programming error.
+    return refuse(`Entry ${entry.targetRef} claims a detached signature but names no bundle.`);
+  }
+
+  let bundle: SignedBundle;
+  try {
+    const raw = readFileInsideRoot(REPO_ROOT, bundlePath);
+    bundle = parseBundle(JSON.parse(raw) as unknown);
+  } catch (error) {
+    const detail =
+      error instanceof SignedBundleError
+        ? `${error.message}: ${error.problems.join("; ")}`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    return refuse(`Signed bundle for ${entry.targetRef} could not be used (fail-closed): ${detail}`);
+  }
+
+  const verification = verifyBundle(bundle);
+
+  // 1. Cryptographic check, reported on its own.
+  if (verification.signature.status === "crypto-unavailable") {
+    return refuse(
+      `Signature for ${entry.targetRef} could not be checked: Ed25519 is unavailable (${verification.signature.reason}). This is an evaluation error, not a finding about the target.`,
+      verification,
+    );
+  }
+  if (verification.signature.status !== "valid") {
+    return refuse(
+      `Signature for ${entry.targetRef} is not valid: ${verification.signature.reason}.`,
+      verification,
+    );
+  }
+  // 2. Authorization, reported separately from the signature.
+  if (verification.authorization.kind !== "authorized") {
+    return refuse(
+      `Signature for ${entry.targetRef} verifies, but its key may not attest for this evidence: ${verification.authorization.reason}.`,
+      verification,
+    );
+  }
+
+  // 3. Replay guard: the bundle must describe the target being evaluated.
+  const payload = bundle.payload;
+  const contextProblems: string[] = [];
+  const compare = (field: string, signed: string, actual: string) => {
+    if (canonicalId(signed) !== canonicalId(actual)) {
+      contextProblems.push(`${field}: bundle "${signed}" vs target "${actual}"`);
+    }
+  };
+  compare("targetRef", payload.targetRef, entry.targetRef);
+  compare("participantId", payload.participantId, entry.participantId);
+  compare("identityVersionId", payload.identityVersionId, entry.identityVersionId);
+  compare("originVersionId", payload.originVersionId, entry.originVersionId);
+  if (contextProblems.length > 0) {
+    return refuse(
+      `Signed bundle for ${entry.targetRef} describes a different target (${contextProblems.join("; ")}); a bundle is bound to the target it was signed for.`,
+      verification,
+      "mismatched",
+    );
+  }
+
+  // 4. The embedded evidence must BE the evidence that gets evaluated.
+  const embedded = canonicalizeToString(payload.evidence);
+  const read = canonicalizeToString(snapshot as unknown);
+  if (embedded !== read) {
+    return refuse(
+      `Signed bundle for ${entry.targetRef} embeds evidence that differs from ${entry.evidenceFixturePath}; the signed document and the evaluated document must be the same bytes.`,
+      verification,
+      "mismatched",
+    );
+  }
+
+  return { established: true, verification, binding: "matched" };
 }
 
 function needsReviewResolution(
@@ -438,6 +669,11 @@ export async function evaluateDelegation(
   // mixed with the static registry (which is consulted on the demo path only).
   let targetRegistry: TargetRegistry | null = null;
   let resolvedTarget: RuntimeTargetEntry | null = null;
+  // Issue #23: the outcome of checking the entry's attestation claim against the
+  // signed bundle. `null` means the entry made no signature claim.
+  let bundleVerification: BundleVerification | null = null;
+  // The context half of the answer: whether the bundle describes THIS target.
+  let bundleBinding: "matched" | "mismatched" | "not-checked" = "not-checked";
   // Set when the demo path's two representations of one target disagree; the
   // proof is withheld for the same reason as any other unestablished definition.
   let demoDefinitionDrifted = false;
@@ -599,9 +835,18 @@ export async function evaluateDelegation(
           }),
         );
       } else {
-        // The validated snapshot is what the proof gets — same object, no re-read.
-        evidence = snapshot;
-        targetDefinitionEstablished = true;
+        // Issue #23: the attestation mode must be substantiated BEFORE the proof
+        // runs. A failed verification is fail-closed — it never falls back to
+        // "treat it as unsigned and carry on", because that turns a broken
+        // claim of cryptographic attestation into a quiet downgrade.
+        const attestation = await evaluateAttestation(resolvedTarget, snapshot, checks);
+        bundleVerification = attestation.verification;
+        bundleBinding = attestation.binding;
+        if (attestation.established) {
+          // The validated snapshot is what the proof gets — same object, no re-read.
+          evidence = snapshot;
+          targetDefinitionEstablished = true;
+        }
       }
     } catch (error) {
       checks.push(
@@ -802,15 +1047,12 @@ export async function evaluateDelegation(
   // The ceiling belongs to the RUNTIME PATH, not to the entries: it exists
   // because runtime data has no verification path, and the demo's built-in
   // fixtures are the material demo.strict's rules were written against.
-  const verdictCeiling: VerdictCeiling | undefined =
-    runtimePath === undefined || resolvedTarget === null
-      ? undefined
-      : resolvedTarget.attestation === "none"
-        ? {
-            maxDecision: "needs_review" as const,
-            reason: `target ${resolvedTarget.targetRef} came from a runtime registry with attestation "none": its evidence is declared, not verified, so no combination of passing checks can make it accepted until a verifier exists (#23)`,
-          }
-        : undefined;
+  // Issue #23: attestation "detached-signature" lifts the ceiling ONLY when the
+  // bundle was verified end to end. Reaching this line with that mode and
+  // without an eligible verification is impossible (the evidence step fails
+  // closed first), but the condition is written out rather than implied: the
+  // ceiling is removed by verified evidence, never by a declared mode.
+  const verdictCeiling = verdictCeilingFor(runtimePath, resolvedTarget, bundleVerification, bundleBinding);
 
   const policy = evaluatePolicy(checks, policyProfile, verdictCeiling);
 
@@ -836,6 +1078,43 @@ export async function evaluateDelegation(
     );
   }
 
+  // Issue #23, constraint 6: say plainly what a verified signature does and does
+  // not establish. A demo key must not read as a production trust anchor, and a
+  // signature must not read as evidence being true.
+  const signedEvidenceLimitations: string[] = [];
+  if (bundleVerification?.eligible === true) {
+    signedEvidenceLimitations.push(
+      "The evidence signature was verified against the pinned trust root. A valid signature establishes that these bytes were signed by that key; it does not establish that the evidence is true, that the signer is authoritative, or that the target is trustworthy.",
+    );
+    if (bundleVerification.key !== null && isDemoKey(bundleVerification.key)) {
+      signedEvidenceLimitations.push(
+        `The signing key "${bundleVerification.key.keyId}" is a DEMO key shipped with this repository, not a production trust root. Its signature shows the sample bundle was signed with the sample key, nothing more.`,
+      );
+    }
+    signedEvidenceLimitations.push(
+      `The trusted key set is static for this build (${KEY_AUTHORIZATION_POLICY_VERSION}): no rotation, revocation, expiry or multi-signature. Retiring a key requires a release.`,
+    );
+  }
+
+  // Issue #23: the verification context the decision id binds.
+  const signedEvidenceIdentity: SignedEvidenceIdentity | null =
+    bundleVerification === null || resolvedTarget === null
+      ? null
+      : {
+          attestation: resolvedTarget.attestation,
+          targetBinding: bundleBinding,
+          bundleDigest: bundleVerification.bundleDigest,
+          payloadDigest: bundleVerification.payloadDigest,
+          keyId:
+            resolvedTarget.signedBundlePath === undefined
+              ? "none"
+              : (bundleVerification.key?.keyId ?? "unknown"),
+          policyVersion: bundleVerification.policyVersion,
+          signatureStatus: bundleVerification.signature.status,
+          authorization: bundleVerification.authorization.kind,
+          eligible: bundleVerification.eligible,
+        };
+
   const result = {
     decision: policy.decision,
     decisionId: decisionIdFor(
@@ -845,6 +1124,7 @@ export async function evaluateDelegation(
       evaluatedAt,
       assessorRegistry,
       targetRegistry,
+      signedEvidenceIdentity,
     ),
     evaluatedAt,
     taskRef: request.taskRef,
@@ -855,9 +1135,10 @@ export async function evaluateDelegation(
     policy,
     resolutionErrors: [],
     reasons: [...policy.reasons],
-    limitations: [...policy.limitations],
+    limitations: [...policy.limitations, ...signedEvidenceLimitations],
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
+    ...(signedEvidenceIdentity === null ? {} : { signedEvidence: signedEvidenceIdentity }),
     ...(resolvedTarget === null
       ? {}
       : {

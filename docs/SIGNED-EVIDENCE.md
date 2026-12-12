@@ -1,0 +1,140 @@
+# Signed evidence bundles (Issue #23)
+
+A runtime target may present its evidence under a detached Ed25519 signature.
+This document states exactly what that buys, what it does not, and how the key
+set is managed — including the parts that are deliberately absent.
+
+## What a signature establishes
+
+A **valid, authorized** signature establishes one thing:
+
+> these exact bytes were signed by the private key belonging to `keyId`.
+
+It does **not** establish that the evidence is true, that the signer speaks for
+the target, that the target is trustworthy, or that the signer's claims are
+accurate. A signature moves the question from "who vouched for this?" to "was it
+this key?" — it does not answer whether the answer matters.
+
+Concretely, a verified signature **removes the runtime verdict ceiling** that
+exists because unsigned runtime evidence cannot reach `accepted`. The normal
+`demo.strict` policy still evaluates every required check. A valid signature over
+insufficient evidence is still `needs_review`; over a demonstrable violation it is
+still `rejected`.
+
+## Two checks, reported separately
+
+Issue #23 requires these to be distinct, because collapsing them produces two
+wrong readings:
+
+| Check | Question | Failure reads as |
+|---|---|---|
+| **Signature verification** | were these bytes signed by this key? | the bundle is not what it claims |
+| **Key authorization** | may this key attest for this scope? | we know the key; it is not entitled |
+| **Target binding** | is this bundle about *this* target? | the wrong document, not a forgery |
+
+All three are reported on the decision (`signedEvidence.signatureStatus`,
+`.authorization`, `.targetBinding`) and all three must hold for the ceiling to
+lift. A key that is merely present is not a key that is entitled.
+
+## The bundle
+
+```json
+{
+  "payload": {
+    "purpose": "tagw.evidence-bundle.v1",
+    "formatVersion": 1,
+    "targetRef": "…", "participantId": "…",
+    "identityVersionId": "…", "originVersionId": "…",
+    "evidence": { … the evidence document itself … }
+  },
+  "keyId": "…",
+  "algorithm": "ed25519",
+  "signature": "…base64url…"
+}
+```
+
+- The signed preimage is the **RFC 8785 (JCS)** canonicalisation of `payload`
+  (`src/canonical.ts`), not `JSON.stringify`. Member order, Unicode
+  normalisation and number formatting are all fixed by the scheme, so an
+  independent verifier reaches byte-identical input.
+- `purpose` is the **domain separator**: a signature minted for this protocol
+  cannot be replayed as a signature for another payload shape.
+- The evidence is **embedded**, not referenced. The document the pair
+  (`evidenceFixturePath`, embedded evidence) must be identical — the evaluator
+  reads the file, and the bundle must contain those same bytes.
+- Unknown fields, an unknown `formatVersion` or a wrong `purpose` are refused
+  rather than ignored: a v2 bundle read by a v1 verifier must not be partially
+  interpreted.
+
+## Trust root: keys are code, not data
+
+The public keys live in `src/trustRoots.ts`. **This is the whole point.** A
+runtime registry is external data (#45); if an entry could name the key that
+vouches for it, the registry could certify itself — the exact bypass #45 exists
+to prevent. A registry names a `keyId`; a `keyId` that is not in the pinned set
+is unknown, full stop.
+
+`KEY_AUTHORIZATION_POLICY_VERSION` is part of `decisionId`, so two decisions made
+under different trust roots cannot share an id.
+
+### Key-management limitations — read before deploying
+
+**The key set is static for the build.** Specifically, and by decision rather
+than omission:
+
+- **No rotation.** Replacing a key is a source change and a release.
+- **No revocation.** A compromised key cannot be withdrawn at runtime; the only
+  remedy is to remove it from `src/trustRoots.ts` and ship a new build. Until
+  then, every bundle signed by that key still verifies.
+- **No expiry, no validity windows.** A signature does not age.
+- **No multi-signature** (one signature, one key).
+- **No external PKI, no chain of trust.** We trust the pinned key, not the
+  authority behind it.
+
+**Private keys never live in this repository, and the gateway never signs.** The
+gateway only verifies, so a compromised gateway can refuse evidence but cannot
+mint it. Signing is an offline operation:
+
+```sh
+bun run scripts/generate-key.ts --keyId dev:my-key-2026-12 --out /tmp/key.json
+bun run scripts/sign-bundle.ts --key /tmp/key.json --evidence <doc> --out <bundle> \
+  --targetRef … --participantId … --identityVersionId … --originVersionId …
+```
+
+**The demo key is not a production trust root.** `demo:evidence-key-2026-12`
+exists so the sample bundle in `fixtures/evidence/` verifies end to end. Its
+private half was discarded. When a decision is verified with a demo key, the
+decision's `limitations` say so explicitly — it must never read as a production
+anchor that quietly went green.
+
+### If a key must be retired
+
+1. Remove it from `TRUSTED_KEYS`, bump `KEY_AUTHORIZATION_POLICY_VERSION`.
+2. Ship a release. Until that ships, bundles signed by it keep verifying.
+3. Bundles signed by it stop being accepted on the new build and fall back to
+   `needs_review` — fail-closed, not silently ignored.
+
+There is no "emergency revocation" path, and pretending otherwise would be the
+dishonest option: a static key set means a compromised key is compromised until
+a build replaces it.
+
+## What the evaluator does with a failure
+
+Every failure — malformed bundle, unknown key, unauthorized key, invalid
+signature, Ed25519 unavailable, wrong target, wrong evidence — produces an
+`error` check and `needs_review`. Never `failed`, never `rejected`: an
+unverifiable claim is not a demonstrated violation, and this project does not
+report the gateway's own inability as a finding about the target.
+
+A failed verification is **never downgraded to `attestation: "none"`** and
+evaluated anyway. That would turn a broken claim of cryptographic attestation
+into a quiet, weaker evaluation.
+
+## Out of scope
+
+Key rotation/revocation machinery, multi-signature, external PKI, Wellknown
+receipts (`POST /receipts/verify` requires network, which the demo path forbids),
+and any claim that a signature makes evidence true. UIA's credential semantics
+are not used here: the pinned UIA marks cryptographic verification "out of scope
+by design" (A-12), so wiring a verifier through it would produce UIA-shaped
+output backed by our code — no additional assurance, one more place to be wrong.

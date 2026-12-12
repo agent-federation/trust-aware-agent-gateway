@@ -1,0 +1,17 @@
+{
+  "$comment": "RUNTIME registry demonstrating Issue #23 detached-signature evidence. Load it with evaluateDelegation(..., { targetRegistryPath: 'fixtures/registry/demo-signed.json' }). The bundle was signed offline with the demo key pinned in src/trustRoots.ts; the private half is not in this repository.",
+  "registryVersion": "targets:local:v1",
+  "targets": [
+    {
+      "targetRef": "target:demo.analysis-agent",
+      "participantId": "participant:demo.analysis-agent",
+      "identityVersionId": "idv:demo.analysis-agent@1",
+      "originVersionId": "idv:demo.analysis-agent@origin",
+      "evidenceFixturePath": "fixtures/targets/demo-analysis-agent.json",
+      "signedBundlePath": "fixtures/evidence/demo-analysis-agent.bundle.json",
+      "description": "The demo target's evidence, attested by a detached Ed25519 signature.",
+      "wellknownHandle": "@demo/analysis-agent",
+      "attestation": "detached-signature"
+    }
+  ]
+}

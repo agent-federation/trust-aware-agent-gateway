@@ -44,6 +44,14 @@ export const TARGET_REGISTRY_PATH = "fixtures/registry/targets.example.json";
 export const ATTESTATION_MODES = [
   /** Unsigned evidence. Allowed. Verdict is capped at needs_review. */
   "none",
+  /**
+   * Evidence carried by a detached-signature bundle (Issue #23). Allowed only
+   * when every pinned constraint holds: the bundle is well formed, its signature
+   * verifies against a key in the trust root, AND that key is authorized for the
+   * `target-evidence` scope. Any failure is fail-closed — never a silent
+   * downgrade to "none".
+   */
+  "detached-signature",
 ] as const;
 
 export type AttestationMode = (typeof ATTESTATION_MODES)[number];
@@ -53,7 +61,7 @@ export type AttestationMode = (typeof ATTESTATION_MODES)[number];
  * them separately lets the loader say "not yet verifiable" instead of the
  * unhelpful "unknown mode".
  */
-export const DECLARED_BUT_UNVERIFIED_MODES = ["detached-signature", "credential"] as const;
+export const DECLARED_BUT_UNVERIFIED_MODES = ["credential"] as const;
 
 export interface RuntimeTargetEntry {
   readonly targetRef: string;
@@ -61,6 +69,16 @@ export interface RuntimeTargetEntry {
   readonly identityVersionId: string;
   readonly originVersionId: string;
   readonly evidenceFixturePath: string;
+  /**
+   * The signed bundle backing `evidenceFixturePath`, when
+   * `attestation === "detached-signature"`.
+   *
+   * The bundle EMBEDS its evidence, so this is not a second source of truth: the
+   * embedded document must be byte-identical to the one at `evidenceFixturePath`
+   * (checked at evaluation, not load, where the digest pin lives). Required
+   * exactly when the attestation mode is `detached-signature`.
+   */
+  readonly signedBundlePath?: string;
   /**
    * sha256 of the evidence document's bytes, when the entry pins content.
    *
@@ -128,6 +146,7 @@ const KNOWN_FIELDS = new Set([
   "wellknownHandle",
   "attestation",
   "evidenceDigest",
+  "signedBundlePath",
 ]);
 
 /** Validates one entry; returns every problem rather than the first. */
@@ -180,6 +199,17 @@ export function validateTargetEntry(value: unknown, at: string): string[] {
     problems.push(`${at}.evidenceDigest must be "sha256:<64 lowercase hex>" when present`);
   }
 
+  // The signed bundle pointer, required exactly when the mode needs one.
+  if (entry.signedBundlePath !== undefined) {
+    if (!isNonEmptyString(entry.signedBundlePath)) {
+      problems.push(`${at}.signedBundlePath must be a non-empty string when present`);
+    } else if (path.isAbsolute(entry.signedBundlePath) || /^[A-Za-z]:[\\/]/.test(entry.signedBundlePath)) {
+      problems.push(`${at}.signedBundlePath must be repository-relative, not absolute`);
+    } else if (entry.signedBundlePath.split(/[\\/]+/).includes("..")) {
+      problems.push(`${at}.signedBundlePath must not contain ".."`);
+    }
+  }
+
   // Attestation: the #45 decision, enforced at load.
   const attestation = entry.attestation;
   if (attestation === undefined) {
@@ -197,6 +227,18 @@ export function validateTargetEntry(value: unknown, at: string): string[] {
     } else {
       problems.push(`${at}.attestation "${String(attestation)}" is not a known mode`);
     }
+  }
+
+  // A session with detached-signature must name the bundle, and only it may.
+  if (entry.attestation === "detached-signature" && !isNonEmptyString(entry.signedBundlePath)) {
+    problems.push(
+      `${at}.signedBundlePath is required when attestation is "detached-signature": the mode names a signature, so the signature must say where it is`,
+    );
+  }
+  if (entry.attestation === "none" && entry.signedBundlePath !== undefined) {
+    problems.push(
+      `${at}.signedBundlePath is only meaningful with attestation "detached-signature"; an unsigned entry naming a bundle is ambiguous`,
+    );
   }
   return problems;
 }
