@@ -197,10 +197,16 @@ jobs:
           bun -e 'await import("yaml"); await import("ajv"); await import("nunjucks");'
           echo "engine imports resolve from $PWD"
 
-      # Runs before anything that would skip: the integration suite reports a
-      # missing checkout as a skip, and a green run full of skips is not a pass.
+      # Scoped to this repository's tests/ on purpose. `bun test` without a path
+      # walks everything below the working directory, and the pinned checkouts
+      # below it are dependencies, not part of this suite: running their specs
+      # here mixes another project's gates into this one's result — on a runner
+      # that has skipped exactly that. What covers the checkouts here is the
+      # integration suite in tests/, which drives them through the adapters.
+      # Runs before anything that would skip: a missing checkout is reported as
+      # a skip, and a green run full of skips is not a pass.
       - name: Tests
-        run: bun test
+        run: bun test tests
 
       - name: Typecheck
         run: bunx tsc --noEmit
