@@ -68,6 +68,27 @@ bun run start        # stdio MCP server exposing evaluate_delegation
 The tool surface is exactly one public tool. `needs_review` is a meaningful
 result and always explains why human review is required.
 
+## Run the live Wellknown smoke (optional)
+
+The core demo is network-free. A bounded read-only live smoke against the
+documented Wellknown HTTP API v1 is strictly opt-in:
+
+```bash
+GATEWAY_WELLKNOWN_LIVE=1 bun run smoke:wellknown
+```
+
+The adapter performs at most 2 GET requests (`/api/v1/search`,
+`/api/v1/agents/{handle}/status`), HTTPS-only with a host allowlist, a 10s
+per-request budget and a 512 KB response cap, no redirects. **Any** live
+outcome is a smoke PASS: the frozen invariant it verifies is that the live
+observation never affects the decision — a missing required check still yields
+`needs_review` and a demonstrably failed one still yields `rejected`, whether
+the service reported `live`, degraded to `unavailable` or answered garbage.
+
+Observed in practice: when the upstream search endpoint hangs, the smoke
+records `unavailable` with a timeout note and the decision is unchanged —
+exactly the degradation behavior the policy was designed for.
+
 ## Checks
 
 ```bash
@@ -84,7 +105,7 @@ bun run lint
 | Contract Builder | `feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33` (`main` at Slice 6) | engine `0.1.0`; pinned SHA re-selected at the official build-window start |
 | UIA | `ffe2e91c033100c84ecf6414ab180a45b32ed058` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3 |
 | MCP SDK | `@modelcontextprotocol/sdk` 1.32.2 | locked via `bun.lock` |
-| Wellknown | fixture bundle only | no network in this MVP; live smoke requires separate docs revalidation |
+| Wellknown | fixture bundle only (core demo) | live smoke opt-in via `GATEWAY_WELLKNOWN_LIVE=1`; docs revalidated 2026-12-12 (API v1 shapes, anonymous 30 req/min) |
 
 Both canonical repositories are used as **pinned dependencies** with organizer
 approval; their specifications and repositories remain unchanged.
