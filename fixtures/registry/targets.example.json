@@ -1,0 +1,16 @@
+{
+  "$comment": "EXAMPLE runtime target registry (Issue #45, option 3). This file is the RUNTIME path: pass its path via `evaluateDelegation(..., { targetRegistryPath })`. Every entry here is externally supplied data, so until #23 verifies signatures a runtime entry may only declare `attestation: \"none\"`, and that caps the verdict at needs_review — no combination of passing checks lifts it. Keep this file in the repo root or anywhere outside your reviewable source; the loader confines evidence pointers to the repository root either way.",
+  "registryVersion": "targets:local:v1",
+  "targets": [
+    {
+      "targetRef": "target:demo.analysis-agent",
+      "participantId": "participant:demo.analysis-agent",
+      "identityVersionId": "idv:demo.analysis-agent@1",
+      "originVersionId": "idv:demo.analysis-agent@origin",
+      "evidenceFixturePath": "fixtures/targets/demo-analysis-agent.json",
+      "description": "Same evidence as the built-in demo target, loaded through the runtime path: registered, but not trusted.",
+      "wellknownHandle": "@demo/analysis-agent",
+      "attestation": "none"
+    }
+  ]
+}

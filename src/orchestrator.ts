@@ -18,7 +18,13 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { type CbAdapterConfig, contractCheckFromRun, runCbEvaluation } from "./adapters/cbAdapter.js";
-import { defaultUiaRoot, evaluateUiaProof, loadUia, type UiaAdapterConfig } from "./adapters/uiaAdapter.js";
+import {
+  defaultUiaRoot,
+  evaluateUiaProof,
+  loadUia,
+  type UiaAdapterConfig,
+  type UiaProofOutcome,
+} from "./adapters/uiaAdapter.js";
 import {
   evaluateWellknownObservation,
   type WellknownEvaluationInput,
@@ -34,7 +40,7 @@ import {
 import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { makeCheck } from "./evidence.js";
-import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
+import { evaluatePolicy, type PolicyEvaluation, type VerdictCeiling } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
   type PolicyProfileEntry,
@@ -46,6 +52,16 @@ import {
   type TaskContractEntry,
 } from "./registry.js";
 import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } from "./reviews.js";
+import {
+  BUILT_IN_TARGET_REGISTRY,
+  canonicalId,
+  loadTargetRegistry,
+  type RuntimeTargetEntry,
+  readTargetEvidence,
+  type TargetEvidence,
+  type TargetRegistry,
+  TargetRegistryError,
+} from "./targetRegistry.js";
 import type { Decision, EvidenceCheck } from "./types.js";
 
 export interface DelegationRequest {
@@ -89,6 +105,21 @@ export interface DelegationDecision {
    * input. Absent (not null) otherwise.
    */
   readonly conformance?: ConformanceExplanation;
+  /**
+   * The target definition that was evaluated (Issue #45): the identity the
+   * binding was checked against and the evidence document it came from. This is
+   * metadata about the decision, not evidence — it never reaches the policy.
+   * On the runtime path it is the runtime entry's, on the demo path the
+   * built-in one's; it exists so an auditor can see there was no substitution.
+   */
+  readonly targetDefinition?: {
+    readonly source: "built-in" | "runtime";
+    readonly targetRef: string;
+    readonly participantId: string;
+    readonly identityVersionId: string;
+    readonly originVersionId: string;
+    readonly evidenceFixturePath: string;
+  };
   readonly reproducibility: {
     readonly gatewaySource: string;
     readonly cbSource: string;
@@ -105,6 +136,9 @@ export interface DelegationDecision {
      * Null when the registry could not be read (no trust configuration).
      */
     readonly assessorRegistryDigest: string | null;
+    /** Runtime target registry the target was resolved against (Issue #45). */
+    readonly targetRegistry: string;
+    readonly targetRegistryDigest: string | null;
     readonly gatewayDomain: string;
     readonly note: string;
   };
@@ -119,6 +153,17 @@ export interface OrchestratorConfig {
   readonly wellknownFixturePath?: string;
   /** Overrides the local assessor registry path (Issue #22). */
   readonly assessorRegistryPath?: string;
+  /** Overrides the runtime target registry path (Issue #45). */
+  readonly targetRegistryPath?: string;
+  /**
+   * TEST SEAM overrides the demo path's built-in registry (Issue #45, F-06).
+   *
+   * Exists so the drift guard between the static and built-in demo definitions
+   * can be exercised end to end: with the real constant there is no way to make
+   * the two disagree without editing source. Test-only; the production demo path
+   * always uses `BUILT_IN_TARGET_REGISTRY`, and the runtime path ignores this.
+   */
+  readonly builtInTargetRegistryOverride?: TargetRegistry;
   /** Path to an append-only JSONL operator review store (human review loop). */
   readonly reviewStorePath?: string;
   /** Path to an append-only JSONL audit ledger (Issue #17). */
@@ -187,11 +232,21 @@ export interface DecisionIdMaterial {
   readonly evaluatedAt: string;
   readonly request: DelegationRequest;
   readonly trustBasis: string | null;
+  /**
+   * The runtime target registry's identity (Issue #45): which registry entry
+   * pointed at which evidence. Same rule as trustBasis — part of what the id
+   * binds, so two decisions made under different registries cannot share an id.
+   */
+  readonly targetRegistry: string | null;
 }
 
 export function decisionIdFromMaterial(material: DecisionIdMaterial): string {
   const digest = createHash("sha256").update(canonicalize(material)).digest("hex");
   return `decision:sha256:${digest.slice(0, 16)}`;
+}
+
+function targetRegistryIdentityOf(registry: TargetRegistry | null): string | null {
+  return registry?.digest ?? null;
 }
 
 function decisionIdFor(
@@ -200,19 +255,24 @@ function decisionIdFor(
   decision: Decision,
   evaluatedAt: string,
   registry: AssessorRegistry | null,
+  targets: TargetRegistry | null,
 ): string {
   return decisionIdFromMaterial({
     checks,
     decision,
     evaluatedAt,
     request,
+    targetRegistry: targetRegistryIdentityOf(targets),
     // A decision that could not read the registry still binds "no registry":
     // null is a value, not an omission.
     trustBasis: registry?.digest ?? null,
   });
 }
 
-function reproducibilityMetadata(registry: AssessorRegistry | null): DelegationDecision["reproducibility"] {
+function reproducibilityMetadata(
+  registry: AssessorRegistry | null,
+  targets: TargetRegistry | null,
+): DelegationDecision["reproducibility"] {
   return {
     gatewaySource: "trust-aware-agent-gateway (this checkout; pinned at submission)",
     cbSource: "contract-builder (pinned SHA at build-window start; see docs/spike-cb-adapter.md)",
@@ -225,12 +285,66 @@ function reproducibilityMetadata(registry: AssessorRegistry | null): DelegationD
     trustedAssessors: registry === null ? [] : trustedAssessorIds(registry),
     assessorRegistry: registry?.source ?? "unresolved",
     assessorRegistryDigest: registry?.digest ?? null,
+    targetRegistry: targets?.source ?? "unresolved",
+    targetRegistryDigest: targets?.digest ?? null,
     gatewayDomain: GATEWAY_DOMAIN,
     note:
       registry === null
         ? "The assessor registry could not be read; no assessor was trusted for this decision."
         : "Trust in these assessors is a local demo assumption recorded in the assessor registry, not a protocol or global trust decision.",
   };
+}
+
+/**
+ * Compares a registry entry with the evidence document it points at (audit
+ * F-01 of the second round).
+ *
+ * Every field the proof depends on is checked, not just the participant and the
+ * identity version: `originVersionId` is what the required lineage proof has to
+ * reach, so an entry declaring one origin while its evidence declares another
+ * would have the proof silently evaluated against a value the registry never
+ * stated. The registry entry is authoritative — a disagreement is refused, not
+ * resolved in favour of either side.
+ *
+ * Returns the first disagreement in a readable form, or null when they agree.
+ */
+function targetEvidenceDisagreement(entry: RuntimeTargetEntry, evidence: TargetEvidence): string | null {
+  const pairs: [string, string, string][] = [
+    ["participantId", canonicalId(entry.participantId), canonicalId(evidence.binding.participantId)],
+    ["identityVersionId", entry.identityVersionId, evidence.binding.identityVersionId],
+    ["originVersionId", entry.originVersionId, evidence.originVersionId],
+  ];
+  for (const [field, declared, bound] of pairs) {
+    if (declared !== bound) {
+      return `${field}: registry "${declared}" vs evidence "${bound}"`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Compares the two demo-path representations of one target (audit F-02).
+ *
+ * The static registry (`TARGET_REGISTRY`) makes a ref resolvable and carries the
+ * identity metadata; the built-in registry (`BUILT_IN_TARGETS`) carries the
+ * evidence pointer. They are two copies of the same fact, so they are checked
+ * against each other rather than trusted to stay in sync. Returns the first
+ * disagreement, or null.
+ */
+export function targetDefinitionDrift(staticEntry: TargetEntry, builtIn: RuntimeTargetEntry): string | null {
+  const pairs: [string, string, string][] = [
+    ["participantId", staticEntry.participantId, builtIn.participantId],
+    ["identityVersionId", staticEntry.identityVersionId, builtIn.identityVersionId],
+    ["originVersionId", staticEntry.originVersionId, builtIn.originVersionId],
+    ["evidenceFixturePath", staticEntry.evidenceFixturePath, builtIn.evidenceFixturePath],
+    ["wellknownHandle", staticEntry.wellknownHandle ?? "", builtIn.wellknownHandle ?? ""],
+  ];
+  for (const [field, left, right] of pairs) {
+    if (canonicalId(String(left)) !== canonicalId(String(right))) {
+      return `${field}: static "${String(left)}" vs built-in "${String(right)}"`;
+    }
+  }
+  return null;
 }
 
 function needsReviewResolution(
@@ -241,7 +355,7 @@ function needsReviewResolution(
   return {
     decision: "needs_review",
     // Resolution failed before the registry was read; the id says so explicitly.
-    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt, null),
+    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt, null, null),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -252,7 +366,7 @@ function needsReviewResolution(
     resolutionErrors: errors,
     reasons: ["Local reference resolution failed; the delegation cannot be evaluated safely.", ...errors],
     limitations: ["Registry lookups are local and fail closed on unknown references."],
-    reproducibility: reproducibilityMetadata(null),
+    reproducibility: reproducibilityMetadata(null, null),
   };
 }
 
@@ -267,12 +381,20 @@ export async function evaluateDelegation(
   const evaluatedAt = new Date(config.now ?? Date.now()).toISOString();
   // Resolved below; a registry miss returns before any of them is read.
   let task: TaskContractEntry;
-  let target: TargetEntry;
   let policyProfile: PolicyProfileEntry;
+  // The built-in target entry, resolved ONLY on the demo path (Issue #45,
+  // audit F-01/F-02): the static registry is not a gate for runtime targets and
+  // is never a second source of identity metadata.
+  let demoTarget: TargetEntry | null = null;
   try {
     task = resolveTaskRef(request.taskRef);
-    target = resolveTargetRef(request.targetRef);
     policyProfile = resolvePolicyProfile(request.policyProfile);
+    // Task and policy-profile resolution are unchanged. The target is resolved
+    // here only when no runtime registry is in play; on the runtime path the
+    // validated runtime entry is the single source of target metadata.
+    if (config.targetRegistryPath === undefined) {
+      demoTarget = resolveTargetRef(request.targetRef);
+    }
   } catch (error) {
     // A resolution failure is still a completed decision, so it follows the
     // same audit contract as every other outcome: an operator reading the
@@ -293,6 +415,208 @@ export async function evaluateDelegation(
 
   const checks: EvidenceCheck[] = [];
 
+  // Issue #45, option 3: the ORIGIN of the target data is established by which
+  // loading path runs, never by anything the data declares.
+  //
+  //   demo path (default)      — the built-in registry compiled from the reviewed
+  //                              demo fixtures; no verdict ceiling; demo.strict
+  //                              behaves exactly as it always has.
+  //   runtime path (an explicit
+  //   config field)            — an externally supplied registry; every entry is
+  //                              attested "none" until #23, so the verdict is
+  //                              capped at needs_review by policy.
+  //
+  // There is deliberately no `origin`/`trusted` field on an entry and no
+  // caller-controlled promotion: a flag that turns runtime data into reviewed
+  // data is exactly the bypass this design forbids. The two paths never merge —
+  // a failing runtime load fails closed and never falls back to the built-in
+  // registry.
+  //
+  // Audit F-01/F-02: the resolved target is ONE object from ONE source. The
+  // runtime entry's participantId / identityVersionId / originVersionId /
+  // evidenceFixturePath are taken together as the target definition, and are not
+  // mixed with the static registry (which is consulted on the demo path only).
+  let targetRegistry: TargetRegistry | null = null;
+  let resolvedTarget: RuntimeTargetEntry | null = null;
+  // Set when the demo path's two representations of one target disagree; the
+  // proof is withheld for the same reason as any other unestablished definition.
+  let demoDefinitionDrifted = false;
+  const runtimePath = config.targetRegistryPath;
+
+  if (runtimePath !== undefined) {
+    // Runtime path: the validated entry IS the target.
+    try {
+      targetRegistry = loadTargetRegistry(REPO_ROOT, runtimePath);
+      const wanted = canonicalId(request.targetRef);
+      resolvedTarget = targetRegistry.targets.find((entry) => entry.targetRef === wanted) ?? null;
+      if (resolvedTarget === null) {
+        // Unknown inside the operator's own registry: fail closed, and do NOT
+        // try the built-in list — that would silently evaluate a target the
+        // operator did not register.
+        checks.push(
+          makeCheck({
+            check: "identity",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              `Target "${request.targetRef}" is not in the runtime registry (${targetRegistry.source}); the delegation cannot be evaluated.`,
+            ],
+          }),
+        );
+      }
+    } catch (error) {
+      checks.push(
+        makeCheck({
+          check: "identity",
+          status: "error",
+          source: "target-registry",
+          diagnostics: [
+            `Runtime target registry could not be read (fail-closed, no fallback): ${
+              error instanceof TargetRegistryError
+                ? `${error.message} ${(error.problems ?? []).join("; ")}`
+                : error instanceof Error
+                  ? error.message
+                  : String(error)
+            }`,
+          ],
+        }),
+      );
+    }
+  } else {
+    // Demo path: the built-in registry is the only source, and it must agree
+    // with the static registry entry that made the request resolvable. Two
+    // representations of one target is how F-02 drift starts; this is the single
+    // place that proves they are the same target.
+    targetRegistry = config.builtInTargetRegistryOverride ?? BUILT_IN_TARGET_REGISTRY;
+    resolvedTarget =
+      targetRegistry.targets.find((entry) => entry.targetRef === canonicalId(request.targetRef)) ?? null;
+    if (resolvedTarget === null) {
+      // In the static registry but not in the built-in one: a real drift, and
+      // not something to paper over by evaluating with half the metadata.
+      demoDefinitionDrifted = true;
+      checks.push(
+        makeCheck({
+          check: "identity",
+          status: "error",
+          source: "target-registry",
+          diagnostics: [
+            `Target "${request.targetRef}" resolves in the static registry but has no built-in registry entry; the two target definitions have drifted.`,
+          ],
+        }),
+      );
+    } else if (demoTarget !== null) {
+      const drift = targetDefinitionDrift(demoTarget, resolvedTarget);
+      if (drift !== null) {
+        // F-06: drift is the same epistemic failure as a registry/evidence
+        // mismatch — two definitions of one target — so it also withholds the
+        // proof. Setting only an error check would leave UIA running against
+        // whichever copy happened to be resolved.
+        demoDefinitionDrifted = true;
+        checks.push(
+          makeCheck({
+            check: "identity",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              `Built-in registry entry for "${request.targetRef}" disagrees with the static registry entry (${drift}); refusing to evaluate a target assembled from two definitions.`,
+            ],
+          }),
+        );
+      }
+    }
+  }
+
+  // Issue #45, audit F-01/F-02: ONE snapshot, fully validated, then evaluated.
+  //
+  // The evidence is read exactly once. The complete target definition — every
+  // field the proof depends on — is checked against that same parsed object, and
+  // the object is what the proof receives. Nothing is re-read between the
+  // validation and the evaluation, so the document that was validated is
+  // literally the document that is evaluated; a file rewritten between two
+  // reads cannot produce a validated-then-substituted pair.
+  //
+  // The registry entry is authoritative for the target definition: the proof is
+  // evaluated against the entry's participant/identity/origin, and evidence that
+  // disagrees with any of them is refused rather than silently preferred.
+  let evidence: TargetEvidence = {
+    binding: { participantId: "", identityVersionId: "" },
+    originVersionId: "",
+    descriptors: [],
+    assessments: [],
+  };
+  // Issue #45 F-05 (round 4): the invariant is broader than one mismatch branch —
+  // the proof may run ONLY when one unambiguous target definition has been
+  // established. So this is a positive precondition, not a flag set on one
+  // failure path: it starts false and is set true exactly when an entry exists,
+  // its evidence was read, and the two agree. Every other way of failing to get
+  // there (no entry, unreadable evidence, contradictory evidence, demo drift)
+  // leaves it false, and the proof is skipped with an explicit reason.
+  let targetDefinitionEstablished = false;
+  if (demoDefinitionDrifted) {
+    checks.push(
+      makeCheck({
+        check: "identity",
+        status: "error",
+        source: "target-registry",
+        diagnostics: [
+          "Not evaluated: the demo target's static and built-in definitions disagree, so no single target definition was established.",
+        ],
+      }),
+    );
+  } else if (resolvedTarget === null) {
+    // Already reported by the resolution block above (unknown ref / unreadable
+    // registry); record the consequence here so the reason is on the decision.
+    checks.push(
+      makeCheck({
+        check: "identity",
+        status: "error",
+        source: "target-registry",
+        diagnostics: [
+          "Not evaluated: no target entry could be resolved, so there is no target definition to evaluate.",
+        ],
+      }),
+    );
+  } else {
+    try {
+      const snapshot = readTargetEvidence(REPO_ROOT, resolvedTarget);
+      const disagreement = targetEvidenceDisagreement(resolvedTarget, snapshot);
+      if (disagreement !== null) {
+        // F-05: an inconsistency between the registry entry and its evidence is
+        // NOT a demonstrated violation by the target — it is the gateway's
+        // inability to establish WHICH target it is evaluating. So: an `error`
+        // status (never `failed`, which the policy reads as a violation and
+        // turns into `rejected`), and the proof is not invoked at all. Nothing
+        // here says the target is untrustworthy; it says this evaluation cannot
+        // establish a trustworthy one.
+        checks.push(
+          makeCheck({
+            check: "identity",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              `Cannot evaluate ${resolvedTarget.targetRef}: the registry entry and its evidence describe different targets (${disagreement}). The delegation was not evaluated — this is a configuration error, not a finding about the target.`,
+            ],
+          }),
+        );
+      } else {
+        // The validated snapshot is what the proof gets — same object, no re-read.
+        evidence = snapshot;
+        targetDefinitionEstablished = true;
+      }
+    } catch (error) {
+      checks.push(
+        makeCheck({
+          check: "identity",
+          status: "error",
+          source: "target-registry",
+          diagnostics: [
+            `Not evaluated: the target evidence could not be read (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
+          ],
+        }),
+      );
+    }
+  }
+
   // R1: real Contract Builder evaluation on a controlled temp workspace.
   const cbRepoRoot =
     config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "";
@@ -312,20 +636,20 @@ export async function evaluateDelegation(
   const contractCheck = contractCheckFromRun(contractRun, task.contractFixturePath);
   checks.push(contractCheck);
 
-  // R2/R3: real UIA identity + provenance proof from the target evidence fixture.
-  const evidence = JSON.parse(readFileSync(path.resolve(REPO_ROOT, target.evidenceFixturePath), "utf8")) as {
-    binding: { participantId: string; identityVersionId: string };
-    originVersionId: string;
-    descriptors: unknown[];
-    assessments: unknown[];
-  };
+  // R2/R3: real UIA identity + provenance proof, from the evidence document the
+  // runtime registry points at. The pointer was confined to the repository root
+  // at load; the read is confined again here, through a handle whose real path
+  // is verified (Issue #45, invariant IV).
+  // `evidence` is the snapshot validated above — deliberately NOT re-read here
+  // (audit F-02): the document the consistency check approved is the document
+  // the proof evaluates.
   const uiaRoot =
     config.uiaRoot ?? (await import("./adapters/uiaAdapter.js")).defaultUiaRoot(REPO_ROOT) ?? undefined;
   // Human review loop (Issue #18): recorded operator verdicts on this target
   // are passed as UIA LocalAcceptanceRecords. They may satisfy an
   // *insufficient* provenance rule; they never override failed/error checks.
   let acceptanceRecords: StoredAcceptanceRecord[] = [];
-  if (config.reviewStorePath !== undefined && target !== undefined) {
+  if (config.reviewStorePath !== undefined && resolvedTarget !== null) {
     try {
       const store = new FileReviewStore(config.reviewStorePath);
       // Issue #24: lifecycle updates append a new entry with the same
@@ -344,7 +668,8 @@ export async function evaluateDelegation(
       }
       acceptanceRecords = [...latest.values()].filter(
         (entry) =>
-          String((entry.record as Record<string, unknown>).subject_version_id) === target.identityVersionId,
+          String((entry.record as Record<string, unknown>).subject_version_id) ===
+          resolvedTarget.identityVersionId,
       );
     } catch (error) {
       checks.push(
@@ -387,40 +712,75 @@ export async function evaluateDelegation(
     );
   }
 
-  const uiaOutcome = await evaluateUiaProof(
-    {
-      binding: target
-        ? { participantId: target.participantId, identityVersionId: target.identityVersionId }
-        : evidence.binding,
-      originVersionId: evidence.originVersionId,
-      descriptors: evidence.descriptors,
-      assessments: evidence.assessments,
-      ...(acceptanceRecords.length === 0
-        ? {}
-        : {
-            acceptanceRecords: acceptanceRecords.map((entry) => ({
-              record: entry.record,
-              lifecycleState: entry.lifecycleState,
-            })),
-            reviewContextScope: localAcceptance?.contextScope ?? REVIEW_CONTEXT_SCOPE,
-            localAcceptance,
+  // F-05: no proof is run when the target definition could not be established.
+  // Running it would evaluate one of two contradictory documents and report a
+  // result about a target nobody agreed on. The identity/provenance placeholders
+  // below keep the policy's required checks unestablishable (never `ok`), so the
+  // outcome is a fail-closed needs_review with an explicit diagnostic.
+  const uiaOutcome: UiaProofOutcome =
+    targetDefinitionEstablished === false
+      ? {
+          identity: makeCheck({
+            check: "identity",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              "Not evaluated: no unambiguous target definition was established, so no proof was run.",
+            ],
           }),
-    },
-    REPO_ROOT,
-    {
-      ...(uiaRoot === undefined ? {} : { uiaRoot }),
-      // With an unreadable registry the list is empty on purpose: no assessor may
-      // vouch, so no claim can be established and the proof cannot pass.
-      trustedAssessors: assessorRegistry === null ? [] : trustedAssessorIds(assessorRegistry),
-    } satisfies UiaAdapterConfig,
-  );
+          provenance: makeCheck({
+            check: "provenance",
+            status: "error",
+            source: "target-registry",
+            diagnostics: [
+              "Not evaluated: no unambiguous target definition was established, so no proof was run.",
+            ],
+          }),
+        }
+      : await evaluateUiaProof(
+          {
+            // Audit F-01: the binding under evaluation is the RESOLVED entry's —
+            // on the runtime path, the runtime entry's, never the static registry's.
+            binding: resolvedTarget
+              ? {
+                  participantId: resolvedTarget.participantId,
+                  identityVersionId: resolvedTarget.identityVersionId,
+                }
+              : evidence.binding,
+            // The snapshot was checked against the registry entry's originVersionId
+            // above; equal by construction here. The registry entry is authoritative,
+            // so the value handed to the proof is the one the registry declares.
+            originVersionId: resolvedTarget?.originVersionId ?? evidence.originVersionId,
+            descriptors: evidence.descriptors,
+            assessments: evidence.assessments,
+            ...(acceptanceRecords.length === 0
+              ? {}
+              : {
+                  acceptanceRecords: acceptanceRecords.map((entry) => ({
+                    record: entry.record,
+                    lifecycleState: entry.lifecycleState,
+                  })),
+                  reviewContextScope: localAcceptance?.contextScope ?? REVIEW_CONTEXT_SCOPE,
+                  localAcceptance,
+                }),
+          },
+          REPO_ROOT,
+          {
+            ...(uiaRoot === undefined ? {} : { uiaRoot }),
+            // With an unreadable registry the list is empty on purpose: no assessor may
+            // vouch, so no claim can be established and the proof cannot pass.
+            trustedAssessors: assessorRegistry === null ? [] : trustedAssessorIds(assessorRegistry),
+          } satisfies UiaAdapterConfig,
+        );
   checks.push(uiaOutcome.identity, uiaOutcome.provenance);
 
   // R4 (optional): fixture-backed Wellknown discovery/observation context.
   if (request.includeWellknownObservation === true) {
     const wellknownInput: WellknownEvaluationInput = {
       requested: true,
-      ...(target?.wellknownHandle === undefined ? {} : { handle: target.wellknownHandle }),
+      // The handle is metadata on the RESOLVED entry (audit F-01): a runtime
+      // target's own handle, never the static registry's.
+      ...(resolvedTarget?.wellknownHandle === undefined ? {} : { handle: resolvedTarget.wellknownHandle }),
       source: loadWellknownSource(config),
       evaluatedAt: config.now ?? Date.now(),
     };
@@ -435,7 +795,24 @@ export async function evaluateDelegation(
     );
   }
 
-  const policy = evaluatePolicy(checks, policyProfile);
+  // Issue #45, invariant I: unsigned evidence on a runtime-registry entry caps
+  // the verdict at needs_review. The ceiling is data from the registry, applied
+  // by the policy — not a post-hoc edit of the result here, so nothing
+  // downstream can claim to have "lifted" it.
+  // The ceiling belongs to the RUNTIME PATH, not to the entries: it exists
+  // because runtime data has no verification path, and the demo's built-in
+  // fixtures are the material demo.strict's rules were written against.
+  const verdictCeiling: VerdictCeiling | undefined =
+    runtimePath === undefined || resolvedTarget === null
+      ? undefined
+      : resolvedTarget.attestation === "none"
+        ? {
+            maxDecision: "needs_review" as const,
+            reason: `target ${resolvedTarget.targetRef} came from a runtime registry with attestation "none": its evidence is declared, not verified, so no combination of passing checks can make it accepted until a verifier exists (#23)`,
+          }
+        : undefined;
+
+  const policy = evaluatePolicy(checks, policyProfile, verdictCeiling);
 
   // Observability, not evidence: a leaked workspace is the gateway's own
   // side-effect, so it must not enter `checks`, `limitations` or the policy.
@@ -461,7 +838,14 @@ export async function evaluateDelegation(
 
   const result = {
     decision: policy.decision,
-    decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt, assessorRegistry),
+    decisionId: decisionIdFor(
+      request,
+      checks,
+      policy.decision,
+      evaluatedAt,
+      assessorRegistry,
+      targetRegistry,
+    ),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -474,7 +858,19 @@ export async function evaluateDelegation(
     limitations: [...policy.limitations],
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
-    reproducibility: reproducibilityMetadata(assessorRegistry),
+    ...(resolvedTarget === null
+      ? {}
+      : {
+          targetDefinition: {
+            source: (runtimePath === undefined ? "built-in" : "runtime") as "built-in" | "runtime",
+            targetRef: resolvedTarget.targetRef,
+            participantId: resolvedTarget.participantId,
+            identityVersionId: resolvedTarget.identityVersionId,
+            originVersionId: resolvedTarget.originVersionId,
+            evidenceFixturePath: resolvedTarget.evidenceFixturePath,
+          },
+        }),
+    reproducibility: reproducibilityMetadata(assessorRegistry, targetRegistry),
   };
   return persistDecision(result, config);
 }

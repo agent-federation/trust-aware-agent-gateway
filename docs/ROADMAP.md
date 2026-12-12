@@ -54,6 +54,12 @@ Still open here: a **second** assessor with real (even if only locally signed)
 evidence, so a decision visibly depends on *which* assessor vouched rather than
 on one fixed anchor. That needs #23 for the evidence side.
 
+### 6b. Runtime task/target registries — **Phase 1 implemented (Issue #45)**
+The built-in registry is code and the runtime registry is file-loaded through a
+separate path; runtime entries are capped at `needs_review` and limited to
+`attestation: "none"`. Phase 2 is #23 (verification); only then can a runtime
+entry claim cryptographic attestation and reach `accepted`.
+
 ### 7. Signed evidence bundles
 Sign the target/assessment fixtures (UIA credentials or detached signatures)
 so `needs_review`-derived human verdicts and trusted assessments are

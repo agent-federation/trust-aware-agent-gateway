@@ -502,6 +502,7 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
         invocations: VALID,
         policyProfile: "demo.strict",
       },
+      targetRegistry: "sha256:tttt",
     };
     const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
     const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });
