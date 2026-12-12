@@ -1,11 +1,29 @@
 // Public API barrel for the gateway core (Slice 1).
 // No CB/UIA imports; adapters arrive in Slices 2–3.
 
+export type {
+  ConformanceDelta,
+  ConformanceDiff,
+  ConformanceExplanation,
+  ConformanceFinding,
+  ExplainedConformance,
+  UnexplainedConformance,
+} from "./conformance.js";
+export {
+  CONFORMANCE_SOURCE,
+  CONFORMANCE_VERSION,
+  captureConformanceRun,
+  conformanceDigest,
+  describeDelta,
+  diffConformance,
+  explainConformance,
+  formatConformance,
+} from "./conformance.js";
 export type { CheckInput } from "./evidence.js";
 export { makeCheck } from "./evidence.js";
 export type { PolicyEvaluation, PolicyRuleOutcome, RequiredCheck } from "./policy.js";
 export { evaluatePolicy, POLICY_PROFILE, POLICY_REVISION, REQUIRED_CHECKS } from "./policy.js";
-export type { PolicyProfileEntry, TargetEntry, TaskContractEntry } from "./registry.js";
+export type { InvocationEntity, PolicyProfileEntry, TargetEntry, TaskContractEntry } from "./registry.js";
 export {
   DISALLOWED_CLAIMS,
   GATEWAY_DOMAIN,

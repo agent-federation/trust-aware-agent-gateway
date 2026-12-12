@@ -133,6 +133,85 @@ describe("evaluateDelegation (end-to-end, real CB + UIA)", () => {
   });
 });
 
+describe("conformance explanation (Issue #25)", () => {
+  test("off by default: no conformance field, response shape unchanged", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: INVALID,
+        policyProfile: "demo.strict",
+      },
+      config(),
+    );
+    expect(result.decision).toBe("rejected");
+    expect("conformance" in result).toBe(false);
+  });
+
+  test("requested on a rejected contract: the diff explains what changed, decision unchanged", async () => {
+    const request = {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent",
+      invocations: INVALID,
+      policyProfile: "demo.strict",
+    };
+    const withExplanation = await evaluateDelegation(request, { ...config(), explainConformance: true });
+    const without = await evaluateDelegation(request, config());
+    expect(withExplanation.decision).toBe("rejected");
+    expect(withExplanation.decisionId).toBe(without.decisionId);
+    expect(withExplanation.conformance?.outcome).toBe("diff");
+    if (withExplanation.conformance?.outcome !== "diff") return;
+    expect(withExplanation.conformance.baselineRef).toBe("task:demo.analysis");
+    expect(withExplanation.conformance.diffs.map((delta) => delta.kind)).toEqual(["rule_appeared"]);
+    expect(withExplanation.conformance.diffs[0]?.code).toBe("demo.invocation.payload-kind-mismatch");
+  });
+
+  test("requested on an accepted delegation: nothing to explain, no field", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: VALID,
+        policyProfile: "demo.strict",
+      },
+      { ...config(), explainConformance: true },
+    );
+    expect(result.decision).toBe("accepted");
+    expect("conformance" in result).toBe(false);
+  });
+
+  test("requested on an identity rejection: the contract passed, so no contract diff", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.mismatched-agent",
+        invocations: VALID,
+        policyProfile: "demo.strict",
+      },
+      { ...config(), explainConformance: true },
+    );
+    expect(result.decision).toBe("rejected");
+    expect(result.checks.find((check) => check.check === "contract")?.status).toBe("ok");
+    expect("conformance" in result).toBe(false);
+  });
+
+  test("no reference known / CB unavailable: the decision is untouched and nothing is invented", async () => {
+    const result = await evaluateDelegation(
+      {
+        taskRef: "task:demo.analysis",
+        targetRef: "target:demo.analysis-agent",
+        invocations: INVALID,
+        policyProfile: "demo.strict",
+      },
+      // A CB root that does not exist: the contract check errors, so the
+      // explanation is not attempted at all (fail-closed, no fabricated diff).
+      { now: DEMO_NOW, explainConformance: true, cbRepoRoot: "/nonexistent/contract-builder" },
+    );
+    expect(result.decision).toBe("needs_review");
+    expect("conformance" in result).toBe(false);
+  });
+});
+
 describe("decision response invariants", () => {
   test("decisionId is deterministic and content-bound", async () => {
     const request = {

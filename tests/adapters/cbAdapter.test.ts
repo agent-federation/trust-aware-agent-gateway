@@ -14,8 +14,10 @@ import {
   type CbRunCommand,
   type CbRunOutput,
   classifyCbOutput,
+  contractCheckFromRun,
   defaultCbRepoRoot,
   materializeWorkspace,
+  runCbEvaluation,
   runContractCheck,
 } from "../../src/adapters/cbAdapter.js";
 
@@ -96,6 +98,53 @@ describe("classifyCbOutput (pure, frozen mapping)", () => {
       expect(outcome.diagnostics).toEqual(["payload kind mismatch"]);
       expect(outcome.identity).toBeNull();
     }
+  });
+
+  test("diagnostic entries keep code, file and pointer verbatim (Issue #25)", () => {
+    const document = {
+      mode: "draft",
+      exitCode: 1,
+      blockedBy: "errors",
+      written: false,
+      output: "x",
+      identity: { inputDigest: "sha256:abc" },
+      diagnostics: [
+        {
+          severity: "error",
+          code: "ERR_SCHEMA",
+          file: "invocation.yml",
+          pointer: "/invocations/0/id",
+          message: "m",
+        },
+        // CB's rule diagnostics point at the document root: "" is a reported
+        // value, not an absent pointer.
+        { severity: "error", code: "demo.x.y", file: "invocation.yml", pointer: "", message: "r" },
+      ],
+    };
+    const outcome = classifyCbOutput(outputOf(JSON.stringify(document), 1));
+    expect(outcome.kind).toBe("failed");
+    if (outcome.kind !== "failed") return;
+    expect(outcome.entries.map((entry) => [entry.code, entry.file, entry.pointer])).toEqual([
+      ["ERR_SCHEMA", "invocation.yml", "/invocations/0/id"],
+      ["demo.x.y", "invocation.yml", ""],
+    ]);
+    expect(outcome.entries.every((entry) => entry.field === null)).toBe(true);
+    // The frozen message list is unchanged by the structured form.
+    expect(outcome.diagnostics).toEqual(["m", "r"]);
+  });
+
+  test("a string diagnostic element gets no synthetic code", () => {
+    const outcome = classifyCbOutput(
+      outputOf(
+        JSON.stringify({ exitCode: 1, blockedBy: "errors", identity: null, diagnostics: ["plain"] }),
+        1,
+      ),
+    );
+    expect(outcome.kind).toBe("failed");
+    if (outcome.kind !== "failed") return;
+    expect(outcome.entries[0]?.code).toBe("");
+    expect(outcome.entries[0]?.file).toBeNull();
+    expect(outcome.entries[0]?.message).toBe("plain");
   });
 
   test("JSON that is neither document type -> error (no fabricated failure)", () => {
@@ -232,6 +281,66 @@ describe("runContractCheck (real pinned CB)", () => {
         },
       },
     );
+    expect(check.status).toBe("error");
+    expect(check.diagnostics[0]).toContain("spawn failed");
+  });
+});
+
+describe("runCbEvaluation (Issue #25 seam)", () => {
+  test.skipIf(!CB_AVAILABLE)("a completed failure returns entries and CB's input digest", async () => {
+    const run = await runCbEvaluation(
+      {
+        contractFixturePath: "fixtures/contracts/demo-analysis",
+        repoRoot: REPO_ROOT,
+        invocations: [
+          { id: "INVOKE-001", payload_kind: "audio-blob", relations: { target_task: "TASK-ANALYSIS" } },
+        ],
+      },
+      { cbRepoRoot: CB_REPO_ROOT ?? "/dev/null", timeoutMs: 60_000 },
+    );
+    expect(run.outcome.kind).toBe("failed");
+    expect(run.inputDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(run.diagnostics.map((entry) => entry.code)).toEqual(["demo.invocation.payload-kind-mismatch"]);
+    expect(run.diagnostics[0]?.file).toBe("invocation.yml");
+    // The mapped check is the one the adapter has always produced.
+    const check = contractCheckFromRun(run, "fixtures/contracts/demo-analysis");
+    expect(check.status).toBe("failed");
+    expect(check.source).toBe("contract-builder-cli");
+    expect(check.diagnostics).toEqual(run.diagnostics.map((entry) => entry.message));
+  });
+
+  test.skipIf(!CB_AVAILABLE)("a successful run has no entries and keeps CB's digest", async () => {
+    const run = await runCbEvaluation(
+      {
+        contractFixturePath: "fixtures/contracts/demo-analysis",
+        repoRoot: REPO_ROOT,
+        invocations: VALID_INVOCATIONS,
+      },
+      { cbRepoRoot: CB_REPO_ROOT ?? "/dev/null", timeoutMs: 60_000 },
+    );
+    expect(run.outcome.kind).toBe("ok");
+    expect(run.diagnostics).toEqual([]);
+    expect(run.inputDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  test("a spawn exception -> error outcome, no digest, no entries", async () => {
+    const run = await runCbEvaluation(
+      {
+        contractFixturePath: "fixtures/contracts/demo-analysis",
+        repoRoot: REPO_ROOT,
+        invocations: VALID_INVOCATIONS,
+      },
+      {
+        cbRepoRoot: CB_REPO_ROOT ?? "/dev/null",
+        run: async () => {
+          throw new Error("spawn failed");
+        },
+      },
+    );
+    expect(run.outcome.kind).toBe("error");
+    expect(run.inputDigest).toBeNull();
+    expect(run.diagnostics).toEqual([]);
+    const check = contractCheckFromRun(run, "x");
     expect(check.status).toBe("error");
     expect(check.diagnostics[0]).toContain("spawn failed");
   });

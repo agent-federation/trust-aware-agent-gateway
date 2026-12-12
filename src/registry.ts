@@ -13,11 +13,28 @@ export const GATEWAY_DOMAIN = "domain:demo.gateway";
 export const REQUIRED_CLAIMS = ["claim:target_binding", "claim:lineage_continuity"] as const;
 export const DISALLOWED_CLAIMS = ["PARENT_UNRESOLVED", "CYCLE_DETECTED"] as const;
 
+/** One invocation entity as the task-contract CB profile reads it. */
+export interface InvocationEntity {
+  readonly id: string;
+  readonly payload_kind: string;
+  readonly relations: { readonly target_task: string };
+}
+
 export interface TaskContractEntry {
   readonly taskRef: string;
   /** Checked-in CB project/profile fixture directory (repo-relative). */
   readonly contractFixturePath: string;
   readonly description: string;
+  /**
+   * The reference invocation this task's contract is written against (Issue
+   * #25). It is the checked-in `invocation.yml` example, not a copy: the
+   * conformance baseline must be the fixture's own document. Conformance
+   * diffing is only available for a task that declares one.
+   */
+  readonly baselineInvocation?: {
+    readonly invocations: readonly InvocationEntity[];
+    readonly description: string;
+  };
 }
 
 export interface TargetEntry {
@@ -43,6 +60,14 @@ const TASK_REGISTRY: readonly TaskContractEntry[] = [
     taskRef: "task:demo.analysis",
     contractFixturePath: "fixtures/contracts/demo-analysis",
     description: "Demo analysis-task contract (CB project fixture; Slice 2 materializes it).",
+    baselineInvocation: {
+      // Kept identical to fixtures/contracts/demo-analysis/invocation.yml by
+      // tests/conformance.test.ts, which rebuilds it from the fixture file.
+      invocations: [
+        { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+      ],
+      description: "The contract fixture's own invocation.yml example (valid against the profile).",
+    },
   },
 ];
 

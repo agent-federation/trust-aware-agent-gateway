@@ -7,6 +7,12 @@
 //
 // Fail-closed: registry resolution errors and adapter- thrown unexpected
 // errors yield `needs_review`, never an implicit accept.
+//
+// Issue #25 adds an optional conformance explanation to a rejected contract:
+// when `explainConformance` is requested and the contract check demonstrably
+// failed, the orchestrator runs the second (reference) CB evaluation and
+// attaches `conformance` — derived context for the caller. It is computed
+// after the decision and is not an input to it.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -20,6 +26,7 @@ import {
   type WellknownObservationFixture,
 } from "./adapters/wellknownAdapter.js";
 import { type AuditLedger, FileAuditLedger } from "./audit.js";
+import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { evaluatePolicy, type PolicyEvaluation } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -62,6 +69,13 @@ export interface DelegationDecision {
   readonly resolutionErrors: readonly string[];
   readonly reasons: readonly string[];
   readonly limitations: readonly string[];
+  /**
+   * Issue #25: what changed between the proposed invocation and the task's
+   * reference example, in CB's own terms. Present only when it was requested
+   * and the contract check failed; derived, not evidence, and never a policy
+   * input. Absent (not null) otherwise.
+   */
+  readonly conformance?: ConformanceExplanation;
   readonly reproducibility: {
     readonly gatewaySource: string;
     readonly cbSource: string;
@@ -88,6 +102,14 @@ export interface OrchestratorConfig {
   readonly auditLedger?: AuditLedger;
   /** Wall-clock now in ms; injectable for deterministic tests. */
   readonly now?: number;
+  /**
+   * Issue #25: additionally explain a rejected contract by diffing the
+   * proposed invocation against the task's reference example (two extra CB
+   * runs, both --no-write on temp workspaces). Off by default.
+   */
+  readonly explainConformance?: boolean;
+  /** Contract Builder root for the conformance runs; defaults to the contract check's root. */
+  readonly conformanceCbRepoRoot?: string;
 }
 
 function loadWellknownSource(config: OrchestratorConfig): WellknownFixtureSource {
@@ -200,19 +222,17 @@ export async function evaluateDelegation(
   const checks: EvidenceCheck[] = [];
 
   // R1: real Contract Builder evaluation on a controlled temp workspace.
-  checks.push(
-    await runContractCheck(
-      {
-        contractFixturePath: task.contractFixturePath,
-        repoRoot: REPO_ROOT,
-        invocations: [...request.invocations],
-      },
-      {
-        cbRepoRoot:
-          config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "",
-      },
-    ),
+  const cbRepoRoot =
+    config.cbRepoRoot ?? (await import("./adapters/cbAdapter.js")).defaultCbRepoRoot(REPO_ROOT) ?? "";
+  const contractCheck = await runContractCheck(
+    {
+      contractFixturePath: task.contractFixturePath,
+      repoRoot: REPO_ROOT,
+      invocations: [...request.invocations],
+    },
+    { cbRepoRoot },
   );
+  checks.push(contractCheck);
 
   // R2/R3: real UIA identity + provenance proof from the target evidence fixture.
   const evidence = JSON.parse(readFileSync(path.resolve(REPO_ROOT, target.evidenceFixturePath), "utf8")) as {
@@ -292,6 +312,19 @@ export async function evaluateDelegation(
   }
 
   const policy = evaluatePolicy(checks);
+
+  // Issue #25: explain a demonstrably failed contract. Computed after the
+  // policy, never fed into it; an explanation that cannot be produced is
+  // reported as such by explainConformance and changes nothing about the
+  // decision.
+  let conformance: ConformanceExplanation | undefined;
+  if (config.explainConformance === true && contractCheck.status === "failed") {
+    conformance = await explainConformance(
+      { taskRef: request.taskRef, repoRoot: REPO_ROOT, invocations: [...request.invocations] },
+      { cbRepoRoot: config.conformanceCbRepoRoot ?? cbRepoRoot },
+    );
+  }
+
   const result = {
     decision: policy.decision,
     decisionId: decisionIdFor(request, checks, policy.decision, evaluatedAt),
@@ -305,6 +338,7 @@ export async function evaluateDelegation(
     resolutionErrors: [],
     reasons: [...policy.reasons],
     limitations: [...policy.limitations],
+    ...(conformance === undefined ? {} : { conformance }),
     reproducibility: reproducibilityMetadata(),
   };
   if (config.auditLedger !== undefined) {

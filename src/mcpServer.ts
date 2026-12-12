@@ -11,6 +11,7 @@ import {
   DISCOVERY_LIMITATIONS,
   searchLiveCandidates,
 } from "./adapters/wellknownLive.js";
+import { formatConformance } from "./conformance.js";
 import { evaluateDelegation } from "./orchestrator.js";
 
 export const GATEWAY_NAME = "trust-aware-agent-gateway";
@@ -34,6 +35,14 @@ const EvaluateInputSchema = {
     .boolean()
     .optional()
     .describe("Attach fixture-backed Wellknown observation context."),
+  explain_conformance: z
+    .boolean()
+    .optional()
+    .describe(
+      "For a rejected contract: diff the proposed invocation against the task's reference example " +
+        "and explain what to change (two extra CB runs on temp workspaces, --no-write). " +
+        "Derived context only; it never changes the decision.",
+    ),
 };
 
 type EvaluateInput = {
@@ -42,6 +51,7 @@ type EvaluateInput = {
   invocations: { id: string; payload_kind: string; relations: { target_task: string } }[];
   policy_profile: string;
   include_wellknown_observation?: boolean | undefined;
+  explain_conformance?: boolean | undefined;
 };
 
 const DiscoverInputSchema = {
@@ -70,22 +80,35 @@ export function createGatewayServer(): McpServer {
       description:
         "Evaluate whether a proposed agent-to-agent delegation is locally acceptable. " +
         "Returns accepted | rejected | needs_review with source-labelled evidence. " +
+        "With explain_conformance=true a rejected contract also carries a CB conformance diff " +
+        "(what to change, in CB's own rule terms). " +
         "Contextual local decision: no authority is issued and no target agent is invoked.",
       inputSchema: EvaluateInputSchema,
     },
     async (input: EvaluateInput) => {
       try {
-        const result = await evaluateDelegation({
-          taskRef: input.task_ref,
-          targetRef: input.target_ref,
-          invocations: input.invocations,
-          policyProfile: input.policy_profile,
-          ...(input.include_wellknown_observation === undefined
-            ? {}
-            : { includeWellknownObservation: input.include_wellknown_observation }),
-        });
+        const result = await evaluateDelegation(
+          {
+            taskRef: input.task_ref,
+            targetRef: input.target_ref,
+            invocations: input.invocations,
+            policyProfile: input.policy_profile,
+          },
+          {
+            ...(input.include_wellknown_observation === undefined
+              ? {}
+              : { includeWellknownObservation: input.include_wellknown_observation }),
+            ...(input.explain_conformance === undefined
+              ? {}
+              : { explainConformance: input.explain_conformance }),
+          },
+        );
+        const text =
+          result.conformance === undefined
+            ? JSON.stringify(result, null, 2)
+            : `${JSON.stringify(result, null, 2)}\n\nConformance vs ${result.conformance.baselineRef ?? "an unknown reference"}:\n${formatConformance(result.conformance)}`;
         return {
-          content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text" as const, text }],
           structuredContent: result as unknown as Record<string, unknown>,
         };
       } catch (error) {

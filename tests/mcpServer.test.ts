@@ -82,6 +82,49 @@ describe("evaluate_delegation MCP tool", () => {
     });
   });
 
+  test("explain_conformance adds a readable diff without changing existing response fields", async () => {
+    const INVALID = [
+      { id: "INVOKE-001", payload_kind: "audio-blob", relations: { target_task: "TASK-ANALYSIS" } },
+    ];
+    const args = {
+      task_ref: "task:demo.analysis",
+      target_ref: "target:demo.analysis-agent",
+      invocations: INVALID,
+      policy_profile: "demo.strict",
+    };
+    await withClient(async (client) => {
+      const plain = await client.callTool({ name: "evaluate_delegation", arguments: args });
+      const explained = await client.callTool({
+        name: "evaluate_delegation",
+        arguments: { ...args, explain_conformance: true },
+      });
+      const before = plain.structuredContent as Record<string, unknown>;
+      const after = explained.structuredContent as Record<string, unknown>;
+      expect(before.conformance).toBeUndefined();
+      // Same decision, same evidence: the explanation is additive.
+      expect(after.decision).toBe(before.decision);
+      expect(after.reasons).toEqual(before.reasons);
+      expect(after.checks).toEqual(before.checks);
+      const text = (
+        (explained.content as { type: string; text: string }[])[0] as {
+          type: string;
+          text: string;
+        }
+      ).text;
+      const decoded = JSON.parse(text.split("\n\nConformance vs")[0] as string) as {
+        conformance?: { outcome: string; diffs: { code: string }[] };
+      };
+      expect(decoded.conformance?.outcome).toBe("diff");
+      expect(decoded.conformance?.diffs.map((delta) => delta.code)).toEqual([
+        "demo.invocation.payload-kind-mismatch",
+      ]);
+      // The text content an MCP client reads carries the human-readable diff.
+      expect(text).toContain("Conformance vs task:demo.analysis");
+      expect(text).toContain("NEW     demo.invocation.payload-kind-mismatch");
+      expect(text).toContain("audio-blob");
+    });
+  });
+
   test("fail-closed: unknown task_ref over MCP yields needs_review", async () => {
     await withClient(async (client) => {
       const result = await client.callTool({

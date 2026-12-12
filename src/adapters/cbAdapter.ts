@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { makeCheck } from "../evidence.js";
 import type { EvidenceCheck } from "../types.js";
+import { type CbDiagnosticEntry, diagnosticMessage, parseDiagnostic } from "./cbDiagnostics.js";
 
 export const CB_SOURCE = "contract-builder-cli";
 /** Frozen: evaluation runs with --no-write; --check is reserved for artifact comparison. */
@@ -58,10 +59,22 @@ export type CbOutcome =
   | {
       readonly kind: "failed";
       readonly identity: Record<string, unknown> | null;
+      /** The frozen evidence shape: messages only, in CB order. */
       readonly diagnostics: readonly string[];
+      /** The same entries as CB reported them (code, file, pointer, message). */
+      readonly entries: readonly CbDiagnosticEntry[];
       readonly raw: unknown;
     }
   | { readonly kind: "error"; readonly reason: string; readonly raw: unknown };
+
+/** One CB CLI run, before it is mapped to an evidence check. */
+export interface CbRunResult {
+  readonly outcome: CbOutcome;
+  /** Diagnostic entries for a `failed` run; empty for `ok` and `error`. */
+  readonly diagnostics: readonly CbDiagnosticEntry[];
+  /** CB's input digest for a completed build; null otherwise. */
+  readonly inputDigest: string | null;
+}
 
 export interface ContractCheckRequest {
   /** Repo-relative path of the task-contract CB project fixture (e.g. from the registry). */
@@ -119,11 +132,10 @@ export function classifyCbOutput(output: CbRunOutput): CbOutcome {
     };
   }
   const diagnostics = Array.isArray(record.diagnostics)
-    ? (record.diagnostics as unknown[]).map((diagnostic) =>
-        typeof diagnostic === "object" && diagnostic !== null
-          ? String((diagnostic as Record<string, unknown>).message ?? JSON.stringify(diagnostic))
-          : String(diagnostic),
-      )
+    ? (record.diagnostics as unknown[]).map((diagnostic) => diagnosticMessage(diagnostic))
+    : [];
+  const entries = Array.isArray(record.diagnostics)
+    ? (record.diagnostics as unknown[]).map((diagnostic) => parseDiagnostic(diagnostic))
     : [];
   const identity =
     record.identity !== null && typeof record.identity === "object" && !Array.isArray(record.identity)
@@ -132,7 +144,7 @@ export function classifyCbOutput(output: CbRunOutput): CbOutcome {
   if (record.exitCode === 0 && record.blockedBy === null) {
     return { kind: "ok", identity, raw: document };
   }
-  return { kind: "failed", identity, diagnostics, raw: document };
+  return { kind: "failed", identity, diagnostics, entries, raw: document };
 }
 
 function defaultRunner(command: CbRunCommand): Promise<CbRunOutput> {
@@ -186,14 +198,44 @@ export async function materializeWorkspace(
   };
 }
 
+/** Maps one completed CB run to the frozen contract evidence check. */
+export function contractCheckFromRun(run: CbRunResult, evidenceRef: string): EvidenceCheck {
+  const outcome = run.outcome;
+  if (outcome.kind === "ok") {
+    return makeCheck({
+      check: "contract",
+      status: "ok",
+      source: CB_SOURCE,
+      diagnostics: [],
+      evidenceRefs: [evidenceRef],
+    });
+  }
+  if (outcome.kind === "failed") {
+    return makeCheck({
+      check: "contract",
+      status: "failed",
+      source: CB_SOURCE,
+      diagnostics: outcome.diagnostics,
+      evidenceRefs: [evidenceRef],
+    });
+  }
+  return makeCheck({
+    check: "contract",
+    status: "error",
+    source: CB_SOURCE,
+    diagnostics: [outcome.reason],
+  });
+}
+
 /**
- * Runs one real CB evaluation and maps it to a normalized evidence check.
- * Always cleans up the temp workspace, including on failure.
+ * Runs one real CB evaluation on a controlled temp workspace and returns the
+ * raw run. Always cleans up the workspace, including on failure; a spawn
+ * exception is classified as an `error` outcome, never as a failure.
  */
-export async function runContractCheck(
+export async function runCbEvaluation(
   request: ContractCheckRequest,
   config: CbAdapterConfig,
-): Promise<EvidenceCheck> {
+): Promise<CbRunResult> {
   const runner = config.run ?? defaultRunner;
   const timeoutMs = config.timeoutMs ?? 30_000;
   const workspace = await materializeWorkspace(request);
@@ -216,40 +258,41 @@ export async function runContractCheck(
       timeoutMs,
     });
     const outcome = classifyCbOutput(output);
-    if (outcome.kind === "ok") {
-      return makeCheck({
-        check: "contract",
-        status: "ok",
-        source: CB_SOURCE,
-        diagnostics: [],
-        evidenceRefs: [request.contractFixturePath],
-      });
-    }
-    if (outcome.kind === "failed") {
-      return makeCheck({
-        check: "contract",
-        status: "failed",
-        source: CB_SOURCE,
-        diagnostics: outcome.diagnostics,
-        evidenceRefs: [request.contractFixturePath],
-      });
-    }
-    return makeCheck({
-      check: "contract",
-      status: "error",
-      source: CB_SOURCE,
-      diagnostics: [outcome.reason],
-    });
+    return {
+      outcome,
+      diagnostics: outcome.kind === "failed" ? outcome.entries : [],
+      inputDigest: inputDigestOf(outcome),
+    };
   } catch (error) {
-    return makeCheck({
-      check: "contract",
-      status: "error",
-      source: CB_SOURCE,
-      diagnostics: [error instanceof Error ? error.message : String(error)],
-    });
+    return {
+      outcome: { kind: "error", reason: error instanceof Error ? error.message : String(error), raw: null },
+      diagnostics: [],
+      inputDigest: null,
+    };
   } finally {
     await workspace.cleanup();
   }
+}
+
+/** CB's identity digest for a completed build; it is CB's build identity, not evidence. */
+function inputDigestOf(outcome: CbOutcome): string | null {
+  if (outcome.kind === "error") {
+    return null;
+  }
+  const digest = outcome.identity?.inputDigest;
+  return typeof digest === "string" ? digest : null;
+}
+
+/**
+ * Runs one real CB evaluation and maps it to a normalized evidence check.
+ * Always cleans up the temp workspace, including on failure.
+ */
+export async function runContractCheck(
+  request: ContractCheckRequest,
+  config: CbAdapterConfig,
+): Promise<EvidenceCheck> {
+  const run = await runCbEvaluation(request, config);
+  return contractCheckFromRun(run, request.contractFixturePath);
 }
 
 /**

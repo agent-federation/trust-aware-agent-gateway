@@ -60,6 +60,67 @@ Expected output ends with `DEMO PASS` and demonstrates all three outcomes:
 - **needs_review** — assessment evidence removed; a live Wellknown observation
   is recorded as supplementary while provenance stays insufficient.
 
+The rejected scenario also prints a human-readable conformance diff — see
+[Why a delegation was rejected](#why-a-delegation-was-rejected-issue-25).
+
+## Why a delegation was rejected (Issue #25)
+
+`rejected` is a verdict; for a contract failure it can also be a direction.
+Ask for it with `explain_conformance: true` (MCP) or `explainConformance: true`
+(the orchestrator's config), and the gateway runs the **same Contract Builder
+project twice**: once with the invocation from the request, once with the
+task's reference example (the contract fixture's own `invocation.yml`), both
+on controlled temp workspaces with `--no-write`. The diff is derived from what
+CB reported in each run — never from what it would have reported.
+
+The demo's rejected scenario prints exactly this:
+
+```text
+baseline: task:demo.analysis (0 code(s)), proposed: 1 code(s)
+NEW     demo.invocation.payload-kind-mismatch at invocation.yml#/invocations/0 (invocation INVOKE-001) (1 vs 0)
+        CB said: Invocation "INVOKE-001" payload kind "audio-blob" does not match task input kind "dataset-ref".
+        baseline: clean
+        change: This is a rule of the project's CB profile (its validator); change the cited field so the rule holds. See the draft document with CB `--no-write` before and after the change.
+```
+
+Each delta is one of four kinds, in a fixed order:
+
+| Kind | Meaning |
+|---|---|
+| `rule_appeared` | CB reported this code for the request and not for the reference example; carries the invocation id, the file/pointer, CB's own message, and a hint naming the input to change |
+| `rule_unchanged` | the same code in both runs (`identicalMessages` says whether the same issues) |
+| `rule_cleared` | the reference example reports it, the request does not |
+| `document_missing` | a document the contract needs is absent from the request, so CB never judged it |
+
+What it is, and is not:
+
+- **Derived, never evidence.** `conformance` is computed *after* the policy and
+  never feeds it: the decision, `decisionId`, checks and reasons are identical
+  with or without the explanation. A small diff never yields `accepted`; a diff
+  cannot override a failed or unestablishable rule.
+- **Only CB's own words.** Codes, files, pointers and messages are CB's,
+  verbatim. Location comes from CB's JSON pointer (`/invocations/<i>/…`); when
+  CB's rule diagnostics point at the document root (`""`), the invocation whose
+  id appears as a token in CB's message is matched against the document that
+  was sent and its index used — the position is computed by the gateway, and
+  CB's message itself is never rewritten. The hint maps a known CB code to the
+  documented CLI behaviour; no code, finding or fix is invented.
+- **Absence is reported as absence.** If the reference example itself could not
+  have reported a code (it never contains that invocation), the delta says so
+  instead of presenting the reference as clean.
+- **Contract only.** Identity, provenance and Wellknown evidence are outside
+  the diff by construction.
+- **Fail-closed.** If either CB run does not produce a build result, or no
+  reference is registered for the task, the explanation is `unavailable` with a
+  reason — never an empty diff, which would read as conformance.
+- **No new tool, no auto-fix.** The CB CLI validates and reports; the gateway
+  does not rewrite the invocation for you. Conformance rides on the existing
+  `evaluate_delegation` response as an optional field.
+
+Determinism is a test invariant: the same two runs produce a byte-identical
+`conformance` object (`conformanceDigest`), including when CB's diagnostic order
+changes.
+
 ## Agent card
 
 The gateway publishes an A2A-style agent card at
@@ -73,8 +134,10 @@ no runtime-behavior claims).
 bun run start        # stdio MCP server exposing evaluate_delegation
 ```
 
-The tool surface is exactly one public tool. `needs_review` is a meaningful
-result and always explains why human review is required.
+The tool surface is `evaluate_delegation` plus the read-only `discover_agents`
+(Issue #15). `needs_review` is a meaningful result and always explains why human
+review is required. `evaluate_delegation` accepts `explain_conformance: true`
+to attach the conformance diff described above.
 
 ## Run the live Wellknown smoke (optional)
 
@@ -191,6 +254,8 @@ trust token.
 | `src/registry.ts` | local task/target/policy registries, trust constants |
 | `src/evidence.ts` | normalized evidence check constructors |
 | `src/adapters/cbAdapter.ts` | Contract Builder CLI adapter |
+| `src/adapters/cbDiagnostics.ts` | CB diagnostics kept structured (verbatim codes/pointers) |
+| `src/conformance.ts` | Issue #25: pure conformance diff + two-run `explainConformance` |
 | `src/adapters/uiaAdapter.ts` | UIA in-process adapter |
 | `src/adapters/wellknownAdapter.ts` | Wellknown fixture adapter |
 | `src/orchestrator.ts` | `evaluateDelegation` pipeline |
