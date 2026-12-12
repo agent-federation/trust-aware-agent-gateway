@@ -26,6 +26,12 @@ evaluate_delegation (MCP, src/mcpServer.ts)
        ├─ Wellknown fixture/live (src/adapters/wellknown*)  optional, supplementary
        └─ demo.strict policy (src/policy.ts)          pure decision function
 
+discover_agents (MCP, src/mcpServer.ts) — Issue #15, read-only discovery
+  └─ Wellknown live search (src/adapters/wellknownLive.ts)  ranked, evidence-labelled
+
+human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
+  local acceptance records consulted as explicit evidence by later evaluations
+
 explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
   ├─ CB run A: proposed invocation   (temp workspace, --no-write)
   ├─ CB run B: reference example     (same project, temp workspace, --no-write)
@@ -203,4 +209,9 @@ lifecycle.
 | `tests/adapters/wellknownLive.test.ts` | bounded-fetch contract + live-gated integration test |
 | `tests/conformance.test.ts` | Issue #25: pure diff (determinism, verbatim, ordering, no invented codes) + real two-run explanation |
 | `tests/orchestrator.test.ts` | end-to-end decisions and response invariants; conformance is additive to them |
-| `tests/mcpServer.test.ts` | MCP protocol surface (single tool) over InMemoryTransport |
+| `tests/mcpServer.test.ts` | MCP protocol surface (`evaluate_delegation`, `discover_agents`) over InMemoryTransport |
+| `tests/demoServer.test.ts` | hosted-demo API contract (routes, sanitisation, ledger-append timing, slot accounting) |
+| `tests/agentCard.test.ts` | agent-card honesty: declared capabilities match what is implemented |
+| `tests/audit.test.ts` | append-only ledger: record shape, chain hash, verification verdict |
+| `tests/discovery.test.ts` | `discover_agents` evidence labelling and discovery-is-not-selection boundary |
+| `tests/reviews.test.ts` | human review loop: `needs_review` verdict → local acceptance record (Issue #18) |
