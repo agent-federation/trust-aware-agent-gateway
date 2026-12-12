@@ -6,6 +6,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import {
+  DISCOVERY_LIMIT_MAX,
+  DISCOVERY_LIMITATIONS,
+  searchLiveCandidates,
+} from "./adapters/wellknownLive.js";
 import { evaluateDelegation } from "./orchestrator.js";
 
 export const GATEWAY_NAME = "trust-aware-agent-gateway";
@@ -38,6 +43,23 @@ type EvaluateInput = {
   policy_profile: string;
   include_wellknown_observation?: boolean | undefined;
 };
+
+const DiscoverInputSchema = {
+  query: z
+    .string()
+    .min(1)
+    .max(200)
+    .describe("Natural-language need or keyword for the Wellknown index (read-only discovery)."),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(DISCOVERY_LIMIT_MAX)
+    .optional()
+    .describe(`Maximum candidates to return (1-${String(DISCOVERY_LIMIT_MAX)}).`),
+};
+
+type DiscoverInput = { query: string; limit?: number | undefined };
 
 export function createGatewayServer(): McpServer {
   const server = new McpServer({ name: GATEWAY_NAME, version: GATEWAY_VERSION });
@@ -82,6 +104,66 @@ export function createGatewayServer(): McpServer {
           ],
         };
       }
+    },
+  );
+  server.registerTool(
+    "discover_agents",
+    {
+      title: "Discover candidate agents (read-only)",
+      description:
+        "Search the Wellknown index for live candidate agents/tools with evidence labels " +
+        "(declared publisher metadata vs observed liveness). Discovery context for a human: " +
+        "ranking is not trust, and this tool never selects targets for evaluate_delegation.",
+      inputSchema: DiscoverInputSchema,
+    },
+    async (input: DiscoverInput) => {
+      // Live discovery is opt-in like the smoke: without the flag the tool
+      // returns an explicit unavailable state instead of touching the network.
+      if (process.env.GATEWAY_WELLKNOWN_LIVE !== "1") {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({
+                outcome: "unavailable",
+                reason: "Live discovery is disabled; set GATEWAY_WELLKNOWN_LIVE=1 to opt in.",
+                limitations: DISCOVERY_LIMITATIONS,
+              }),
+            },
+          ],
+        };
+      }
+      const outcome = await searchLiveCandidates(input.query, {}, input.limit ?? DISCOVERY_LIMIT_MAX);
+      if (outcome.kind !== "candidates") {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({
+                outcome: outcome.kind,
+                reason: outcome.reason,
+                limitations: DISCOVERY_LIMITATIONS,
+              }),
+            },
+          ],
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                outcome: "candidates",
+                candidates: outcome.candidates,
+                limitations: DISCOVERY_LIMITATIONS,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
     },
   );
   return server;
