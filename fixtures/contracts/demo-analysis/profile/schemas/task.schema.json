@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://demo.local/schemas/task.schema.json",
+  "title": "Entity: task",
+  "$defs": {
+    "base": {
+      "type": "object",
+      "required": ["id", "title", "input_kind", "output_kind"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^TASK-[A-Z0-9-]+$" },
+        "title": { "type": "string", "minLength": 1 },
+        "input_kind": { "type": "string", "minLength": 1 },
+        "output_kind": { "type": "string", "minLength": 1 }
+      }
+    }
+  },
+  "allOf": [{ "$ref": "#/$defs/base" }]
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://demo.local/schemas/contract.schema.json",
+  "title": "Demo task contract document",
+  "type": "object",
+  "required": ["tasks"],
+  "additionalProperties": false,
+  "properties": {
+    "tasks": { "type": "array", "minItems": 1, "items": { "$ref": "https://demo.local/schemas/task.schema.json#/$defs/base" } }
+  }
+}

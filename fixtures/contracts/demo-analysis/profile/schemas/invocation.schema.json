@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://demo.local/schemas/invocation.schema.json",
+  "title": "Demo invocation document",
+  "type": "object",
+  "required": ["invocations"],
+  "additionalProperties": false,
+  "properties": {
+    "invocations": { "type": "array", "minItems": 1, "items": { "$ref": "https://demo.local/schemas/invocation-entity.schema.json#/$defs/base" } }
+  }
+}

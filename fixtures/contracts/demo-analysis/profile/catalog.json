@@ -1,0 +1,7 @@
+{
+  "codes": [
+    { "code": "demo.invocation.unknown-task", "severity": "error", "message": "Invocation \"{{id}}\" references unknown task \"{{task}}\"." },
+    { "code": "demo.invocation.payload-kind-mismatch", "severity": "error", "message": "Invocation \"{{id}}\" payload kind \"{{actual}}\" does not match task input kind \"{{expected}}\"." },
+    { "code": "demo.task.missing-invocation", "severity": "error", "message": "Task \"{{id}}\" is not covered by any invocation." }
+  ]
+}

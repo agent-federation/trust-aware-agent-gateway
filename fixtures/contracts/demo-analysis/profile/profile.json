@@ -1,0 +1,62 @@
+{
+  "id": "demo-analysis",
+  "version": "0.1.0",
+  "entityKinds": {
+    "task": {
+      "schema": "demo:task",
+      "identity": "id"
+    },
+    "invocation": {
+      "schema": "demo:invocation-entity",
+      "identity": "id"
+    }
+  },
+  "schemas": {
+    "demo:contract": "schemas/contract.schema.json",
+    "demo:invocation": "schemas/invocation.schema.json",
+    "demo:task": "schemas/task.schema.json",
+    "demo:invocation-entity": "schemas/invocation-entity.schema.json"
+  },
+  "documents": [
+    {
+      "key": "contract",
+      "input": "contract.yml"
+    },
+    {
+      "key": "invocation",
+      "input": "invocation.yml"
+    }
+  ],
+  "relations": [
+    {
+      "name": "target_task",
+      "from": "invocation",
+      "to": "task",
+      "cardinality": "one",
+      "inverse": "invocations"
+    },
+    {
+      "name": "invocations",
+      "from": "task",
+      "to": "invocation",
+      "cardinality": "many",
+      "inverse": "target_task"
+    }
+  ],
+  "files": [
+    "profile.json",
+    "catalog.json",
+    "renderer.ts",
+    "templates/demo.md.j2",
+    "schemas/contract.schema.json",
+    "schemas/invocation.schema.json",
+    "schemas/task.schema.json",
+    "schemas/invocation-entity.schema.json",
+    "view.ts",
+    "validator.ts"
+  ],
+  "dependencies": {},
+  "diagnostics": "catalog.json",
+  "view": "view.ts",
+  "validator": "validator.ts"
+}
