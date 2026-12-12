@@ -18,6 +18,11 @@
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import type { UiaModule } from "./adapters/uiaAdapter.js";
+import type {
+  AcceptanceLifecycleState,
+  LifecycleTransitionRule,
+  LocalAcceptanceProfile,
+} from "./registry.js";
 
 export const ACCEPTING_DOMAIN = "domain:demo.gateway";
 export const REVIEW_CONTEXT_SCOPE = "delegation:evaluate_delegation:v0";
@@ -150,4 +155,152 @@ export function recordOperatorReview(
   };
   store.append(entry);
   return entry;
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle (Issue #24): transitions go through the pinned UIA library's
+// applyLifecycle with an explicit policy built from profile data — never a
+// homemade state machine. REVOKED/EXPIRED are terminal: UIA reports them as
+// NOT_APPLICABLE, so a revoked record can never upgrade provenance again.
+// ---------------------------------------------------------------------------
+
+export interface LifecycleEventInput {
+  readonly acceptanceId: string;
+  readonly newState: AcceptanceLifecycleState;
+  readonly transitionReason: string;
+  readonly evidenceRefs?: readonly string[];
+  /** Milliseconds since epoch; injectable for deterministic tests. */
+  readonly effectiveAt: number;
+}
+
+/** Builds and validates a UIA §9.3 lifecycle event via the pinned library. */
+export function buildLifecycleEvent(
+  input: LifecycleEventInput,
+  uia: UiaModule,
+): { readonly event: Record<string, unknown>; readonly newState: AcceptanceLifecycleState } {
+  const event = {
+    event_id: `event:acceptance:${input.acceptanceId}:${input.newState.toLowerCase()}:${input.effectiveAt}`,
+    acceptance_id: input.acceptanceId,
+    new_state: input.newState,
+    transition_reason: input.transitionReason,
+    evidence_refs: [...(input.evidenceRefs ?? [])],
+    effective_at: input.effectiveAt,
+  };
+  const validated = uia.createLocalAcceptanceLifecycleEvent(event);
+  if (!validated.ok) {
+    throw new Error(
+      `Lifecycle event rejected by UIA boundary validation: ${validated.error?.message ?? "unknown"}`,
+    );
+  }
+  return { event: event as Record<string, unknown>, newState: input.newState };
+}
+
+/**
+ * The gateway's explicit lifecycle policy, derived from the profile's
+ * transition table. A transition is allowed only when the table lists
+ * `previousState → newState`; terminal states (REVOKED, EXPIRED) list no
+ * outgoing transitions, so a revoked record cannot be resurrected.
+ */
+export function lifecyclePolicyFor(
+  profile: Pick<LocalAcceptanceProfile, "lifecycleTransitions" | "temporalBasis">,
+): { readonly allowsTransition: (input: unknown) => boolean } {
+  const transitions = profile.lifecycleTransitions;
+  return {
+    allowsTransition: (input: unknown) => {
+      const { previousState, event } = input as {
+        previousState: AcceptanceLifecycleState;
+        event: { readonly new_state: AcceptanceLifecycleState };
+      };
+      return transitions.some(
+        (rule: LifecycleTransitionRule) => rule.to === event.new_state && rule.from.includes(previousState),
+      );
+    },
+  };
+}
+
+export interface LifecycleApplyResult {
+  readonly status: "TRANSITIONED" | "REJECTED" | "POLICY_REQUIRED";
+  readonly state: AcceptanceLifecycleState;
+  readonly previousState: AcceptanceLifecycleState;
+}
+
+/**
+ * Applies one lifecycle event to the latest stored entry with the given
+ * acceptance id, through UIA applyLifecycle under the profile's explicit
+ * policy. On TRANSITIONED the updated state is appended as a new entry (the
+ * store is append-only; the latest entry per acceptance id is authoritative).
+ */
+export function applyAcceptanceLifecycle(
+  store: ReviewStore,
+  input: LifecycleEventInput,
+  uia: UiaModule,
+  profile: Pick<LocalAcceptanceProfile, "lifecycleTransitions" | "temporalBasis">,
+): LifecycleApplyResult {
+  const entry = store
+    .list()
+    .filter((candidate) => candidate.acceptanceId === input.acceptanceId)
+    .at(-1);
+  if (entry === undefined) {
+    throw new Error(`Unknown acceptance id: ${input.acceptanceId}`);
+  }
+  const built = buildLifecycleEvent(input, uia);
+  const result = uia.applyLifecycle(
+    entry.record,
+    built.event,
+    entry.lifecycleState,
+    { basis: profile.temporalBasis, declared: {}, trust: {} },
+    lifecyclePolicyFor(profile),
+  );
+  if (!result.ok) {
+    throw new Error(`UIA lifecycle mechanism failure: ${result.error?.message ?? "unknown"}`);
+  }
+  const transition = result.value as {
+    status: "TRANSITIONED" | "REJECTED" | "POLICY_REQUIRED";
+    state?: AcceptanceLifecycleState;
+  };
+  if (transition.status === "TRANSITIONED" && transition.state !== undefined) {
+    store.append({ ...entry, lifecycleState: transition.state });
+    return {
+      status: "TRANSITIONED",
+      state: transition.state,
+      previousState: entry.lifecycleState,
+    };
+  }
+  return { status: transition.status, state: entry.lifecycleState, previousState: entry.lifecycleState };
+}
+
+/**
+ * Convenience revocation: one call turns the latest entry for an acceptance id
+ * into REVOKED, verifiable by reading the store back. POLICY_REQUIRED or a
+ * rejected transition are surfaced as thrown errors, never as a silent no-op.
+ */
+export function revokeAcceptance(
+  store: ReviewStore,
+  acceptanceId: string,
+  uia: UiaModule,
+  profile: Pick<LocalAcceptanceProfile, "lifecycleTransitions" | "temporalBasis">,
+  options: {
+    readonly reason?: string;
+    readonly effectiveAt?: number;
+    readonly evidenceRefs?: readonly string[];
+  } = {},
+): LifecycleApplyResult {
+  const result = applyAcceptanceLifecycle(
+    store,
+    {
+      acceptanceId,
+      newState: "REVOKED",
+      transitionReason: options.reason ?? "revoked by operator request",
+      ...(options.evidenceRefs === undefined ? {} : { evidenceRefs: options.evidenceRefs }),
+      effectiveAt: options.effectiveAt ?? Date.now(),
+    },
+    uia,
+    profile,
+  );
+  if (result.status !== "TRANSITIONED" || result.state !== "REVOKED") {
+    throw new Error(
+      `Revocation did not complete: ${result.status} (state ${result.state}, previous ${result.previousState})`,
+    );
+  }
+  return result;
 }

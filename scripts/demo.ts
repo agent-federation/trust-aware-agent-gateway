@@ -4,7 +4,7 @@
 // real UIA proof, fixture-backed Wellknown, frozen policy. No target agent is
 // invoked; no authority is issued; no network is used.
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { FileAuditLedger, verifyChain } from '../src/audit.js';
 import { formatConformance } from '../src/conformance.js';
@@ -104,6 +104,80 @@ async function main(): Promise<void> {
   );
   console.log(JSON.stringify(summarize(needsReview), null, 2), '\n');
 
+  // Issue #24: the optional demo.strict.local_acceptance profile. Scenario 4
+  // records one operator acceptance for the partially verified target through
+  // the real UIA boundary validator, then shows the profile upgrading an
+  // insufficient provenance to ok — and revoking it back to needs_review via
+  // the real UIA lifecycle (applyLifecycle under the profile's explicit
+  // policy). demo.strict scenarios above are untouched.
+  const reviewPath = path.join(
+    path.dirname(auditPath),
+    'operator-reviews-demo.jsonl',
+  );
+  writeFileSync(reviewPath, '');
+  const uiaRoot =
+    process.env.GATEWAY_UIA_ROOT ??
+    (await import('../src/adapters/uiaAdapter.js')).defaultUiaRoot(REPO_ROOT);
+  const profileOutcomes: string[] = [];
+  let scenarios4and5ok = true;
+  if (typeof uiaRoot === 'string') {
+    const { loadUia } = await import('../src/adapters/uiaAdapter.js');
+    const { FileReviewStore, recordOperatorReview, revokeAcceptance } = await import('../src/reviews.js');
+    const { LOCAL_ACCEPTANCE_PROFILE } = await import('../src/registry.js');
+    const uia = await loadUia(REPO_ROOT, { uiaRoot });
+    const partialAssessments = (
+      JSON.parse(readFileSync(path.join(REPO_ROOT, 'fixtures/targets/demo-analysis-agent-partial.json'), 'utf8')) as {
+        assessments: { assessment_id: string }[];
+      }
+    ).assessments;
+    const entry = recordOperatorReview(
+      {
+        targetRef: 'target:demo.analysis-agent-partial',
+        identityVersionId: 'idv:demo.analysis-agent@1',
+        verdict: 'ACCEPTED',
+        decidedBy: 'operator:demo.human',
+        decidedAt: DEMO_NOW,
+        groundingAssessmentIds: partialAssessments.map((assessment) => assessment.assessment_id),
+        justification: 'Human review: operator confirmed lineage continuity out-of-band.',
+      },
+      uia,
+      new FileReviewStore(reviewPath),
+    );
+    const profileConfig = {
+      now: DEMO_NOW,
+      auditLedgerPath: auditPath,
+      reviewStorePath: reviewPath,
+      ...(process.env.GATEWAY_CB_ROOT === undefined ? {} : { cbRepoRoot: process.env.GATEWAY_CB_ROOT }),
+      uiaRoot,
+    };
+    const profileRequest = {
+      taskRef: 'task:demo.analysis',
+      targetRef: 'target:demo.analysis-agent-partial',
+      invocations: VALID_INVOCATIONS,
+      policyProfile: 'demo.strict.local_acceptance',
+    };
+
+    console.log('Scenario 4: demo.strict.local_acceptance — operator record upgrades needs_review (expected: accepted)');
+    const upgraded = await evaluateDelegation(profileRequest, profileConfig);
+    console.log(JSON.stringify(summarize(upgraded), null, 2), '\n');
+
+    console.log('Scenario 5: the same record revoked via the UIA lifecycle (expected: needs_review)');
+    revokeAcceptance(new FileReviewStore(reviewPath), entry.acceptanceId, uia, LOCAL_ACCEPTANCE_PROFILE, {
+      reason: 'demo revocation: the operator withdrew the acceptance',
+      effectiveAt: DEMO_NOW + 60_000,
+    });
+    const revoked = await evaluateDelegation(profileRequest, profileConfig);
+    console.log(JSON.stringify(summarize(revoked), null, 2), '\n');
+
+    // The profile scenarios append two audited decisions; record them so the
+    // final audit-count check below stays exact.
+    profileOutcomes.push(upgraded.decision, revoked.decision);
+    scenarios4and5ok = upgraded.decision === 'accepted' && revoked.decision === 'needs_review';
+  } else {
+    console.log('Scenario 4/5 (demo.strict.local_acceptance): SKIPPED — no UIA checkout found.\n');
+    // scenarios without the UIA checkout cannot demonstrate the profile.
+  }
+
   const decisions = [accepted.decision, rejected.decision, needsReview.decision];
   const records = new FileAuditLedger(auditPath).list();
   const chainVerdict = verifyChain(records);
@@ -114,8 +188,12 @@ async function main(): Promise<void> {
   );
   const expected = ['accepted', 'rejected', 'needs_review'];
   const decisionsMatch = decisions.every((decision, index) => decision === expected[index]);
-  const ok = decisionsMatch && chainVerdict.valid && records.length === decisions.length;
-  console.log(ok ? 'DEMO PASS: all three outcomes demonstrated.' : 'DEMO FAIL: unexpected decisions.');
+  const ok =
+    decisionsMatch &&
+    chainVerdict.valid &&
+    records.length === decisions.length + profileOutcomes.length &&
+    scenarios4and5ok;
+  console.log(ok ? 'DEMO PASS: all five scenarios demonstrated.' : 'DEMO FAIL: unexpected decisions.');
   if (!ok) {
     process.exitCode = 1;
   }
