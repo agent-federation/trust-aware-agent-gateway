@@ -229,6 +229,31 @@ describe("diffConformance (pure, simulated CB runs)", () => {
     expect(delta.baselineNote).not.toBe("clean");
   });
 
+  test("a baseline that failed on something else does not claim absence is a pass", () => {
+    // The reference example is itself dirty (a task-coverage failure), so a
+    // code it does not report is not evidence that the rule passed there.
+    const proposed = simulated(MISMATCH, [RULE_DIAGNOSTIC]);
+    const baseline = simulated(REFERENCE, [
+      {
+        severity: "error",
+        code: "demo.task.missing-invocation",
+        file: "contract.yml",
+        pointer: "",
+        message: 'Task "TASK-ANALYSIS" is not covered by any invocation.',
+      },
+    ]);
+    const diff = diffConformance(proposed, baseline);
+    const appeared = diff.diffs.find((delta) => delta.kind === "rule_appeared");
+    if (appeared?.kind !== "rule_appeared") throw new Error("expected rule_appeared");
+    // Same invocation in both documents, so the coverage note does not apply
+    // — and the diff must not pretend the reference was clean either.
+    expect(appeared.baselineNote).not.toBe("clean");
+    expect(diff.diffs.map((delta) => `${delta.kind}:${delta.code}`)).toEqual([
+      "rule_appeared:demo.invocation.payload-kind-mismatch",
+      "rule_cleared:demo.task.missing-invocation",
+    ]);
+  });
+
   test("an absent invocation document is reported as missing, never as conformance", () => {
     const proposed = simulated(
       [],
