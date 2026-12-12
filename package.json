@@ -16,7 +16,8 @@
     "format": "biome format --write .",
     "format:check": "biome format .",
     "demo": "bun scripts/demo.ts",
-    "start": "bun src/mcpServer.ts"
+    "start": "bun src/mcpServer.ts",
+    "smoke:wellknown": "bun scripts/wellknown-smoke.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
