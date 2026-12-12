@@ -432,6 +432,12 @@ export function readAuditView(ledgerPath: string, tail: number): AuditView {
 
 export interface DemoServerDeps {
   /**
+   * Structured server-side log sink: one JSON object per line, to stderr by
+   * default. Injectable so tests can prove that failing evaluations persist
+   * their detail to the log while the HTTP body stays sanitised (Issue #38).
+   */
+  readonly logger?: DemoServerLogger;
+  /**
    * Evaluates one request. Must not persist: the server appends the returned
    * decision to the ledger itself, so a decision that never reaches the client
    * never reaches the ledger either.
@@ -452,6 +458,103 @@ export interface DemoServerDeps {
 export interface DemoServer {
   readonly url: string;
   stop(): Promise<void>;
+}
+
+/**
+ * One structured log entry. Entries never leave the server: they may name
+ * absolute paths, exception messages and stacks — exactly what the HTTP body
+ * must not carry (see `publicReason`).
+ */
+export type DemoServerLogger = (entry: Record<string, unknown>) => void;
+
+const defaultLogger: DemoServerLogger = (entry): void => {
+  console.error(JSON.stringify(entry));
+};
+
+/** A full opaque correlation id: a UUID, nothing about host or caller. */
+export function newRequestId(): string {
+  return crypto.randomUUID();
+}
+
+/**
+ * Best-effort redaction of credential-shaped substrings in server-side detail.
+ * The demo never logs request payloads or headers at all, so this is a defence
+ * in depth for exception text only: an underlying library may embed a token
+ * that was handed to it.
+ *
+ * An `Authorization:` / `authorization=` field is redacted to the end of its
+ * line, whatever the scheme carries — Bearer, Basic, or multi-parameter
+ * schemes like Digest (`nonce`, `response`) and AWS4 (`Credential`,
+ * `Signature`) — so no credential-bearing parameter can survive. The
+ * newline boundary is deliberate: unrelated diagnostic lines after the
+ * credential stay readable. The cost is that trailing text on the same line
+ * after the field is redacted too; leaking a credential is worse than losing
+ * half a line. Standalone `Bearer <secret>` and the other labelled forms keep
+ * their single-token behaviour.
+ */
+/**
+ * JSON-serialized headers first: `"authorization": "…"` is redacted value-only,
+ * up to the value's closing quote — sibling keys in the same JSON object stay
+ * readable. Escaped quotes inside the value are consumed correctly.
+ */
+/**
+ * JSON-serialized headers: `"authorization": "…"` and its double-escaped form
+ * `\"authorization\": \"…\"` are redacted value-only — sibling keys in the same
+ * JSON object stay readable, escaped quotes inside values are consumed.
+ */
+const ESCAPED_JSON_AUTHORIZATION_PATTERN =
+  /((?:\\)+"authorization(?:\\+)"\s*:\s*(?:\\+)"(?:\\.|[^"\\])*?(?:\\+)")/g;
+const JSON_AUTHORIZATION_PATTERN = /("authorization"\s*:\s*")(?:\\.|[^"\\\n])*"/gi;
+/** Plain-text header form: the whole rest of the line is the field's value. */
+const AUTHORIZATION_PATTERN = /(authorization\s*[:=][^\n]*)/gi;
+const CREDENTIAL_PATTERN =
+  /(bearer\s+|api[-_]?key\s*[=:]\s*|token\s*[=:]\s*|secret\s*[=:]\s*|password\s*[=:]\s*)(\S+)/gi;
+
+function redact(text: string): string {
+  return text
+    .replace(ESCAPED_JSON_AUTHORIZATION_PATTERN, '\\"authorization\\": \\"[REDACTED]\\"')
+    .replace(JSON_AUTHORIZATION_PATTERN, '"authorization":"[REDACTED]"')
+    .replace(AUTHORIZATION_PATTERN, "authorization=[REDACTED]")
+    .replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
+}
+
+/** The server-side-only detail of a failure: name, message and stack, redacted. */
+export function exceptionDetail(error: unknown): Record<string, unknown> {
+  return {
+    name: error instanceof Error ? error.name : typeof error,
+    message: redact(error instanceof Error ? error.message : String(error)),
+    ...(error instanceof Error && error.stack !== undefined ? { stack: redact(error.stack) } : {}),
+  };
+}
+
+/**
+ * F-01: a logging sink failure must never affect request processing. The
+ * original HTTP response is preserved whatever the logger does; the fallback
+ * line is itself guarded because stderr may legitimately fail too.
+ */
+function safeLog(logger: DemoServerLogger, entry: Record<string, unknown>): void {
+  try {
+    logger(entry);
+  } catch (sinkError) {
+    try {
+      // The fallback gets the same redaction policy as the entries themselves:
+      // a sink error may name credentials just like any other exception.
+      console.error(JSON.stringify({ outcome: "log_sink_failed", error: redact(String(sinkError)) }));
+    } catch {
+      // Nothing left to lose: the response still goes out unharmed.
+    }
+  }
+}
+
+/** The public category of an already-built JSON error body, for log lines. */
+function errorCode(body: string | Uint8Array): string | undefined {
+  if (typeof body !== "string") return undefined;
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: string } };
+    return typeof parsed.error?.code === "string" ? parsed.error.code : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseTail(url: URL): number | null {
@@ -518,6 +621,7 @@ export function createHandler(
     ((decision: DelegationDecision, target: string): void => {
       new FileAuditLedger(target).append(decision);
     });
+  const logger = deps.logger ?? defaultLogger;
 
   // Admission control. A slot represents an evaluation that is actually
   // consuming resources (a CB child process, a temp workspace, the UIA call),
@@ -600,7 +704,8 @@ export function createHandler(
   const toResponse = (result: HttpResult): Response =>
     new Response(result.body, { status: result.status, headers: result.headers });
 
-  async function handleEvaluate(request: Request): Promise<Response> {
+  async function handleEvaluate(request: Request, requestId: string): Promise<Response> {
+    const startedAt = Date.now();
     const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
     if (mediaType !== "application/json") {
       return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
@@ -642,9 +747,11 @@ export function createHandler(
 
     const bounded = withDeadline(admitted.waiter);
     let decision: DelegationDecision;
+    let evaluationError: unknown = null;
     try {
       decision = await bounded.promise;
     } catch (error) {
+      evaluationError = error;
       // A crashed or timed-out evaluation is reported as an unestablishable
       // result, never as an accept. A timed-out evaluation still holds its slot
       // and still runs; nothing about it can reach the ledger, because only a
@@ -665,10 +772,36 @@ export function createHandler(
               },
         ),
       );
+    } finally {
+      // The diagnostics the client is not given: the operator reads them here
+      // (Issue #38). Never echoed into the response body.
+      if (evaluationError !== null) {
+        safeLog(logger, {
+          requestId,
+          route: "/api/evaluate",
+          outcome: "evaluation_failed",
+          timed_out: bounded.timedOut(),
+          duration_ms: Date.now() - startedAt,
+          exception: exceptionDetail(evaluationError),
+        });
+      }
     }
 
     const bodyJson = JSON.stringify({ decision });
-    if (bodyJson.length > MAX_RESULT_BYTES) {
+    // The cap and the reported size are UTF-8 bytes, matching what actually
+    // goes on the wire (a JSON document can carry multi-byte characters).
+    const bodyBytes = Buffer.byteLength(bodyJson, "utf8");
+    if (bodyBytes > MAX_RESULT_BYTES) {
+      // A computed decision that can never be returned leaves a trace now:
+      // without this line it vanished without any record anywhere (Issue #38).
+      safeLog(logger, {
+        requestId,
+        route: "/api/evaluate",
+        outcome: "result_too_large",
+        bytes: bodyBytes,
+        decisionId: decision.decisionId,
+        duration_ms: Date.now() - startedAt,
+      });
       return toResponse(failure(500, "result_too_large", "Decision document exceeds the demo budget."));
     }
     // Persistence is deliberately NOT passed to the evaluator: the decision is
@@ -678,6 +811,13 @@ export function createHandler(
     try {
       persist(decision, ledgerPath);
     } catch (error) {
+      safeLog(logger, {
+        requestId,
+        route: "/api/evaluate",
+        outcome: "persistence_failed",
+        duration_ms: Date.now() - startedAt,
+        exception: exceptionDetail(error),
+      });
       return toResponse(
         failure(503, "persistence_failed", publicReason(error), {
           note: "The decision was computed but could not be recorded, so it is not reported as one.",
@@ -706,7 +846,7 @@ export function createHandler(
     }
   }
 
-  async function handle(request: Request): Promise<Response> {
+  async function handle(request: Request, requestId: string): Promise<Response> {
     const url = new URL(request.url);
     const route = url.pathname;
     const method = request.method.toUpperCase();
@@ -784,7 +924,7 @@ export function createHandler(
         if (method !== "POST") {
           return toResponse(failure(405, "method_not_allowed", "POST only."));
         }
-        return await handleEvaluate(request);
+        return await handleEvaluate(request, requestId);
       }
       if (route === "/api/audit" || route === "/api/audit/") {
         if (method !== "GET") {
@@ -818,18 +958,38 @@ export function createHandler(
       }
       return toResponse(failure(404, "not_found", "No such route."));
     } catch (error) {
-      console.error(`[demo] unhandled route error: ${error instanceof Error ? error.stack : String(error)}`);
+      safeLog(logger, {
+        requestId,
+        route,
+        outcome: "unhandled_route_error",
+        exception: exceptionDetail(error),
+      });
       return toResponse(failure(500, "internal_error", "the request could not be handled"));
     }
   }
 
   // Every response — including the ones the routing layer builds on an error
   // path — carries the same hardening headers; a missing one here would be a
-  // gap in exactly the responses an attacker can provoke.
+  // gap in exactly the responses an attacker can provoke. Every response also
+  // carries the request's correlation id, and every non-200 outcome gets a
+  // structured log line (Issue #38).
   return async (request: Request) => {
-    const response = await handle(request);
+    const requestId = newRequestId();
+    const startedAt = Date.now();
+    const response = await handle(request, requestId);
     response.headers.set("x-content-type-options", "nosniff");
     response.headers.set("referrer-policy", "no-referrer");
+    response.headers.set("x-request-id", requestId);
+    if (response.status !== 200) {
+      safeLog(logger, {
+        requestId,
+        route: new URL(request.url).pathname,
+        method: request.method.toUpperCase(),
+        status: response.status,
+        code: errorCode(await response.clone().text()),
+        duration_ms: Date.now() - startedAt,
+      });
+    }
     return response;
   };
 }
