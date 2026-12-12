@@ -667,6 +667,167 @@ describe("lifecycle through the pinned UIA library (Issue #24)", () => {
   );
 });
 
+describe("orchestrator latest-entry selection (second audit: latest before subject filter)", () => {
+  const partialFixture = path.join(REPO_ROOT, "fixtures/targets/demo-analysis-agent-partial.json");
+
+  async function partialAssessmentIds(): Promise<readonly string[]> {
+    const fixture = JSON.parse(await readFile(partialFixture, "utf8")) as {
+      assessments: { assessment_id: string }[];
+    };
+    return fixture.assessments.map((assessment) => assessment.assessment_id);
+  }
+
+  /** Fresh store with one valid ACTIVE record for the partial target's subject. */
+  async function seededStore(
+    storePath: string,
+    overrides: { decidedAt?: number; grounding?: readonly string[] } = {},
+  ) {
+    const uia = await loadUia(REPO_ROOT, uiaConfig());
+    const grounding = overrides.grounding ?? (await partialAssessmentIds());
+    return recordOperatorReview(
+      {
+        targetRef: "target:demo.analysis-agent-partial",
+        identityVersionId: BOUND_VERSION,
+        verdict: "ACCEPTED",
+        decidedBy: "operator:demo.human",
+        decidedAt: overrides.decidedAt ?? REVIEW_AT,
+        groundingAssessmentIds: [...grounding],
+        justification: "Human review: approved, then superseded by a newer entry.",
+      },
+      uia,
+      new FileReviewStore(storePath),
+    );
+  }
+
+  function evaluationConfig(storePath: string) {
+    return {
+      now: BASE_TIME,
+      ...(process.env.GATEWAY_CB_ROOT === undefined ? {} : { cbRepoRoot: process.env.GATEWAY_CB_ROOT }),
+      ...uiaConfig(),
+      reviewStorePath: storePath,
+    };
+  }
+
+  function profileRequest() {
+    return {
+      taskRef: "task:demo.analysis",
+      targetRef: "target:demo.analysis-agent-partial",
+      invocations: [
+        { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+      ],
+      policyProfile: "demo.strict.local_acceptance",
+    };
+  }
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "newer same-id entry with a foreign subject suppresses the older ACTIVE record (no upgrade)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "tagw-audit2-subject-"));
+      try {
+        const storePath = path.join(dir, "reviews.jsonl");
+        const first = await seededStore(storePath);
+        // Tampered/newer entry: same acceptance id, different subject. The
+        // orchestrator must select THIS entry as authoritative and then find
+        // it inapplicable — never fall back to the older ACTIVE record.
+        new FileReviewStore(storePath).append({
+          acceptanceId: first.acceptanceId,
+          record: {
+            ...(first.record as Record<string, unknown>),
+            subject_version_id: "idv:demo.other-agent@1",
+          },
+          lifecycleState: "ACTIVE",
+        });
+
+        const result = await evaluateDelegation(profileRequest(), evaluationConfig(storePath));
+        expect(result.decision).toBe("needs_review");
+        const provenance = result.checks.find((check) => check.check === "provenance");
+        expect(provenance?.status).toBe("insufficient");
+        // Append-only history intact: both entries are still stored.
+        const store = new FileReviewStore(storePath);
+        expect(store.list()).toHaveLength(2);
+        expect(store.list()[0]?.lifecycleState).toBe("ACTIVE");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "newer same-id malformed record suppresses the older ACTIVE record (no fallback, no upgrade)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "tagw-audit2-malformed-"));
+      try {
+        const storePath = path.join(dir, "reviews.jsonl");
+        const first = await seededStore(storePath);
+        new FileReviewStore(storePath).append({
+          acceptanceId: first.acceptanceId,
+          record: { garbage: true, not_a_record: 42 },
+          lifecycleState: "ACTIVE",
+        });
+
+        const result = await evaluateDelegation(profileRequest(), evaluationConfig(storePath));
+        expect(result.decision).toBe("needs_review");
+        const provenance = result.checks.find((check) => check.check === "provenance");
+        expect(provenance?.status).toBe("insufficient");
+        // Append-only history intact: both entries are still stored.
+        expect(new FileReviewStore(storePath).list()).toHaveLength(2);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "latest valid entry for the correct subject upgrades normally (behaviour unchanged)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "tagw-audit2-normal-"));
+      try {
+        const storePath = path.join(dir, "reviews.jsonl");
+        const first = await seededStore(storePath);
+        // A lifecycle update appends a newer valid entry with the same id and
+        // subject: latest-wins keeps it authoritative and applicable.
+        new FileReviewStore(storePath).append({ ...first, lifecycleState: "ACTIVE" });
+
+        const result = await evaluateDelegation(profileRequest(), evaluationConfig(storePath));
+        expect(result.decision).toBe("accepted");
+        const provenance = result.checks.find((check) => check.check === "provenance");
+        expect(provenance?.status).toBe("ok");
+        expect(provenance?.evidenceRefs).toContain("operator-review");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  test.skipIf(!UIA_AVAILABLE)(
+    "different acceptance ids stay independent: a corrupt id does not poison a valid one",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "tagw-audit2-independent-"));
+      try {
+        const storePath = path.join(dir, "reviews.jsonl");
+        await seededStore(storePath, { decidedAt: REVIEW_AT });
+        // A corrupt entry under its own distinct acceptance id: the valid
+        // record must still upgrade.
+        new FileReviewStore(storePath).append({
+          acceptanceId: "acceptance:operator:corrupt-other",
+          record: { garbage: true },
+          lifecycleState: "ACTIVE",
+        });
+
+        const result = await evaluateDelegation(profileRequest(), evaluationConfig(storePath));
+        expect(result.decision).toBe("accepted");
+        expect(result.checks.find((check) => check.check === "provenance")?.status).toBe("ok");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+});
+
 describe("demo.strict regression (mechanism unchanged by Issue #24)", () => {
   test.skipIf(!UIA_AVAILABLE)(
     "legacy demo.strict path still upgrades ACTIVE records with grounding",

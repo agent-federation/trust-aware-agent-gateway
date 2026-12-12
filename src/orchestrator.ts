@@ -277,16 +277,21 @@ export async function evaluateDelegation(
       // Issue #24: lifecycle updates append a new entry with the same
       // acceptance id; the latest entry per id is authoritative, so a REVOKED
       // state is what reaches the proof, not the original ACTIVE entry.
+      // Second audit fix: latest-per-id is selected across the WHOLE store
+      // first; only then are the selected entries filtered by the requested
+      // subject. Filtering first would let a newer same-id entry with a
+      // corrupted or foreign subject fall back to an older still-ACTIVE
+      // entry — stale-record resurrection. The latest entry stands even when
+      // it is malformed or belongs to another subject: then it is simply not
+      // applicable, never superseded by history.
       const latest = new Map<string, StoredAcceptanceRecord>();
       for (const entry of store.list()) {
-        if (
-          String((entry.record as Record<string, unknown>).subject_version_id) !== target.identityVersionId
-        ) {
-          continue;
-        }
         latest.set(entry.acceptanceId, entry);
       }
-      acceptanceRecords = [...latest.values()];
+      acceptanceRecords = [...latest.values()].filter(
+        (entry) =>
+          String((entry.record as Record<string, unknown>).subject_version_id) === target.identityVersionId,
+      );
     } catch (error) {
       checks.push(
         (await import("./evidence.js")).makeCheck({
