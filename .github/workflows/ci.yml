@@ -50,8 +50,8 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
 
       # docs/pins.json is the single source of truth for both revisions: read it
-      # once, check nothing else drifted with it, and export the SHAs so the
-      # checkout and cache steps below cannot disagree with the pair recorded.
+      # once, validate it, and export the SHAs so the checkouts and the cache step
+      # below cannot disagree with the pair recorded.
       - name: Read pinned CB/UIA revisions
         id: pins
         run: |
@@ -144,16 +144,58 @@ jobs:
           echo "CB=$GATEWAY_CB_ROOT"
           echo "UIA=$GATEWAY_UIA_ROOT"
 
-      - name: Cache Bun install cache
+      # The UIA library is loaded in-process and imports nothing outside its own
+      # repository, so it needs no install. Assert it stays that way: resolving
+      # every import would pass without an install even if one crept in, because
+      # Bun searches up from the gateway checkout.
+      - name: Assert the pinned UIA library is self-contained
+        run: |
+          set -euo pipefail
+          cd "$GATEWAY_UIA_ROOT"
+          test -e package.json
+          # Any import, require or dynamic import of a package (a specifier that is
+          # neither relative nor a node: builtin) fails this check.
+          if grep -rnE "from ['\"][^./][^'\"]*['\"]|require\(['\"][^./]|import\(['\"][^./]" --include='*.ts' src \
+              | grep -vE "['\"]node:" ; then
+            echo "::error::UIA src resolves a package; the pinned library must be self-contained"
+            exit 1
+          fi
+          echo "uia src/ imports only relative modules and node: builtins"
+
+      - name: Cache the Bun registry
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          key: ${{ runner.os }}-bun-registry-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-
+            ${{ runner.os }}-bun-registry-
 
-      - name: Install dependencies
+      - name: Cache the gateway install tree
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/trust-aware-agent-gateway/node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('bun.lock', 'package.json') }}
+
+      - name: Cache the Contract Builder install tree
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/contract-builder/node_modules
+          key: ${{ runner.os }}-cb-node-modules-${{ hashFiles('contract-builder/bun.lock', 'contract-builder/package.json') }}
+
+      - name: Install the gateway dependencies
         run: bun install --frozen-lockfile
+
+      # The smoke does not enter the engine; the install is only there so a future
+      # change that does cannot pass by accident.
+      - name: Install the pinned Contract Builder dependencies
+        working-directory: ${{ github.workspace }}/contract-builder
+        run: |
+          set -euo pipefail
+          if [ ! -e node_modules ]; then
+            bun install --frozen-lockfile
+          fi
+          bun -e 'await import("yaml"); await import("ajv"); await import("nunjucks");'
+          echo "engine imports resolve from $PWD"
 
       # Runs before anything that would skip: the integration suite reports a
       # missing checkout as a skip, and a green run full of skips is not a pass.
@@ -193,15 +235,21 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Cache Bun install cache
+      - name: Cache the Bun registry
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          key: ${{ runner.os }}-bun-registry-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-
+            ${{ runner.os }}-bun-registry-
 
-      - name: Install dependencies
+      - name: Cache the gateway install tree
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/trust-aware-agent-gateway/node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('bun.lock', 'package.json') }}
+
+      - name: Install the gateway dependencies
         run: bun install --frozen-lockfile
 
       - name: Live Wellknown smoke (bounded read, 2 requests max)
