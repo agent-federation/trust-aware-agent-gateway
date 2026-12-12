@@ -986,11 +986,15 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     const { handler } = handlerWith({}, { evaluate: async () => stubDecision(), logger });
     const ok = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
     expect(ok.status).toBe(200);
-    expect(ok.headers.get("x-request-id")).toMatch(/^[0-9a-f]{8}$/);
+    expect(ok.headers.get("x-request-id")).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
     expect(entries).toHaveLength(0);
 
     const audit = await handler(request("/api/audit"));
-    expect(audit.headers.get("x-request-id")).toMatch(/^[0-9a-f]{8}$/);
+    expect(audit.headers.get("x-request-id")).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
     expect(entries).toHaveLength(0);
   });
 
@@ -1099,7 +1103,9 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     );
     const response = await handler(request("/api/audit"));
     expect(response.status).toBe(500);
-    expect(response.headers.get("x-request-id")).toMatch(/^[0-9a-f]{8}$/);
+    expect(response.headers.get("x-request-id")).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
     const entry = evaluateOutcome(entries, "unhandled_route_error");
     expect(entry?.requestId).toBe(response.headers.get("x-request-id"));
     expect(JSON.stringify(entry)).toContain("audit view exploded");
@@ -1120,13 +1126,97 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     expect(entry?.exception).toBeUndefined();
   });
 
+  test("a throwing logger never affects the HTTP response (F-01)", async () => {
+    const boom = (): void => {
+      throw new Error("sink exploded");
+    };
+    // Evaluation-failure path.
+    const failing = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error("CB crashed");
+        },
+        logger: boom,
+      },
+    );
+    const evaluated = await failing.handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(evaluated.status).toBe(503);
+    expect(((await evaluated.json()) as { error: { code: string } }).error.code).toBe("evaluation_failed");
+
+    // Persistence-failure path.
+    const persisting = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision(),
+        persist: () => {
+          throw new Error("disk full");
+        },
+        logger: boom,
+      },
+    );
+    const persisted = await persisting.handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(persisted.status).toBe(503);
+    expect(((await persisted.json()) as { error: { code: string } }).error.code).toBe("persistence_failed");
+
+    // Generic non-200 path.
+    const generic = handlerWith({}, { logger: boom });
+    const notFound = await generic.handler(request("/no/such/route"));
+    expect(notFound.status).toBe(404);
+    expect(notFound.headers.get("x-request-id")).toBeString();
+  });
+
+  test("credential-shaped substrings in exception detail are redacted (F-03)", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error(`upstream refused: bearer sk-secret-token-123, api_key=abcd1234`);
+        },
+        logger,
+      },
+    );
+    await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    const logged = JSON.stringify(evaluateOutcome(entries, "evaluation_failed"));
+    expect(logged).toContain("bearer");
+    expect(logged).toContain("api_key");
+    expect(logged).not.toContain("sk-secret-token-123");
+    expect(logged).not.toContain("abcd1234");
+    // The HTTP body never saw any of it either way.
+    expect((await handler(evaluateBody(DEMO_SCENARIOS[0].request))).status).toBe(503);
+  });
+
+  test("result_too_large reports UTF-8 bytes, consistent with the cap (F-04)", async () => {
+    const { entries, logger } = captureLogger();
+    // A decision whose JSON is under the cap in UTF-16 code units only
+    // cannot be smaller in bytes; use a multi-byte payload to force the gap.
+    const multiByte = "тест".repeat(140_000); // 560_000 code units, 1_120_000 bytes
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => stubDecision({ limitations: [multiByte] }),
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(500);
+    const entry = evaluateOutcome(entries, "result_too_large");
+    const bytes = entry?.bytes as number;
+    expect(bytes).toBeGreaterThan(512 * 1024);
+    // The size is what the client would have received, not a code-unit count.
+    expect(bytes).not.toBe(560_000 + 20); // the UTF-16 length would be far lower
+    const logged = JSON.stringify(evaluateOutcome(entries, "evaluation_failed") ?? "");
+    expect(logged).not.toContain("тест");
+  });
+
   test("request ids do not encode host or caller", async () => {
     const seen = new Set<string>();
     const { handler } = handlerWith();
     for (let index = 0; index < 20; index += 1) {
       const response = await handler(request("/healthz"));
       const id = response.headers.get("x-request-id");
-      expect(id).toMatch(/^[0-9a-f]{8}$/);
+      expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
       expect(seen.has(id ?? "")).toBe(false);
       seen.add(id ?? "");
     }

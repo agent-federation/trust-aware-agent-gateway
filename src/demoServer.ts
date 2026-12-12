@@ -470,18 +470,49 @@ const defaultLogger: DemoServerLogger = (entry): void => {
   console.error(JSON.stringify(entry));
 };
 
-/** A short opaque correlation id: 8 hex chars, nothing about host or caller. */
+/** A full opaque correlation id: a UUID, nothing about host or caller. */
 export function newRequestId(): string {
-  return crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+  return crypto.randomUUID();
 }
 
-/** The server-side-only detail of a failure: name, message and stack. */
+/**
+ * Best-effort redaction of credential-shaped substrings in server-side detail.
+ * The demo never logs request payloads or headers at all, so this is a defence
+ * in depth for exception text only: an underlying library may embed a token
+ * that was handed to it. Values, not names, are replaced — the category of
+ * credential stays readable for the operator.
+ */
+const CREDENTIAL_PATTERN =
+  /(authorization\s*[=:]|api[-_]?key\s*[=:]|bearer\s+|token\s*[=:]|secret\s*[=:]|password\s*[=:])(\S+)/gi;
+
+function redact(text: string): string {
+  return text.replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
+}
+
+/** The server-side-only detail of a failure: name, message and stack, redacted. */
 function exceptionDetail(error: unknown): Record<string, unknown> {
   return {
     name: error instanceof Error ? error.name : typeof error,
-    message: error instanceof Error ? error.message : String(error),
-    ...(error instanceof Error && error.stack !== undefined ? { stack: error.stack } : {}),
+    message: redact(error instanceof Error ? error.message : String(error)),
+    ...(error instanceof Error && error.stack !== undefined ? { stack: redact(error.stack) } : {}),
   };
+}
+
+/**
+ * F-01: a logging sink failure must never affect request processing. The
+ * original HTTP response is preserved whatever the logger does; the fallback
+ * line is itself guarded because stderr may legitimately fail too.
+ */
+function safeLog(logger: DemoServerLogger, entry: Record<string, unknown>): void {
+  try {
+    logger(entry);
+  } catch (sinkError) {
+    try {
+      console.error(JSON.stringify({ outcome: "log_sink_failed", error: String(sinkError) }));
+    } catch {
+      // Nothing left to lose: the response still goes out unharmed.
+    }
+  }
 }
 
 /** The public category of an already-built JSON error body, for log lines. */
@@ -714,7 +745,7 @@ export function createHandler(
       // The diagnostics the client is not given: the operator reads them here
       // (Issue #38). Never echoed into the response body.
       if (evaluationError !== null) {
-        logger({
+        safeLog(logger, {
           requestId,
           route: "/api/evaluate",
           outcome: "evaluation_failed",
@@ -726,14 +757,17 @@ export function createHandler(
     }
 
     const bodyJson = JSON.stringify({ decision });
-    if (bodyJson.length > MAX_RESULT_BYTES) {
+    // The cap and the reported size are UTF-8 bytes, matching what actually
+    // goes on the wire (a JSON document can carry multi-byte characters).
+    const bodyBytes = Buffer.byteLength(bodyJson, "utf8");
+    if (bodyBytes > MAX_RESULT_BYTES) {
       // A computed decision that can never be returned leaves a trace now:
       // without this line it vanished without any record anywhere (Issue #38).
-      logger({
+      safeLog(logger, {
         requestId,
         route: "/api/evaluate",
         outcome: "result_too_large",
-        bytes: bodyJson.length,
+        bytes: bodyBytes,
         decisionId: decision.decisionId,
         duration_ms: Date.now() - startedAt,
       });
@@ -746,7 +780,7 @@ export function createHandler(
     try {
       persist(decision, ledgerPath);
     } catch (error) {
-      logger({
+      safeLog(logger, {
         requestId,
         route: "/api/evaluate",
         outcome: "persistence_failed",
@@ -876,7 +910,7 @@ export function createHandler(
       }
       return toResponse(failure(404, "not_found", "No such route."));
     } catch (error) {
-      logger({
+      safeLog(logger, {
         requestId,
         route,
         outcome: "unhandled_route_error",
@@ -899,7 +933,7 @@ export function createHandler(
     response.headers.set("referrer-policy", "no-referrer");
     response.headers.set("x-request-id", requestId);
     if (response.status !== 200) {
-      logger({
+      safeLog(logger, {
         requestId,
         route: new URL(request.url).pathname,
         method: request.method.toUpperCase(),
