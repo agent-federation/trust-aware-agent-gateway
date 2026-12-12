@@ -479,11 +479,12 @@ export function newRequestId(): string {
  * Best-effort redaction of credential-shaped substrings in server-side detail.
  * The demo never logs request payloads or headers at all, so this is a defence
  * in depth for exception text only: an underlying library may embed a token
- * that was handed to it. Values, not names, are replaced — the category of
- * credential stays readable for the operator.
+ * that was handed to it. The whole credential value is removed (for
+ * `Authorization: Bearer <secret>` the secret too, not just the scheme); the
+ * label stays readable for the operator.
  */
 const CREDENTIAL_PATTERN =
-  /(authorization\s*[=:]|api[-_]?key\s*[=:]|bearer\s+|token\s*[=:]|secret\s*[=:]|password\s*[=:])(\S+)/gi;
+  /(authorization\s*[=:]\s*(?:bearer\s+)?|bearer\s+|api[-_]?key\s*[=:]\s*|token\s*[=:]\s*|secret\s*[=:]\s*|password\s*[=:]\s*)(\S+)/gi;
 
 function redact(text: string): string {
   return text.replace(CREDENTIAL_PATTERN, (_match, label: string) => `${label}[REDACTED]`);
@@ -508,7 +509,9 @@ function safeLog(logger: DemoServerLogger, entry: Record<string, unknown>): void
     logger(entry);
   } catch (sinkError) {
     try {
-      console.error(JSON.stringify({ outcome: "log_sink_failed", error: String(sinkError) }));
+      // The fallback gets the same redaction policy as the entries themselves:
+      // a sink error may name credentials just like any other exception.
+      console.error(JSON.stringify({ outcome: "log_sink_failed", error: redact(String(sinkError)) }));
     } catch {
       // Nothing left to lose: the response still goes out unharmed.
     }

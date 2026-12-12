@@ -1210,6 +1210,97 @@ describe("demo server: Issue #38 structured logging and correlation ids", () => 
     expect(logged).not.toContain("тест");
   });
 
+  test("authorization/bearer credentials never appear in serialized log entries", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error(
+            "Authorization: Bearer sk-live-aaa111 | authorization=Bearer sk-live-bbb222 | Bearer sk-live-ccc333",
+          );
+        },
+        logger,
+      },
+    );
+    const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    expect(response.status).toBe(503);
+    const logged = JSON.stringify(entries);
+    expect(logged).toContain("Authorization:");
+    expect(logged).not.toContain("sk-live-aaa111");
+    expect(logged).not.toContain("sk-live-bbb222");
+    expect(logged).not.toContain("sk-live-ccc333");
+    // The scheme stays readable; the whole credential value is gone.
+    expect(logged).toContain("[REDACTED]");
+  });
+
+  test("secrets do not leak through the safeLog fallback when the logger throws", async () => {
+    const stderr: string[] = [];
+    const original = console.error;
+    console.error = (line: string): void => void stderr.push(line);
+    try {
+      const { handler } = handlerWith(
+        {},
+        {
+          evaluate: async () => stubDecision(),
+          persist: () => {
+            throw new Error("EACCES on /ledger with token=sk-fallback-999");
+          },
+          // The sink itself throws, carrying a secret into the fallback path.
+          logger: (): void => {
+            throw new Error("sink exploded with bearer sk-sink-888");
+          },
+        },
+      );
+      const response = await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+      expect(response.status).toBe(503); // the response is unharmed
+    } finally {
+      console.error = original;
+    }
+    const logged = stderr.join("\n");
+    expect(logged).toContain("log_sink_failed");
+    expect(logged).not.toContain("sk-sink-888");
+    expect(logged).not.toContain("sk-fallback-999");
+  });
+
+  test("request payloads and headers never enter structured log entries", async () => {
+    const { entries, logger } = captureLogger();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async () => {
+          throw new Error("an ordinary failure that names none of the request");
+        },
+        logger,
+      },
+    );
+    const response = await handler(
+      request("/api/evaluate", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-client-secret": "header-secret-4242",
+        },
+        body: JSON.stringify({
+          ...DEMO_SCENARIOS[0].request,
+          taskRef: "task:payload-marker-777",
+          invocations: [
+            { id: "INVOKE-secret-919", payload_kind: "dataset-ref", relations: { target_task: "TASK-X" } },
+          ],
+        }),
+      }),
+    );
+    expect(response.status).toBe(503);
+    const logged = JSON.stringify(entries);
+    for (const marker of ["header-secret-4242", "payload-marker-777", "INVOKE-secret-919", "TASK-X"]) {
+      expect(logged).not.toContain(marker);
+    }
+    // Yet the entry stays useful: the failure detail and correlation id are there.
+    const entry = evaluateOutcome(entries, "evaluation_failed");
+    expect(JSON.stringify(entry)).toContain("an ordinary failure");
+    expect(entry?.requestId).toBe(response.headers.get("x-request-id"));
+  });
+
   test("request ids do not encode host or caller", async () => {
     const seen = new Set<string>();
     const { handler } = handlerWith();
