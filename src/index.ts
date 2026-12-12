@@ -23,18 +23,39 @@ export type { CheckInput } from "./evidence.js";
 export { makeCheck } from "./evidence.js";
 export type { PolicyEvaluation, PolicyRuleOutcome, RequiredCheck } from "./policy.js";
 export { evaluatePolicy, POLICY_PROFILE, POLICY_REVISION, REQUIRED_CHECKS } from "./policy.js";
-export type { InvocationEntity, PolicyProfileEntry, TargetEntry, TaskContractEntry } from "./registry.js";
+export type {
+  AcceptanceLifecycleState,
+  InvocationEntity,
+  LifecycleTransitionRule,
+  LocalAcceptanceProfile,
+  PolicyProfileEntry,
+  TargetEntry,
+  TaskContractEntry,
+} from "./registry.js";
 export {
   DISALLOWED_CLAIMS,
   GATEWAY_DOMAIN,
+  LOCAL_ACCEPTANCE_PROFILE,
   listTargetRefs,
   listTaskRefs,
   REQUIRED_CLAIMS,
   RegistryResolutionError,
+  resolveLocalAcceptanceProfile,
   resolvePolicyProfile,
   resolveTargetRef,
   resolveTaskRef,
   TRUSTED_ASSESSOR,
 } from "./registry.js";
+export type { StoredAcceptanceRecord } from "./reviews.js";
+export {
+  applyAcceptanceLifecycle,
+  buildAcceptanceRecord,
+  buildLifecycleEvent,
+  FileReviewStore,
+  lifecyclePolicyFor,
+  MemoryReviewStore,
+  recordOperatorReview,
+  revokeAcceptance,
+} from "./reviews.js";
 export type { Decision, EvidenceCheck, EvidenceStatus } from "./types.js";
 export { EVIDENCE_STATUSES, isRequiredStatusDeterminate, isUnestablishableStatus } from "./types.js";

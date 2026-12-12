@@ -19,9 +19,10 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from "./assessors.js";
 import { type AuditRecord, FileAuditLedger, verifyChain } from "./audit.js";
 import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
-import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs, TRUSTED_ASSESSOR } from "./registry.js";
+import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs } from "./registry.js";
 
 export const DEMO_SERVER_VERSION = "0.1.0";
 
@@ -803,6 +804,25 @@ export function createHandler(
     return toResponse({ status: 200, body: bodyJson, headers: JSON_HEADERS });
   }
 
+  function trustBasisView(): Record<string, unknown> {
+    try {
+      const registry = loadAssessorRegistry(REPO_ROOT);
+      return {
+        trustedAssessors: trustedAssessorIds(registry),
+        assessorRegistry: registry.source,
+        gatewayDomain: GATEWAY_DOMAIN,
+        note: "Trust in these assessors is a local demo assumption recorded in the assessor registry, not a protocol or global trust decision.",
+      };
+    } catch (error) {
+      return {
+        trustedAssessors: [],
+        assessorRegistry: "unreadable",
+        gatewayDomain: GATEWAY_DOMAIN,
+        note: `The assessor registry could not be read (${error instanceof AssessorRegistryError ? error.name : "error"}); no assessor is trusted and every required proof will fail closed.`,
+      };
+    }
+  }
+
   async function handle(request: Request, requestId: string): Promise<Response> {
     const url = new URL(request.url);
     const route = url.pathname;
@@ -871,11 +891,9 @@ export function createHandler(
               targetRefs: listTargetRefs(),
               policyProfiles: ["demo.strict"],
             },
-            trustBasis: {
-              trustedAssessor: TRUSTED_ASSESSOR,
-              gatewayDomain: GATEWAY_DOMAIN,
-              note: "Trust in the demo assessor is a local demo anchor, not a protocol or global trust decision.",
-            },
+            // Issue #22: the trust basis shown to a visitor is the one the
+            // evaluation actually used — read from the registry, not compiled in.
+            trustBasis: trustBasisView(),
           }),
         );
       }

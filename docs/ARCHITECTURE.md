@@ -125,12 +125,54 @@ Mapping rules that the tests enforce:
 - `needs_review` — no violation, but a required rule cannot be established.
 - `accepted` — every required rule satisfied by evidence appropriate to it.
 
-Assessment policy: trusted assessor is the non-self demo anchor
-`domain:demo.assessor`; required claims `claim:target_binding`,
+Assessment policy: which assessors may vouch is **data**, read from the local
+assessor registry (`fixtures/assessors.json`, Issue #22) and handed to UIA as
+`trusted_assessors`. Today the registry holds one entry, the non-self demo
+anchor `domain:demo.assessor`; adding, removing or re-basing a trust anchor is a
+reviewed commit to that file, not a code change. The registry refuses self-
+attestation (the gateway's own domain and every registered target's participant
+id can never be assessors — ids are case-folded first, so spelling cannot get
+around it) and fails closed if it cannot be read. The registry's identity —
+schema version plus content — is part of the decision id, so a decision is bound
+to the exact trust configuration it was made under. Required
+claims `claim:target_binding`,
 `claim:lineage_continuity`; disallowed verified claims `PARENT_UNRESOLVED`,
 `CYCLE_DETECTED`; **no `conflictPredicate` in v0** (CONTESTED unreachable by
 design). Cycles and unresolved parents outside the required proof are graph
 facts recorded as limitations only.
+
+## Profile semantics (Issue #24: optional `demo.strict.local_acceptance` v0.1)
+
+The profile's semantics are data in `src/registry.ts`, consumed only by the
+provenance path (`applyAcceptanceUpgrade` in the UIA adapter). The decision
+math in `src/policy.ts` is identical for both profiles. Selecting it per
+request goes through the existing `policyProfile` request field — no new MCP
+tool.
+
+| Dimension | `demo.strict` v0.1 (frozen) | `demo.strict.local_acceptance` v0.1 |
+| --- | --- | --- |
+| Acceptance path | implicit: hardcoded `ACTIVE`-only policy in the adapter | explicit: registry profile data |
+| Accepting domain | record's own domain echoed into the query | `domain:demo.gateway`, mismatches reported by UIA |
+| Context scope | `delegation:evaluate_delegation:v0` | same, from profile data |
+| Subject binding | exact identity version | exact identity version |
+| Applicable lifecycle states | `ACTIVE` | `ACTIVE`, `REINSTATED` (UIA §9) |
+| `SUSPENDED` | not applicable (hardcoded) | not applicable — documented conservative choice; suspension pauses until explicit `REINSTATED` |
+| `REVOKED` / `EXPIRED` | not applicable | terminal, never applicable; transitions via UIA `applyLifecycle` under the profile's transition table |
+| Temporal basis | `published_at` | `DECIDED_AT` (the record's `decided_at`) |
+| Grounding policy | every grounding id present in the evaluation, non-empty | same rule, named `ALL_GROUNDED_IN_EVALUATION`; the only supported variant — any other value in profile data fails closed (records are never evaluated, never upgrade) |
+| Upgrade allowed | `insufficient` → `ok` only | `insufficient` → `ok` only; never overrides `failed`/`error`/`unavailable` |
+| `POLICY_REQUIRED` / `NOT_APPLICABLE` | never positive evidence | never positive evidence, on any layer; `POLICY_REQUIRED` keeps the decision at `needs_review` — a missing applicability policy never makes the profile softer |
+
+`demo.strict` behaviour is pinned unchanged by regression tests: the legacy
+path upgrades an `ACTIVE` record with grounding exactly as before Issue #24.
+
+The profile remains a Human+Tech surface, not an authorization mechanism: an
+operator acceptance record is a local, source-labelled evidence artifact
+(`source: operator-review`) that supplements missing assessment evidence. It
+grants no authority, satisfies no identity rule, is never self-attestation
+(the accepting domain is the gateway's local demo anchor), and every decision
+that used it remains explainable, audited and revocable through the UIA
+lifecycle.
 
 ## Determinism and reproducibility
 
