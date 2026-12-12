@@ -24,6 +24,10 @@ export interface TargetEntry {
   readonly targetRef: string;
   readonly participantId: string;
   readonly identityVersionId: string;
+  /** Trust-anchor origin version the required lineage proof must reach. */
+  readonly originVersionId: string;
+  /** Repo-relative UIA evidence fixture (descriptors + assessments). */
+  readonly evidenceFixturePath: string;
   readonly description: string;
   /** Optional metadata only; never resolves the identity binding. */
   readonly wellknownHandle?: string;
@@ -47,14 +51,27 @@ const TARGET_REGISTRY: readonly TargetEntry[] = [
     targetRef: "target:demo.analysis-agent",
     participantId: "participant:demo.analysis-agent",
     identityVersionId: "idv:demo.analysis-agent@1",
+    originVersionId: "idv:demo.analysis-agent@origin",
+    evidenceFixturePath: "fixtures/targets/demo-analysis-agent.json",
     description: "Demo Analysis Agent target bound to one UIA identity version.",
+    wellknownHandle: "@demo/analysis-agent",
+  },
+  {
+    targetRef: "target:demo.analysis-agent-insufficient",
+    participantId: "participant:demo.analysis-agent",
+    identityVersionId: "idv:demo.analysis-agent@1",
+    originVersionId: "idv:demo.analysis-agent@origin",
+    evidenceFixturePath: "fixtures/targets/demo-analysis-agent-insufficient.json",
+    description: "Same target with assessment evidence removed (needs_review case).",
     wellknownHandle: "@demo/analysis-agent",
   },
   {
     targetRef: "target:demo.mismatched-agent",
     participantId: "participant:demo.other-agent",
     identityVersionId: "idv:demo.other-agent@1",
-    description: "Target whose presented identity does not match its local binding (R2 case).",
+    originVersionId: "idv:demo.other-agent@origin",
+    evidenceFixturePath: "fixtures/targets/demo-mismatched-agent.json",
+    description: "Presented identity does not match the local binding (rejected case).",
   },
 ];
 
