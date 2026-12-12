@@ -18,7 +18,13 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { type CbAdapterConfig, contractCheckFromRun, runCbEvaluation } from "./adapters/cbAdapter.js";
-import { defaultUiaRoot, evaluateUiaProof, loadUia, type UiaAdapterConfig } from "./adapters/uiaAdapter.js";
+import {
+  defaultUiaRoot,
+  evaluateUiaProof,
+  loadUia,
+  type UiaAdapterConfig,
+  type UiaProofOutcome,
+} from "./adapters/uiaAdapter.js";
 import {
   evaluateWellknownObservation,
   type WellknownEvaluationInput,
@@ -49,7 +55,6 @@ import { FileReviewStore, REVIEW_CONTEXT_SCOPE, type StoredAcceptanceRecord } fr
 import {
   BUILT_IN_TARGET_REGISTRY,
   canonicalId,
-  findBuiltInTarget,
   loadTargetRegistry,
   type RuntimeTargetEntry,
   readTargetEvidence,
@@ -150,6 +155,15 @@ export interface OrchestratorConfig {
   readonly assessorRegistryPath?: string;
   /** Overrides the runtime target registry path (Issue #45). */
   readonly targetRegistryPath?: string;
+  /**
+   * TEST SEAM overrides the demo path's built-in registry (Issue #45, F-06).
+   *
+   * Exists so the drift guard between the static and built-in demo definitions
+   * can be exercised end to end: with the real constant there is no way to make
+   * the two disagree without editing source. Test-only; the production demo path
+   * always uses `BUILT_IN_TARGET_REGISTRY`, and the runtime path ignores this.
+   */
+  readonly builtInTargetRegistryOverride?: TargetRegistry;
   /** Path to an append-only JSONL operator review store (human review loop). */
   readonly reviewStorePath?: string;
   /** Path to an append-only JSONL audit ledger (Issue #17). */
@@ -470,8 +484,9 @@ export async function evaluateDelegation(
     // with the static registry entry that made the request resolvable. Two
     // representations of one target is how F-02 drift starts; this is the single
     // place that proves they are the same target.
-    targetRegistry = BUILT_IN_TARGET_REGISTRY;
-    resolvedTarget = findBuiltInTarget(request.targetRef) ?? null;
+    targetRegistry = config.builtInTargetRegistryOverride ?? BUILT_IN_TARGET_REGISTRY;
+    resolvedTarget =
+      targetRegistry.targets.find((entry) => entry.targetRef === canonicalId(request.targetRef)) ?? null;
     if (resolvedTarget === null) {
       // In the static registry but not in the built-in one: a real drift, and
       // not something to paper over by evaluating with half the metadata.
@@ -520,24 +535,36 @@ export async function evaluateDelegation(
     descriptors: [],
     assessments: [],
   };
+  // Set when the gateway cannot establish which target it would be evaluating.
+  // The pipeline stops before the proof: no evaluation of an unknown thing.
+  let targetDefinitionUnusable = false;
   if (resolvedTarget !== null) {
     try {
       const snapshot = readTargetEvidence(REPO_ROOT, resolvedTarget);
       const disagreement = targetEvidenceDisagreement(resolvedTarget, snapshot);
       if (disagreement !== null) {
+        // F-05: an inconsistency between the registry entry and its evidence is
+        // NOT a demonstrated violation by the target — it is the gateway's
+        // inability to establish WHICH target it is evaluating. So: an `error`
+        // status (never `failed`, which the policy reads as a violation and
+        // turns into `rejected`), and the proof is not invoked at all. Nothing
+        // here says the target is untrustworthy; it says this evaluation cannot
+        // establish a trustworthy one.
         checks.push(
           makeCheck({
             check: "identity",
-            status: "failed",
+            status: "error",
             source: "target-registry",
             diagnostics: [
-              `Registry entry ${resolvedTarget.targetRef} and its evidence describe different targets (${disagreement}); a target definition must be internally consistent, and the registry entry is authoritative.`,
+              `Cannot evaluate ${resolvedTarget.targetRef}: the registry entry and its evidence describe different targets (${disagreement}). The delegation was not evaluated — this is a configuration error, not a finding about the target.`,
             ],
           }),
         );
+        targetDefinitionUnusable = true;
+      } else {
+        // The validated snapshot is what the proof gets — same object, no re-read.
+        evidence = snapshot;
       }
-      // The validated snapshot is what the proof gets — same object, no re-read.
-      evidence = snapshot;
     } catch (error) {
       checks.push(
         makeCheck({
@@ -647,38 +674,61 @@ export async function evaluateDelegation(
     );
   }
 
-  const uiaOutcome = await evaluateUiaProof(
-    {
-      // Audit F-01: the binding under evaluation is the RESOLVED entry's —
-      // on the runtime path, the runtime entry's, never the static registry's.
-      binding: resolvedTarget
-        ? { participantId: resolvedTarget.participantId, identityVersionId: resolvedTarget.identityVersionId }
-        : evidence.binding,
-      // The snapshot was checked against the registry entry's originVersionId
-      // above; equal by construction here. The registry entry is authoritative,
-      // so the value handed to the proof is the one the registry declares.
-      originVersionId: resolvedTarget?.originVersionId ?? evidence.originVersionId,
-      descriptors: evidence.descriptors,
-      assessments: evidence.assessments,
-      ...(acceptanceRecords.length === 0
-        ? {}
-        : {
-            acceptanceRecords: acceptanceRecords.map((entry) => ({
-              record: entry.record,
-              lifecycleState: entry.lifecycleState,
-            })),
-            reviewContextScope: localAcceptance?.contextScope ?? REVIEW_CONTEXT_SCOPE,
-            localAcceptance,
-          }),
-    },
-    REPO_ROOT,
-    {
-      ...(uiaRoot === undefined ? {} : { uiaRoot }),
-      // With an unreadable registry the list is empty on purpose: no assessor may
-      // vouch, so no claim can be established and the proof cannot pass.
-      trustedAssessors: assessorRegistry === null ? [] : trustedAssessorIds(assessorRegistry),
-    } satisfies UiaAdapterConfig,
-  );
+  // F-05: no proof is run when the target definition could not be established.
+  // Running it would evaluate one of two contradictory documents and report a
+  // result about a target nobody agreed on. The identity/provenance placeholders
+  // below keep the policy's required checks unestablishable (never `ok`), so the
+  // outcome is a fail-closed needs_review with an explicit diagnostic.
+  const uiaOutcome: UiaProofOutcome = targetDefinitionUnusable
+    ? {
+        identity: makeCheck({
+          check: "identity",
+          status: "error",
+          source: "target-registry",
+          diagnostics: ["Not evaluated: the target definition could not be established."],
+        }),
+        provenance: makeCheck({
+          check: "provenance",
+          status: "error",
+          source: "target-registry",
+          diagnostics: ["Not evaluated: the target definition could not be established."],
+        }),
+      }
+    : await evaluateUiaProof(
+        {
+          // Audit F-01: the binding under evaluation is the RESOLVED entry's —
+          // on the runtime path, the runtime entry's, never the static registry's.
+          binding: resolvedTarget
+            ? {
+                participantId: resolvedTarget.participantId,
+                identityVersionId: resolvedTarget.identityVersionId,
+              }
+            : evidence.binding,
+          // The snapshot was checked against the registry entry's originVersionId
+          // above; equal by construction here. The registry entry is authoritative,
+          // so the value handed to the proof is the one the registry declares.
+          originVersionId: resolvedTarget?.originVersionId ?? evidence.originVersionId,
+          descriptors: evidence.descriptors,
+          assessments: evidence.assessments,
+          ...(acceptanceRecords.length === 0
+            ? {}
+            : {
+                acceptanceRecords: acceptanceRecords.map((entry) => ({
+                  record: entry.record,
+                  lifecycleState: entry.lifecycleState,
+                })),
+                reviewContextScope: localAcceptance?.contextScope ?? REVIEW_CONTEXT_SCOPE,
+                localAcceptance,
+              }),
+        },
+        REPO_ROOT,
+        {
+          ...(uiaRoot === undefined ? {} : { uiaRoot }),
+          // With an unreadable registry the list is empty on purpose: no assessor may
+          // vouch, so no claim can be established and the proof cannot pass.
+          trustedAssessors: assessorRegistry === null ? [] : trustedAssessorIds(assessorRegistry),
+        } satisfies UiaAdapterConfig,
+      );
   checks.push(uiaOutcome.identity, uiaOutcome.provenance);
 
   // R4 (optional): fixture-backed Wellknown discovery/observation context.

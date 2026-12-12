@@ -23,6 +23,7 @@ import { PathGuardError, readFileInsideRoot, resolveInsideRoot } from "../src/pa
 import { evaluatePolicy } from "../src/policy.js";
 import { listTargetRefs } from "../src/registry.js";
 import {
+  BUILT_IN_TARGET_REGISTRY,
   BUILT_IN_TARGETS,
   canonicalId,
   findBuiltInTarget,
@@ -537,12 +538,17 @@ describe("#45 F-01: a runtime registry defines the target it evaluates", () => {
         config({ targetRegistryPath: file }),
       );
 
-      expect(result.decision).not.toBe("accepted");
+      // F-05: a definition mismatch is the gateway's inability to establish
+      // WHICH target it is evaluating — a configuration error, never a
+      // demonstrated violation by the target. So: needs_review, and an `error`
+      // check (not `failed`, which the policy reads as a violation).
+      expect(result.decision).toBe("needs_review");
+      expect(result.decision).not.toBe("rejected");
       const mismatch = result.checks.find(
-        (check) => check.source === "target-registry" && check.status === "failed",
+        (check) => check.source === "target-registry" && check.status !== "ok",
       );
-      expect(mismatch).toBeDefined();
-      expect(mismatch?.diagnostics.join(" ")).toContain("internally consistent");
+      expect(mismatch?.status).toBe("error");
+      expect(mismatch?.diagnostics.join(" ")).toContain("different targets");
     },
     120_000,
   );
@@ -760,7 +766,10 @@ describe("#45 round 2: the validated definition IS the evaluated snapshot", () =
         (check) => check.source === "target-registry" && check.status !== "ok",
       );
       expect(refusal?.diagnostics.join(" ")).toContain("originVersionId");
-      expect(refusal?.diagnostics.join(" ")).toContain("registry entry is authoritative");
+      // F-05: the wording matters — this is a configuration error, not a
+      // finding about the target's identity.
+      expect(refusal?.diagnostics.join(" ")).toContain("configuration error, not a finding about the target");
+      expect(refusal?.status).toBe("error");
     },
     120_000,
   );
@@ -842,4 +851,125 @@ describe("#45 round 2: F-04 the ceiling type cannot raise severity", () => {
     expect(accepted.decision).toBe("needs_review");
     expect(accepted.decision).not.toBe("rejected");
   });
+});
+
+// ---- audit round 3: F-05 (classification) and F-06 (drift end-to-end) ------
+
+describe("#45 round 3 F-05: an unestablishable definition is not a violation", () => {
+  /** Evidence whose identity disagrees with any entry declaring the demo target. */
+  function conflictingEvidence(): string {
+    const relative = `fixtures/targets/.r3-${String(Date.now())}-${Math.random().toString(36).slice(2)}.json`;
+    const template = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "fixtures/targets/demo-analysis-agent.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const absolute = path.join(REPO_ROOT, relative);
+    writeFileSync(
+      absolute,
+      JSON.stringify({ ...template, originVersionId: "idv:demo.analysis-agent@somewhere-else" }, null, 2),
+    );
+    temporaryDirs.push(absolute);
+    return relative;
+  }
+
+  integrationTest(
+    "a registry/evidence disagreement is needs_review, never rejected",
+    async () => {
+      const file = writeRuntimeRegistry(
+        registryWith([entry({ evidenceFixturePath: conflictingEvidence() })]),
+      );
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: file }));
+
+      // The governing distinction: "I could not establish what I am evaluating"
+      // is not "this target demonstrably violated a requirement".
+      expect(result.decision).toBe("needs_review");
+      expect(result.decision).not.toBe("rejected");
+      // And the check that triggers it is an error, not a failure.
+      const registryCheck = result.checks.find((check) => check.source === "target-registry");
+      expect(registryCheck?.status).toBe("error");
+      expect(registryCheck?.status).not.toBe("failed");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "the UIA proof is not invoked when the definition cannot be established",
+    async () => {
+      const file = writeRuntimeRegistry(
+        registryWith([entry({ evidenceFixturePath: conflictingEvidence() })]),
+      );
+      const result = await evaluateDelegation(request(), config({ targetRegistryPath: file }));
+
+      // The proof was skipped entirely: no check may come from the UIA adapter,
+      // because running it would evaluate one of two contradictory documents.
+      const uiaChecks = result.checks.filter((check) => check.source === "uia-refimpl");
+      expect(uiaChecks).toHaveLength(0);
+      for (const name of ["identity", "provenance"] as const) {
+        const matching = result.checks.filter((candidate) => candidate.check === name);
+        expect(matching.length, name).toBeGreaterThan(0);
+        for (const check of matching) {
+          expect(check.status, name).toBe("error");
+        }
+      }
+      const notEvaluated = result.checks.find((check) =>
+        check.diagnostics
+          .join(" ")
+          .includes("Not evaluated: the target definition could not be established."),
+      );
+      expect(notEvaluated).toBeDefined();
+      // The contract check did run (it is independent of the target definition).
+      expect(result.checks.find((check) => check.check === "contract")?.status).toBe("ok");
+    },
+    120_000,
+  );
+});
+
+describe("#45 round 3 F-06: demo drift is refused end to end", () => {
+  integrationTest(
+    "a built-in entry that disagrees with the static one produces an error, not an evaluation",
+    async () => {
+      // Test seam: the demo path's built-in registry is overridden with a drifted
+      // copy. Without the seam the two representations cannot be made to disagree
+      // without editing source, which is exactly why this went untested.
+      const drifted = {
+        ...BUILT_IN_TARGET_REGISTRY,
+        targets: BUILT_IN_TARGET_REGISTRY.targets.map((target) =>
+          target.targetRef === "target:demo.analysis-agent"
+            ? { ...target, identityVersionId: "idv:demo.analysis-agent@DRIFTED" }
+            : target,
+        ),
+      };
+
+      const result = await evaluateDelegation(request(), config({ builtInTargetRegistryOverride: drifted }));
+
+      expect(result.decision).not.toBe("accepted");
+      const drift = result.checks.find((check) => check.source === "target-registry");
+      expect(drift?.status).toBe("error");
+      // Assert the DRIFT diagnostic specifically, not just "some error": the
+      // definition/evidence consistency check can also fire here, and passing on
+      // the wrong check would hide a broken drift guard.
+      const driftCheck = result.checks.find((check) =>
+        check.diagnostics.join(" ").includes("refusing to evaluate a target assembled from two definitions"),
+      );
+      expect(driftCheck).toBeDefined();
+      expect(driftCheck?.source).toBe("target-registry");
+      // The diagnostic names both sides, so an operator can see which of the two
+      // representations is wrong.
+      expect(driftCheck?.diagnostics.join(" ")).toContain("DRIFTED");
+      expect(driftCheck?.diagnostics.join(" ")).toContain("idv:demo.analysis-agent@1");
+      expect(drift?.diagnostics.join(" ")).toContain("identityVersionId");
+      // It refused to evaluate rather than assembling a target from both.
+      expect(result.decision).toBe("needs_review");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "the untouched demo path is unaffected by the seam existing",
+    async () => {
+      const result = await evaluateDelegation(request(), config());
+      expect(result.decision).toBe("accepted");
+      expect(result.checks.find((check) => check.source === "target-registry")).toBeUndefined();
+    },
+    120_000,
+  );
 });
