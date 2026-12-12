@@ -35,9 +35,9 @@ export type {
 export {
   DISALLOWED_CLAIMS,
   GATEWAY_DOMAIN,
+  LOCAL_ACCEPTANCE_PROFILE,
   listTargetRefs,
   listTaskRefs,
-  LOCAL_ACCEPTANCE_PROFILE,
   REQUIRED_CLAIMS,
   RegistryResolutionError,
   resolveLocalAcceptanceProfile,
@@ -46,8 +46,6 @@ export {
   resolveTaskRef,
   TRUSTED_ASSESSOR,
 } from "./registry.js";
-export type { Decision, EvidenceCheck, EvidenceStatus } from "./types.js";
-export { EVIDENCE_STATUSES, isRequiredStatusDeterminate, isUnestablishableStatus } from "./types.js";
 export type { StoredAcceptanceRecord } from "./reviews.js";
 export {
   applyAcceptanceLifecycle,
@@ -59,3 +57,5 @@ export {
   recordOperatorReview,
   revokeAcceptance,
 } from "./reviews.js";
+export type { Decision, EvidenceCheck, EvidenceStatus } from "./types.js";
+export { EVIDENCE_STATUSES, isRequiredStatusDeterminate, isUnestablishableStatus } from "./types.js";
