@@ -596,21 +596,46 @@ tagw.auth-basis/verifier-report = {
   schema, verifier_id, verifier_version, implementation_digest,
   input_evidence_digests: [sorted], claims_checked: [sorted],
   source_binding_result, adapter_binding_result, result,
-  correction_basis_digest, nonce, issued_at, report_authentication
+  correction_basis_digest, nonce, issued_at,
+  report_authentication
 }
 ```
 
-  Basis classes and reuse:
+- **Report authentication.** `pin-revision-match` may authenticate only the verifier *implementation identity/version*; it never authenticates report contents. The report itself requires a signature (or equivalent verifiable evidence) over the exact canonical body:
 
-| Basis type | Class | Reusable for |
+```text
+report_body_without_authentication = {
+  schema: "tagw.auth-basis/verifier-report/1",
+  verifier_id, verifier_version, implementation_digest,
+  input_evidence_digests: [sorted], claims_checked: [sorted],
+  source_binding_result, adapter_binding_result, result,
+  correction_basis_digest, nonce, issued_at
+}
+verifier_report_digest =
+  H(DS("tagw.verifier-report.v1") || JCS(report_body_without_authentication))
+
+report_authentication = {
+  method: "local-signature",          // the only permitted method
+  key_id, algorithm: "Ed25519",
+  signed_payload_type: "application/vnd.tagw.verifier-report.v1+json",
+  signed_digest: verifier_report_digest,
+  signature
+}
+```
+
+  The signature key MUST be the verifier's authorized key in local trust configuration, distinct from the gateway and requester. `report_authentication` is excluded from the signed body. Any change to any report body field changes `verifier_report_digest` and invalidates the signature. A report with a correct implementation pin but a substituted body is rejected as `report_authentication_invalid`.
+
+  **Basis scope and reuse.** A basis has a scope that depends on its class; reuse requires the same scope and an applicable assertion property:
+
+| Basis type | Class | Scope |
 |---|---|---|
-| `artifact-basis` | `reusable_configuration` | any assertion on the same artifact digest |
-| `pin-entry` | `reusable_configuration` | any assertion on the same subject id and revision |
-| `signature` | `reusable_configuration` | any assertion over the same `signed_digest` |
-| `binding-attestation` | `evidence_specific` | only the evidence digest it binds |
-| `verifier-report` | `correction_specific` | only the correction basis digest and input set it binds |
+| `artifact-basis` | `reusable_configuration` | `(subject_kind, artifact_digest)` |
+| `pin-entry` | `reusable_configuration` | `(subject_kind, subject_id, subject_revision, artifact_digest)` |
+| `signature` | `reusable_configuration` | `(signed_digest)` |
+| `binding-attestation` | `evidence_specific` | `(evidence_digest)` |
+| `verifier-report` | `correction_specific` | `(correction_basis_digest, input_evidence_digests)` |
 
-  A basis is reusable only when the full assertion tuple `(property, subject, evidence_digest, basis_scope)` matches. A correction-specific basis used in another correction is rejected as `basis_scope_mismatch`. Replaying the same correction is idempotent. The basis must be committed before the correction (`basis_seq < correction.seq`).
+  Reuse is permitted when `(assertion property, subject, basis_scope)` matches. `evidence_digest` must match only for evidence-specific and correction-specific bases, because reusable configuration bases are shared across evidence and corrections by design. A reusable basis applied to a different subject/object is rejected as `basis_scope_mismatch`; a correction-specific basis used in another correction is rejected likewise. Replaying the same correction is idempotent. The basis must be committed before the correction (`basis_seq < correction.seq`).
 
   **Acyclic construction (normative order).**
 
@@ -679,6 +704,14 @@ tagw.auth-basis/verifier-report = {
 | 18 | Attester key expired, revoked or not authorized for this adapter/revision | `not_applied` / `correction_unverifiable` |
 | 19 | Same reusable `pin-entry` basis used by two corrections for the same subject/property | Both may apply; reuse is permitted |
 | 20 | `verifier-report` basis from correction C1 reused in correction C2 | `not_applied` / `basis_scope_mismatch` |
+| 21 | Correct verifier implementation pin, but report body substituted | `not_applied` / `report_authentication_invalid` |
+| 22 | Signature computed over a different report digest | `not_applied` / `report_authentication_invalid` |
+| 23 | One report body field changed after signing | `not_applied` / `report_authentication_invalid` |
+| 24 | `signed_digest` missing or not equal to `verifier_report_digest` | `not_applied` / `report_authentication_invalid` |
+| 25 | Reusable `pin-entry` used by two corrections for the same subject/revision | Both may apply; reuse permitted |
+| 26 | `pin-entry` reused after the subject revision changed | `not_applied` / `basis_scope_mismatch` |
+| 27 | `artifact-basis` reused for the same artifact across evidence, then for a different artifact | First allowed; second `basis_scope_mismatch` |
+| 28 | `signature` basis reused for the same `signed_digest`, then for a different one | First allowed; second `basis_scope_mismatch` |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -813,7 +846,7 @@ Rules:
 - [ ] Witness sequence positions are strictly `r.seq < w.seq < correction.seq`, with fixtures for future, earlier and equal/ambiguous positions.
 - [ ] Correction evidence provenance distinguishes integrity, source authenticity and claim validity; fail-closed rules and the bounded declared-only exception are tested.
 - [ ] Source and adapter authentication are independently represented, every `verified` state has a mandatory verifiable basis, supported methods are a closed normative set, evidence-to-source and evidence-to-adapter bindings are explicit, and the negative fixture table in Section 8.5 is present.
-- [ ] Each provenance property (`artifact_integrity`, `artifact_identity`, `origin_authentication`, `evidence_to_source`, `evidence_to_adapter`) has its own assertion; method/basis compatibility is enforced; all typed basis schemas and both binding-claim preimages are defined; verifier reports are authenticated without self-reference and bound against replay; `correction_disposition` is separate from `reason_code`; the negative fixture table in Section 8.5 (including the acyclic-construction, attester-authentication and basis-reuse cases) is present.
+- [ ] Each provenance property (`artifact_integrity`, `artifact_identity`, `origin_authentication`, `evidence_to_source`, `evidence_to_adapter`) has its own assertion; method/basis compatibility is enforced; all typed basis schemas and both binding-claim preimages are defined; verifier reports are authenticated against their exact canonical body (a pin authenticates only the implementation) and bound against replay; `correction_disposition` is separate from `reason_code`; basis reuse follows class-specific scope; the negative fixture table in Section 8.5 is present.
 - [ ] Conflict policy is restricted to `needs_review`; rejection on conflict requires an explicit `no_conflict` rule.
 - [ ] Provenance records per-assertion basis, including adapter identity, and represents mixed verification states without a global flag.
 - [ ] Independent verifier scope agreed.
@@ -852,3 +885,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38â
 - Rev 15 (review F-18): source and adapter authentication represented independently; closed v1 authentication method set; mandatory verification basis with typed basis objects; explicit evidence-to-source and evidence-to-adapter bindings; independent verifier duties and eight negative fixtures; `correction_unverifiable` distinguished from `correction_invalid`.
 - Rev 16 (review F-18 residual; the provenance task was also labelled F-19 by the reviewer): per-property authentication assertions with method/basis compatibility; five typed basis schemas and resolution/ordering rules; formal binding-claim preimages and verification; verifier-report anti-circularity and anti-replay; disposition separated from reason code; twelve negative fixtures.
 - Rev 17 (review P1-A/P1-B/P2): acyclic correction construction with `correction_basis_digest` and a normative computation order; adapter production-attester authentication contract; basis classes and reuse rules; fixture count references reconciled; reviewer-ID collision between the ledger archive finding and the provenance task documented with the `L-` prefix convention.
+- Rev 18 (review report authentication and basis reuse): verifier report has an exact signed preimage (`report_body_without_authentication`), domain-separated digest and mandatory `local-signature`; `pin-revision-match` authenticates only the verifier implementation; basis reuse is defined by class-specific scope rather than a full tuple that included `evidence_digest`; eight further fixtures added.
