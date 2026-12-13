@@ -187,6 +187,17 @@ async function main(): Promise<void> {
       revoked.policyProfile === 'demo.strict.local_acceptance';
   }
 
+  // Issue #26: the gateway checks its OWN policy. Every scenario above already
+  // ran with this check in place — this prints what it found, because a check
+  // nobody sees is indistinguishable from no check.
+  console.log('Policy contract (Issue #26): the gateway checks its own rulebook');
+  console.log(
+    `  declared policy: ${String(accepted.policyContract?.status)} ` +
+      `(digest ${String(accepted.policyContract?.digest).slice(0, 23)}…, revision ${String(accepted.policyContract?.revision)})`,
+  );
+  console.log('  compared: profile, revision, required rules, status vocabulary, dominance, optional evidence');
+  console.log('  a disagreement would cap every verdict at needs_review — never rejected\n');
+
   // Issue #57: signed assessor verdicts. Two assessors with their OWN pinned
   // keys sign opposing outcomes for the same claim about the same target. The
   // gateway verifies both and reports the disagreement without picking a winner.
@@ -276,7 +287,9 @@ async function main(): Promise<void> {
   );
   const expected = ['accepted', 'rejected', 'needs_review'];
   const decisionsMatch = decisions.every((decision, index) => decision === expected[index]);
+  const policyContractOk = accepted.policyContract?.status === 'verified';
   const ok =
+    policyContractOk &&
     decisionsMatch &&
     chainVerdict.valid &&
     records.length === decisions.length + profileOutcomes.length + 2 &&
@@ -284,8 +297,8 @@ async function main(): Promise<void> {
     scenario67ok;
   console.log(
     ok
-      ? 'DEMO PASS: all seven scenarios demonstrated (five decisions + two assessor-verdict scenarios).'
-      : 'DEMO FAIL: unexpected decisions or verdict outcomes.',
+      ? 'DEMO PASS: all seven scenarios demonstrated (five decisions + two assessor-verdict scenarios), with the policy contract verified.'
+      : 'DEMO FAIL: unexpected decisions, verdict outcomes, or an unverified policy contract.',
   );
   if (!ok) {
     process.exitCode = 1;

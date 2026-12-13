@@ -516,6 +516,7 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
       // Issue #23: no signed evidence in this fixture — `null` is a value.
       signedEvidence: null,
       assessorVerdicts: null,
+      policyContract: null,
     };
     const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
     const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });
