@@ -524,6 +524,35 @@ correction_id = "urn:hash:sha256:" +
 
 `correction_seq` and `created_at` are assigned by the log and excluded from `correction_id`, so retries are deterministic.
 
+**Evidence trust and dependency model.**
+
+- A temporal witness `w` for a covered record `r` is *trusted at correction sequence s* iff all hold:
+  1. `w.seq > r.seq` (it is ordered later in the log);
+  2. `w.clock_trusted` is true, and `w` is not covered by any correction with `correction_seq < s`;
+  3. `w.clock_basis.health` was `healthy` at commit and its uncertainty is declared;
+  4. `w.evaluation_time + uncertainty < r.evaluation_time` (the contradiction exceeds uncertainty);
+  5. `w` is authenticated to the extent the local deployment declares (see provenance below), or the correction records that its witness provenance is declared-only and the maintainer policy accepts that.
+- Witness trust is evaluated against the overlay **as of `s - 1`**, never against the overlay produced by the correction being validated. A correction cannot justify itself with evidence that depends on itself.
+- Evidence dependencies form a DAG over `{record, correction}` nodes. A correction is invalid if any evidence path reaches that correction or a later correction, or if the graph contains a cycle. The verifier rejects it as `circular_evidence`.
+- Minimum evidence object:
+
+```text
+clock_evidence = {
+  schema: "tagw.clock-evidence/1",
+  evidence_id, covered_record_id, covered_record_digest, defect_code,
+  observation: { observed_at, clock_value, source, uncertainty_ms, health },
+  witness?: { witness_record_id, witness_digest, witness_time },
+  provenance: { source, source_revision, adapter, verified: boolean },
+  limitations
+}
+evidence_digest = "urn:hash:sha256:" +
+  H(DS("tagw.clock-evidence.v1") || JCS(clock_evidence_without_digest))
+```
+
+- Provenance: `verified` is true only if the evidence source revision was actually checked; otherwise it is `declared`. A digest establishes byte identity, not source authenticity or truth.
+- An independent verifier must check, beyond digest equality and structural binding: the defect predicate; witness trust at `s - 1`; absence of circular dependencies; log-order consistency (`w.seq > r.seq`); the uncertainty bound; and every `new_value` constraint on the overlay.
+- Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
+
 - Corrections are an **overlay**, never a mutation of history:
 
 ```text
@@ -651,6 +680,7 @@ Rules:
 - [ ] The versioned conformance corpus in Section 12.1 exists in the repository and is executable without reference-gateway internals. **This is a ratification blocker until it exists.**
 - [ ] Clock health is derived from the previous observation (not the high-water); `unverified_after_restart` yields `needs_review` with no policy override; Section 7.6 and Section 8.5 use the same `effective_high_water`; sequential corrections are tested, including a valid second correction that lowers the effective value after invalidating additional records.
 - [ ] A clock correction can cover a record only with verifiable defect evidence bound to that record; authority alone is insufficient; negative fixtures (healthy record, unrelated evidence, missing evidence, duplicate coverage) are tested; `correction_id` uses the complete canonical preimage excluding `correction_seq` and `created_at`.
+- [ ] Correction evidence has a normative trust and dependency model: witness trust is evaluated against the overlay as of `s - 1`, evidence dependencies are acyclic, evidence provenance is declared-versus-verified, and a fixture shows a witness invalidated by an earlier correction being rejected.
 - [ ] Conflict policy is restricted to `needs_review`; rejection on conflict requires an explicit `no_conflict` rule.
 - [ ] Provenance records per-assertion basis, including adapter identity, and represents mixed verification states without a global flag.
 - [ ] Independent verifier scope agreed.
@@ -682,3 +712,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Rev 10 (second-round review F-08–F-11): conflict policy restricted to `needs_review` (rejection on conflict requires an explicit `no_conflict` rule); clock health measured against the previous observation with restart semantics; clock-correction overlay defined; provenance schema made per-assertion consistent, including adapter identity.
 - Rev 11 (review F-12–F-13): restart clock status fixed to `UNKNOWN -> needs_review` with no policy override; Section 7.6 now uses the same `effective_high_water` as Section 8.5; `clock_epoch_base` is the latest applied correction value, with ordering, idempotency and a sequential-correction fixture.
 - Rev 12 (review F-14): a clock correction may cover a record only with verifiable defect evidence bound to that record; authority alone is insufficient; complete `correction_id` preimage and repeated-coverage rules defined; negative fixtures added.
+- Rev 13 (review F-15): correction evidence trust and dependency model defined; witness trust is evaluated against the overlay before the correction; circular evidence is rejected; evidence schema and provenance checks specified; witness-invalidated fixture added.
