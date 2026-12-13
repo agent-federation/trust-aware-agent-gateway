@@ -1,3 +1,6 @@
+# A SYMLINK named node_modules is not matched by "node_modules/" — it slips past
+# `git add -A` and breaks CI checkout with a dangling link.
+node_modules
 node_modules/
 .bun-tmp/
 .bun-install/

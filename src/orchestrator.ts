@@ -50,7 +50,8 @@ import { canonicalizeToString } from "./canonical.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { makeCheck } from "./evidence.js";
 import { decodeUtf8Strict, readBytesInsideRoot } from "./pathGuard.js";
-import { evaluatePolicy, type PolicyEvaluation, type VerdictCeiling } from "./policy.js";
+import { evaluatePolicy, type PolicyEvaluation, REQUIRED_CHECKS, type VerdictCeiling } from "./policy.js";
+import { checkPolicyContract, type PolicyContractOutcome } from "./policyContract.js";
 import {
   GATEWAY_DOMAIN,
   type PolicyProfileEntry,
@@ -93,7 +94,7 @@ import {
   type TrustSnapshotRuntime,
   type TrustSnapshotVerification,
 } from "./trustSnapshot.js";
-import type { Decision, EvidenceCheck } from "./types.js";
+import { type Decision, EVIDENCE_STATUSES, type EvidenceCheck, isUnestablishableStatus } from "./types.js";
 
 /**
  * The trust-configuration context of one decision (Issue #62).
@@ -259,6 +260,21 @@ export interface DelegationDecision {
    * are reported separately.
    */
   readonly signedEvidence?: SignedEvidenceIdentity;
+  /**
+   * The declared policy this decision was computed under (Issue #26).
+   *
+   * The gateway checks its own rulebook before applying it: until this existed,
+   * the policy judging every delegation was the one artifact nobody audited. A
+   * declaration that does not describe the enforced policy lowers the verdict
+   * through the policy's ceiling channel — never to `rejected`, because a broken
+   * declaration says nothing about the target.
+   */
+  readonly policyContract?: {
+    readonly status: "verified" | "mismatched" | "unreadable";
+    readonly digest: string | null;
+    readonly revision: string | null;
+    readonly differences?: readonly string[];
+  };
   /**
    * Assessor verdicts that were checked (Issue #57).
    *
@@ -481,6 +497,13 @@ export interface DecisionIdMaterial {
    * at all (only possible for callers that construct material directly).
    */
   readonly trustSnapshot: string | null;
+  /**
+   * The declared policy the decision was computed under (Issue #26).
+   *
+   * Canonical digest + verification outcome. `null` only for decisions produced
+   * before this feature existed; new decisions always carry it.
+   */
+  readonly policyContract: string | null;
 }
 
 export function decisionIdFromMaterial(material: DecisionIdMaterial): string {
@@ -519,6 +542,38 @@ function signedEvidenceIdentityOf(identity: SignedEvidenceIdentity | null): stri
   return identity === null ? null : canonicalize(identity);
 }
 
+/** The decision-facing view of the policy check. One construction path, so the
+ * status type cannot drift between the field and its callers. */
+function policyContractView(
+  outcome: PolicyContractOutcome,
+): NonNullable<DelegationDecision["policyContract"]> {
+  if (outcome.kind === "verified") {
+    return { status: "verified", digest: outcome.digest, revision: outcome.revision };
+  }
+  if (outcome.kind === "mismatched") {
+    return {
+      status: "mismatched",
+      digest: outcome.digest,
+      revision: outcome.revision,
+      differences: outcome.differences,
+    };
+  }
+  return { status: "unreadable", digest: null, revision: null, differences: [outcome.reason] };
+}
+
+/**
+ * The declared policy's contribution to a decision id (Issue #26).
+ *
+ * Includes the OUTCOME, not only the digest: "the declaration was verified
+ * against this text" and "the declaration disagreed with this text" are
+ * different states of knowledge, and a decision computed in the second state
+ * must not share an id with one computed in the first.
+ */
+function policyContractIdentity(outcome: PolicyContractOutcome): string {
+  if (outcome.kind === "unreadable") return `unreadable:${outcome.reason}`;
+  return `${outcome.kind}:${outcome.digest}:${outcome.revision}`;
+}
+
 function decisionIdFor(
   request: DelegationRequest,
   checks: readonly EvidenceCheck[],
@@ -529,6 +584,7 @@ function decisionIdFor(
   signedEvidence: SignedEvidenceIdentity | null = null,
   verdictIdentity: string | null = null,
   trustSnapshotIdentity: string | null = null,
+  policyIdentity: string | null = null,
 ): string {
   return decisionIdFromMaterial({
     checks,
@@ -539,6 +595,8 @@ function decisionIdFor(
     signedEvidence: signedEvidenceIdentityOf(signedEvidence),
     assessorVerdicts: verdictIdentity,
     trustSnapshot: trustSnapshotIdentity,
+    // Issue #26: a decision names the POLICY TEXT it was computed under.
+    policyContract: policyIdentity,
     // A decision that could not read the registry still binds "no registry":
     // null is a value, not an omission.
     trustBasis: registry?.digest ?? null,
@@ -1503,7 +1561,61 @@ export async function evaluateDelegation(
   const verdictCeiling =
     trustCeiling ?? verdictCeilingFor(runtimePath, resolvedTarget, bundleVerification, bundleBinding);
 
-  const policy = evaluatePolicy(checks, policyProfile, verdictCeiling);
+  // Issue #26: check the gateway's OWN policy before applying it.
+  //
+  // This is the one artifact in the pipeline that used to be unverified: the
+  // rulebook judged every delegation and nothing judged the rulebook. The check
+  // compares the declared policy document against what `src/policy.ts` actually
+  // enforces.
+  //
+  // A disagreement does NOT push another `provenance` check: the decision
+  // function ignores a duplicate required check by design (two answers to one
+  // question), so a pushed check would be dropped silently — which is exactly
+  // how this was caught, by a test that kept returning `accepted`. It uses the
+  // policy's own ceiling channel instead, the existing mechanism for "something
+  // outside the evidence lowers the verdict".
+  const policyContractOutcome = checkPolicyContract(REPO_ROOT, {
+    profile: policyProfile.policyProfile,
+    revision: policyProfile.revision,
+    requiredRules: REQUIRED_CHECKS,
+    statusVocabulary: [...EVIDENCE_STATUSES],
+    dominance: {
+      violated: "failed",
+      // Derived from the decision function's own rule, not a copy of it.
+      // `not_requested` is included because policy.ts handles it in a separate
+      // branch that also sets `unestablishable`: a required check that was never
+      // requested must not read as satisfied. `isUnestablishableStatus` covers
+      // only the four statuses UIA can return.
+      unestablishable: EVIDENCE_STATUSES.filter(
+        (status) => status !== "ok" && status !== "failed" && isUnestablishableStatus(status),
+      ).concat("not_requested"),
+      satisfied: "ok",
+    },
+    optionalEvidence: ["discovery_observation"],
+    // What the enforcement permits. The ceiling exists and the pipeline uses it
+    // (`VerdictCeiling`), and the type narrows it to `needs_review`: it can lower
+    // a verdict, never raise one, never reject.
+    ceiling: { allowed: true, mayRaise: false, mayReject: false },
+  });
+  const policyContractCeiling: VerdictCeiling | undefined =
+    policyContractOutcome.kind === "verified"
+      ? undefined
+      : {
+          maxDecision: "needs_review",
+          reason:
+            policyContractOutcome.kind === "unreadable"
+              ? `the gateway's declared policy could not be checked (fail-closed): ${policyContractOutcome.reason}`
+              : `the gateway's declared policy does not describe its enforced policy: ${policyContractOutcome.differences.join("; ")}`,
+        };
+
+  // A broken trust root is more fundamental than a policy-contract mismatch:
+  // when both ceilings apply, report the trust one (both can only lower the
+  // verdict to needs_review, never reject or raise).
+  const policy = evaluatePolicy(
+    checks,
+    policyProfile,
+    trustCeiling ?? policyContractCeiling ?? verdictCeiling,
+  );
 
   // Observability, not evidence: a leaked workspace is the gateway's own
   // side-effect, so it must not enter `checks`, `limitations` or the policy.
@@ -1651,6 +1763,7 @@ export async function evaluateDelegation(
       signedEvidenceIdentity,
       verdictIdentityOf(verdictIdentityEntries),
       trustSnapshotIdentityOf(trust),
+      policyContractIdentity(policyContractOutcome),
     ),
     evaluatedAt,
     taskRef: request.taskRef,
@@ -1670,6 +1783,7 @@ export async function evaluateDelegation(
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
     ...(signedEvidenceIdentity === null ? {} : { signedEvidence: signedEvidenceIdentity }),
+    policyContract: policyContractView(policyContractOutcome),
     ...(disagreements.length === 0 ? {} : { assessorDisagreement: disagreements }),
     ...(verdicts.length === 0
       ? {}

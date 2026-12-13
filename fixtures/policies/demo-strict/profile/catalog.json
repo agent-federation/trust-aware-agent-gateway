@@ -1,0 +1,29 @@
+{
+  "codes": [
+    {
+      "code": "demo.strict-policy.missing",
+      "severity": "error",
+      "message": "The policy document declares no policy entity."
+    },
+    {
+      "code": "demo.strict-policy.dominance-incomplete",
+      "severity": "error",
+      "message": "The dominance relation does not cover the declared status vocabulary: uncovered \"{{uncovered}}\", not in the vocabulary \"{{invented}}\"."
+    },
+    {
+      "code": "demo.strict-policy.dominance-overlap",
+      "severity": "error",
+      "message": "The dominance classes are not disjoint: {{overlaps}}."
+    },
+    {
+      "code": "demo.strict-policy.required-and-optional",
+      "severity": "error",
+      "message": "Evidence is declared both required and optional: {{overlap}}."
+    },
+    {
+      "code": "demo.strict-policy.ceiling-escalates",
+      "severity": "error",
+      "message": "The policy declares a ceiling that may raise a verdict (may_raise={{may_raise}}) or reject (may_reject={{may_reject}}); a ceiling may only lower."
+    }
+  ]
+}

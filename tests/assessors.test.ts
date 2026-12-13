@@ -519,6 +519,7 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
       // Issue #62: no trust snapshot in this unit fixture; the orchestrator
       // always supplies one.
       trustSnapshot: null,
+      policyContract: null,
     };
     const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
     const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });

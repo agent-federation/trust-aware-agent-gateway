@@ -746,12 +746,10 @@ export function verifyTrustSnapshot(
   } catch (error) {
     // A malformed deployment pin is a configuration error, not a crash: the
     // snapshot cannot be judged against a genesis digest that is not one.
-    return fail(
-      "ERR_TRUST_SNAPSHOT_INVALID",
-      error instanceof Error ? error.message : String(error),
-      [],
-      { digest, epoch: snapshot.epoch },
-    );
+    return fail("ERR_TRUST_SNAPSHOT_INVALID", error instanceof Error ? error.message : String(error), [], {
+      digest,
+      epoch: snapshot.epoch,
+    });
   }
   const idempotent = head.digest !== null && snapshot.epoch === head.epoch && digest === head.digest;
   if (!idempotent) {
