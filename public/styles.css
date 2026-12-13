@@ -763,3 +763,153 @@ table.audit-table col.col-digest {
 .audit-table td.decision-cell {
   white-space: nowrap;
 }
+
+/* Live Wellknown panel: visually a different thing from the scenarios, because it
+   is a different thing. The core demo stays deterministic; this reads the network. */
+.live {
+  border: 1px dashed #c8cdd6;
+  border-radius: 10px;
+  padding: 1.25rem 1.5rem;
+  margin-top: 1.5rem;
+  background: #fafbfc;
+}
+
+.live h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.05rem;
+}
+
+.live-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+  flex-wrap: wrap;
+}
+
+.live-label {
+  font-size: 0.85rem;
+  color: #5a6270;
+}
+
+.live-input {
+  flex: 1 1 14rem;
+  min-width: 10rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid #c8cdd6;
+  border-radius: 6px;
+  font: inherit;
+}
+
+.live-button {
+  padding: 0.45rem 0.9rem;
+  border: 1px solid #2f6f4f;
+  border-radius: 6px;
+  background: #2f6f4f;
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.live-button[disabled] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.live-results {
+  list-style: none;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.live-candidate {
+  border: 1px solid #e1e5ea;
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  background: #fff;
+}
+
+.live-candidate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.live-handle {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  color: #1f2933;
+}
+
+.live-status-dot {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  background: #eef1f4;
+  color: #5a6270;
+}
+
+.live-live {
+  background: #e6f4ec;
+  color: #2f6f4f;
+}
+
+.live-unknown,
+.live-unavailable {
+  background: #fdf3e2;
+  color: #8a5a12;
+}
+
+.live-name {
+  margin: 0.25rem 0 0;
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.live-summary,
+.live-facts {
+  margin: 0.25rem 0 0;
+  font-size: 0.82rem;
+  color: #5a6270;
+}
+
+.live-label-inline {
+  color: #8a919c;
+}
+
+.live-sep {
+  color: #c8cdd6;
+}
+
+.live-limits {
+  margin-top: 0.9rem;
+  padding: 0.6rem 0.75rem;
+  border-left: 3px solid #d9b45a;
+  background: #fffdf5;
+  font-size: 0.8rem;
+  color: #5a6270;
+}
+
+.live-limits-title {
+  margin: 0 0 0.35rem;
+  font-weight: 600;
+  color: #6b5518;
+}
+
+.live-limits-list {
+  margin: 0;
+  padding-left: 1.1rem;
+}
+
+#live-status[data-kind="ok"] {
+  color: #2f6f4f;
+}
+
+#live-status[data-kind="error"] {
+  color: #a33;
+}

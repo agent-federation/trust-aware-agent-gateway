@@ -273,6 +273,20 @@ to attach the conformance diff described above.
 
 ## Run the live Wellknown smoke (optional)
 
+**MCP over HTTP.** The hosted demo also exposes the same two tools at `POST /mcp`
+(streamable HTTP, stateless, JSON responses), so any MCP client can call the
+gateway directly:
+
+```sh
+npx @modelcontextprotocol/inspector --url https://gateway.zae.life/mcp
+```
+
+**Live agents from Wellknown.** `GET /api/live-candidates` reads the public
+Wellknown index and shows ranked candidates with `declared` (publisher claims) and
+`observed` (liveness) kept apart. It is **off by default** and never part of the
+evaluation path — ranking is not trust, and discovery never selects a target. See
+[docs/LIVE-DISCOVERY.md](docs/LIVE-DISCOVERY.md).
+
 The core demo is network-free. A bounded read-only live smoke against the
 documented Wellknown HTTP API v1 is strictly opt-in:
 
