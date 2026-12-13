@@ -1014,7 +1014,13 @@ describe("#62 the persisted head is read from the ledger, equivocation is not re
     const dir = tempDirInsideRepo();
     const ledgerPath = path.join(dir, "audit.jsonl");
     const ledger = new FileAuditLedger(ledgerPath);
-    ledger.appendTrustSnapshot({ digest: "sha256:one", epoch: 1, issuedAt: NOW, expiresAt: null, reason: "startup" });
+    ledger.appendTrustSnapshot({
+      digest: "sha256:one",
+      epoch: 1,
+      issuedAt: NOW,
+      expiresAt: null,
+      reason: "startup",
+    });
     ledger.appendTrustSnapshot({
       digest: "sha256:two",
       epoch: 2,
@@ -1138,10 +1144,7 @@ describe("#62 trust freshness follows the runtime instant, not the demo scenario
     // The snapshot itself is valid at both instants; only the key window moves.
     const snapshot = signed({ keys: [keyEntry({ keyId: "demo:always-key" }), futureKey] });
     const atReal = verify(snapshot, EMPTY_TRUST_SNAPSHOT_HEAD, REAL_NOW);
-    expect(atReal.ok && atReal.keys.map((key) => key.keyId)).toEqual([
-      "demo:always-key",
-      "demo:2026-key",
-    ]);
+    expect(atReal.ok && atReal.keys.map((key) => key.keyId)).toEqual(["demo:always-key", "demo:2026-key"]);
     const atDemo = verify(snapshot, EMPTY_TRUST_SNAPSHOT_HEAD, NOW);
     expect(atDemo.ok && atDemo.keys.map((key) => key.keyId)).toEqual(["demo:always-key"]);
   });
@@ -1215,9 +1218,7 @@ describe("#62 a new snapshot epoch gets a fresh validity window", () => {
       { issuedAt: "soon" },
       { expiresAt: "later" },
     ]) {
-      expect(() => trustSnapshotTimesForNewEpoch(null, generationNow, explicit)).toThrow(
-        TrustSnapshotError,
-      );
+      expect(() => trustSnapshotTimesForNewEpoch(null, generationNow, explicit)).toThrow(TrustSnapshotError);
     }
   });
 
@@ -1225,9 +1226,7 @@ describe("#62 a new snapshot epoch gets a fresh validity window", () => {
     const times = trustSnapshotTimesForNewEpoch(null, generationNow, {
       issuedAt: "2026-06-01T00:00:00.000Z",
     });
-    expect(Date.parse(times.expiresAt) - Date.parse(times.issuedAt)).toBe(
-      DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS,
-    );
+    expect(Date.parse(times.expiresAt) - Date.parse(times.issuedAt)).toBe(DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS);
   });
 
   test("a rotated snapshot built with the fresh window still chains", () => {
