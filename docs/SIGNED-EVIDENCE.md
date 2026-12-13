@@ -127,10 +127,14 @@ deployment that forgot the variable would have accepted demo trust roots. The
 environment participates in the authorization decision, so an unset one must stop
 the run rather than pick the least restrictive context.
 
-Entry points that should work without configuration set it explicitly:
-`bun run demo` and `bun test` export `GATEWAY_ENVIRONMENT=demo`, CI sets it
-job-wide, and the image sets it to `demo` with a comment saying a production
-deployment must override it. So in a production
+**The image does not default it.** An earlier revision baked
+`GATEWAY_ENVIRONMENT=demo` into the Dockerfile with a comment asking operators to
+override it; a comment is not enforcement, and a production host would have
+silently run in the demo environment. The image now sets no environment at all:
+the demo server refuses to start without one, and a container-level CI check
+proves it (build the image, run it without the variable, assert it stops and says
+why). Demo launch names it explicitly — `bun run demo`, `bun test`, CI job-wide,
+and the demo `docker run` in CI. So in a production
 deployment the demo key verifies cryptographically and is still refused
 authorization: the signature is valid, the key is not entitled, and the runtime
 ceiling stays.

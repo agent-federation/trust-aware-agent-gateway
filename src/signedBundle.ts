@@ -425,9 +425,19 @@ function parseBundleValue(value: unknown): SignedBundle {
  * Never throws for verification outcomes — only for a key whose stored encoding
  * is corrupt, which is a build error rather than a bundle error.
  */
+/**
+ * Verifies a bundle against the trust root.
+ *
+ * @param rawDigest sha256 of the RAW BYTES the caller read. When provided it is
+ *   used verbatim as `bundleDigest`, so the recorded digest always names the
+ *   document that was presented — including when canonicalisation fails and no
+ *   stable re-serialisation exists. Omitting it falls back to hashing a
+ *   canonical re-serialisation, which is only correct for well-formed input.
+ */
 export function verifyBundle(
   bundle: SignedBundle,
   environment: DeploymentEnvironment = deploymentEnvironment(),
+  rawDigest?: string,
 ): BundleVerification {
   let bytes: Uint8Array;
   try {
@@ -437,7 +447,11 @@ export function verifyBundle(
     return {
       eligible: false,
       payloadDigest: `unresolvable: ${reason}`,
-      bundleDigest: sha256Hex(JSON.stringify(bundle)),
+      // The signature covers the payload, which could not be canonicalised, so
+      // there is no payload digest. The BUNDLE digest must still identify the
+      // document: two raw files that parse to the same object but differ in
+      // spelling (escape forms, key order, whitespace) are two documents.
+      bundleDigest: rawDigest ?? sha256Hex(JSON.stringify(bundle)),
       signature: { status: "invalid", reason: `payload is not canonicalisable: ${reason}` },
       authorization: authorizeKey(bundle.keyId, "target-evidence", environment),
       key: null,
@@ -447,14 +461,16 @@ export function verifyBundle(
   }
 
   const payloadDigest = sha256Hex(bytes);
-  const bundleDigest = sha256Hex(
-    canonicalizeToBytes({
-      payload: bundle.payload,
-      keyId: bundle.keyId,
-      algorithm: bundle.algorithm,
-      signature: bundle.signature,
-    }),
-  );
+  const bundleDigest =
+    rawDigest ??
+    sha256Hex(
+      canonicalizeToBytes({
+        payload: bundle.payload,
+        keyId: bundle.keyId,
+        algorithm: bundle.algorithm,
+        signature: bundle.signature,
+      }),
+    );
   const authorization = authorizeKey(bundle.keyId, "target-evidence", environment);
   const key = authorization.kind === "unknown-key" ? null : authorization.key;
 

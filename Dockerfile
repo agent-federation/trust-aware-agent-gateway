@@ -118,10 +118,6 @@ ENV NODE_ENV=production \
     GATEWAY_CB_ROOT=/pins/contract-builder \
     GATEWAY_UIA_ROOT=/pins/uia \
     GATEWAY_WELLKNOWN_LIVE=0 \
-    # Issue #23: the demo image is the demo environment. An operator deploying
-    # this image in production MUST override it (e.g. -e GATEWAY_ENVIRONMENT=production),
-    # otherwise demo trust roots are accepted there.
-    GATEWAY_ENVIRONMENT=demo \
     HOME=/home/bun \
     BUN_INSTALL_CACHE_DIR=/tmp/bun-cache
 

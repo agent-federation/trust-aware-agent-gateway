@@ -545,7 +545,9 @@ async function evaluateAttestation(
     );
   }
 
-  const verification = verifyBundle(bundle);
+  // The raw digest is the authoritative bundle identity: it names the bytes that
+  // were read, which is what a verifier must be able to reproduce.
+  const verification = verifyBundle(bundle, undefined, rawDigest ?? undefined);
 
   // 1. Cryptographic check, reported on its own.
   if (verification.signature.status === "crypto-unavailable") {

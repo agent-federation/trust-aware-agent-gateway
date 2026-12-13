@@ -56,6 +56,22 @@ function expectRefusal(value: unknown, pattern: RegExp, label: string): void {
   expect(detail, label).toMatch(pattern);
 }
 
+/**
+ * Asserts that parsing bundle TEXT is refused with `pattern` among the problems.
+ * Detail lives in `problems`; `message` is a stable class name.
+ */
+function expectRefusalText(text: string, pattern: RegExp, label: string): void {
+  let thrown: unknown;
+  try {
+    parseBundleText(text);
+  } catch (error) {
+    thrown = error;
+  }
+  expect(thrown, `${label}: expected a refusal`).toBeInstanceOf(SignedBundleError);
+  const error = thrown as SignedBundleError;
+  expect([error.message, ...error.problems].join(" | "), label).toMatch(pattern);
+}
+
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CB_ROOT = process.env.GATEWAY_CB_ROOT ?? defaultCbRepoRoot(REPO_ROOT);
 const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
@@ -902,20 +918,42 @@ describe("#23: a bundle that means two things is refused", () => {
     expect((thrown as SignedBundleError).problems.join(" ")).toContain("duplicate key: purpose");
   });
 
-  test("an ESCAPED spelling of the same key is refused (decoded comparison)", () => {
-    // "purpose" and "purpose" are one property to JSON.parse. Comparing raw
-    // literal text — what the first version of the scanner did — misses this
-    // entirely, which is a bypass of the whole ambiguity check.
+  test("TOP-LEVEL escaped duplicate: keyId vs key\u0049d is one key", () => {
+    // The bypass this guards: the source text spells the key two different ways,
+    // but JSON.parse resolves both to "keyId" and keeps the last. A scanner that
+    // compares raw literal text sees two keys and lets the document through.
+    const backslash = String.fromCharCode(92);
+    const escaped = `key${backslash}u0049d`; // "key\u0049d" in the document
+    const text = `{"keyId":"a","${escaped}":"b"}`;
+    // Sanity: the document really contains the escape, and parses to ONE key.
+    expect(text).toContain(`${backslash}u0049d`);
+    expect(Object.keys(JSON.parse(text))).toHaveLength(1);
+    expectRefusalText(text, /duplicate key: keyId/, "top-level escaped");
+  });
+
+  test("NESTED escaped duplicate inside the payload is refused too", () => {
+    const backslash = String.fromCharCode(92);
+    const escaped = `p${backslash}u0072opose`; // "p\u0072opose" decodes to "propose"... use a real field
+    void escaped;
+    // A payload that spells "targetRef" two ways.
+    const payloadA = `"targetRef":"target:demo.analysis-agent"`;
+    const payloadB = `"t${backslash}u0061rgetRef":"target:other"`;
     const text =
-      '{"payload":{"purpose":"tagw.evidence-bundle.v1","purpose":"tagw.evidence-bundle.v1"},' +
-      '"keyId":"k","algorithm":"ed25519","signature":"s"}';
-    expect(() => parseBundleText(text)).toThrow(/duplicate key/);
-    // Escapes of other kinds must also decode: "/" and "\/" are the same key.
-    const slash =
-      '{"payload":{"a\\/b":1,"a/b":2,"purpose":"tagw.evidence-bundle.v1","formatVersion":1,' +
-      '"targetRef":"t","participantId":"p","identityVersionId":"i","originVersionId":"o","evidence":{}},' +
-      '"keyId":"k","algorithm":"ed25519","signature":"s"}';
-    expect(() => parseBundleText(slash)).toThrow(/duplicate key/);
+      `{"payload":{"purpose":"tagw.evidence-bundle.v1","formatVersion":1,${payloadA},${payloadB},` +
+      `"participantId":"p","identityVersionId":"i","originVersionId":"o","evidence":{}},` +
+      `"keyId":"k","algorithm":"ed25519","signature":"s"}`;
+    expect(Object.keys((JSON.parse(text) as { payload: object }).payload)).toContain("targetRef");
+    expectRefusalText(text, /duplicate key: targetRef/, "nested escaped");
+  });
+
+  test("other escape kinds decode to the same key: / and \u002F", () => {
+    const backslash = String.fromCharCode(92);
+    const text =
+      `{"payload":{"a/b":1,"a${backslash}u002Fb":2,"purpose":"tagw.evidence-bundle.v1",` +
+      `"formatVersion":1,"targetRef":"t","participantId":"p","identityVersionId":"i",` +
+      `"originVersionId":"o","evidence":{}},` +
+      `"keyId":"k","algorithm":"ed25519","signature":"s"}`;
+    expectRefusalText(text, /duplicate key/, "u002F escape");
   });
 
   test("repeated string VALUES in an array are not treated as keys", () => {
@@ -966,4 +1004,63 @@ describe("#23: a bundle that means two things is refused", () => {
     },
     120_000,
   );
+});
+
+// ---- audit round 3: F-03 raw identity survives canonicalization failure ----
+
+describe("#23 F-03: the raw bundle identity survives a canonicalization failure", () => {
+  integrationTest(
+    "two spellings that parse to the same object still get different ids",
+    async () => {
+      // Both files contain a lone surrogate written as an escape, so JSON.parse
+      // succeeds while canonicalisation fails — the exact branch where the bundle
+      // digest used to be recomputed from the parsed object and two documents
+      // collapsed into one identity.
+      const payloadA = '{"p":"\\ud800"}';
+      const payloadB = '{"p":"\\uD800"}';
+      const bundleText = (payload: string) =>
+        `{"payload":{"purpose":"tagw.evidence-bundle.v1","formatVersion":1,` +
+        `"targetRef":"target:demo.analysis-agent","participantId":"participant:demo.analysis-agent",` +
+        `"identityVersionId":"idv:demo.analysis-agent@1","originVersionId":"idv:demo.analysis-agent@origin",` +
+        `"evidence":${payload}},"keyId":"${DEMO_KEY_ID}","algorithm":"ed25519","signature":"${"A".repeat(86)}"}`;
+
+      const textA = bundleText(payloadA);
+      const textB = bundleText(payloadB);
+      // Sanity: the parsed objects are identical, the raw documents are not.
+      expect(JSON.stringify(JSON.parse(textA))).toBe(JSON.stringify(JSON.parse(textB)));
+      expect(textA).not.toBe(textB);
+
+      const resultA = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(writeInRepo("fixtures/evidence/.canon-a.json", textA)) }),
+      );
+      const resultB = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry(writeInRepo("fixtures/evidence/.canon-b.json", textB)) }),
+      );
+
+      // Both are refused (the payload cannot be signed canonically)...
+      expect(resultA.decision).toBe("needs_review");
+      expect(resultB.decision).toBe("needs_review");
+      // ...but they are different documents and the identity says so.
+      expect(resultA.signedEvidence?.bundleDigest).toBeDefined();
+      expect(resultA.signedEvidence?.bundleDigest).not.toBe(resultB.signedEvidence?.bundleDigest);
+      expect(resultA.decisionId).not.toBe(resultB.decisionId);
+    },
+    180_000,
+  );
+
+  test("verifyBundle prefers the caller's raw digest over a re-serialisation", () => {
+    const bundle = parseBundle(
+      JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
+      ),
+    );
+    const withoutRaw = verifyBundle(bundle, "demo");
+    const withRaw = verifyBundle(bundle, "demo", "sha256:rawbytes");
+    expect(withRaw.bundleDigest).toBe("sha256:rawbytes");
+    expect(withoutRaw.bundleDigest).not.toBe("sha256:rawbytes");
+    // The payload digest is unaffected: it is what the signature covers.
+    expect(withRaw.payloadDigest).toBe(withoutRaw.payloadDigest);
+  });
 });

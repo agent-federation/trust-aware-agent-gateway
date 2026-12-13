@@ -324,8 +324,11 @@ jobs:
       - name: Run the demo container
         run: |
           set -euo pipefail
+          # Issue #23: the demo launch names its environment. The image does NOT
+          # default it — a deployment that omits it must fail, not inherit demo.
           docker run -d --name tagw-ci --read-only --tmpfs /tmp \
             --mount type=volume,source=tagw-ci-data,target=/app/data \
+            -e GATEWAY_ENVIRONMENT=demo \
             -p 127.0.0.1:8080:8080 trust-aware-agent-gateway:ci
           for attempt in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
@@ -337,6 +340,36 @@ jobs:
           echo "::error::container did not become healthy"
           docker logs tagw-ci
           exit 1
+
+      # Issue #23 (audit F-02): the image must not select a trust environment on
+      # its own. Deploying it without GATEWAY_ENVIRONMENT has to fail closed —
+      # this is what stops a production host from silently accepting demo roots.
+      - name: The image refuses to start without a named environment
+        run: |
+          set -euo pipefail
+          docker rm -f tagw-noenv >/dev/null 2>&1 || true
+          docker run -d --name tagw-noenv --read-only --tmpfs /tmp \
+            --mount type=volume,source=tagw-noenv-data,target=/app/data \
+            trust-aware-agent-gateway:ci >/dev/null
+          # Give it a moment to either refuse or (wrongly) start.
+          for _ in $(seq 1 10); do
+            if ! docker inspect -f '{{.State.Running}}' tagw-noenv 2>/dev/null | grep -q true; then break; fi
+            sleep 1
+          done
+          running="$(docker inspect -f '{{.State.Running}}' tagw-noenv 2>/dev/null || echo false)"
+          logs="$(docker logs tagw-noenv 2>&1 || true)"
+          docker rm -f tagw-noenv >/dev/null 2>&1 || true
+          if [ "$running" = "true" ]; then
+            echo "::error::the image started without GATEWAY_ENVIRONMENT; it must fail closed"
+            echo "$logs"
+            exit 1
+          fi
+          echo "$logs" | grep -q "GATEWAY_ENVIRONMENT" || {
+            echo "::error::the container stopped, but did not name GATEWAY_ENVIRONMENT"
+            echo "$logs"
+            exit 1
+          }
+          echo "::notice::the image refuses to start without a named environment"
 
       # The acceptance the submission rests on, checked through HTTP against the
       # real container: the three outcomes, source labels, and a verified chain.
