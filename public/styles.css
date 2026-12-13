@@ -914,3 +914,59 @@ table.audit-table col.col-digest {
 #live-status[data-kind="error"] {
   color: #a33;
 }
+
+/* ---- deeper redesign pass (dark, glassy) -------------------------------- */
+.masthead {
+  background: radial-gradient(60% 55% at 50% 0%, rgba(52, 196, 230, 0.16), transparent 70%),
+              radial-gradient(50% 45% at 88% 18%, rgba(73, 201, 112, 0.10), transparent 70%);
+  border-bottom: 1px solid var(--line);
+}
+h1 {
+  letter-spacing: -0.02em;
+  font-weight: 700;
+}
+.eyebrow {
+  color: var(--accent);
+  letter-spacing: 0.18em;
+  font-weight: 600;
+}
+.card {
+  background: linear-gradient(180deg, rgba(34, 43, 60, 0.75), rgba(24, 32, 50, 0.75));
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  transition: transform 0.2s ease-out, border-color 0.2s ease-out, box-shadow 0.2s ease-out;
+}
+.card:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(52, 196, 230, 0.15), var(--shadow);
+}
+.verdict {
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.verdict-word {
+  font-size: 2.25rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+button.ghost, button.live-button, .copy {
+  border-radius: 999px;
+  padding: 0.5rem 1.25rem;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink);
+  transition: all 0.15s ease-out;
+}
+button.ghost:hover, button.live-button:hover, .copy:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.chain {
+  border-radius: 999px;
+  padding: 0.35rem 0.9rem;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
