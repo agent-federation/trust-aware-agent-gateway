@@ -27,7 +27,8 @@ evaluate_delegation (MCP, src/mcpServer.ts)
        └─ demo.strict policy (src/policy.ts)          pure decision function
 
 discover_agents (MCP, src/mcpServer.ts) — Issue #15, read-only discovery
-  └─ Wellknown live search (src/adapters/wellknownLive.ts)  ranked, evidence-labelled
+  ├─ Wellknown live search (src/adapters/wellknownLive.ts)  ranked, evidence-labelled
+  └─ demo surfaces (src/demoServer.ts)  /mcp (MCP over HTTP), /api/live-candidates
 
 human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
   local acceptance records consulted as explicit evidence by later evaluations
@@ -248,6 +249,7 @@ lifecycle.
 | `tests/adapters/uiaAdapter.test.ts` | real-library proof evaluation across the acceptance matrix |
 | `tests/adapters/wellknownAdapter.test.ts` | fixture states + policy-level liveness invariants |
 | `tests/adapters/wellknownLive.test.ts` | bounded-fetch contract + live-gated integration test |
+| `tests/liveDiscovery.test.ts` | live-candidates route, switch isolation, MCP over HTTP |
 | `tests/conformance.test.ts` | Issue #25: pure diff (determinism, verbatim, ordering, no invented codes) + real two-run explanation |
 | `tests/orchestrator.test.ts` | end-to-end decisions and response invariants; conformance is additive to them |
 | `tests/mcpServer.test.ts` | MCP protocol surface (`evaluate_delegation`, `discover_agents`) over InMemoryTransport |

@@ -45,6 +45,25 @@
         <p class="status" id="run-status" role="status" aria-live="polite"></p>
       </section>
 
+      <!-- Live Wellknown candidates: a separate feature, visibly separate from
+           the deterministic scenarios above. It never feeds the evaluation. -->
+      <section class="live" id="live" aria-labelledby="live-title">
+        <h2 id="live-title">Live agents from Wellknown</h2>
+        <p class="hint">
+          Reads the public Wellknown index over the network — this is <strong>not</strong> evaluation evidence,
+          and it does not choose a target. The three scenarios above never touch the network; this panel
+          is the only part that does.
+        </p>
+        <div class="live-controls">
+          <label class="live-label" for="live-query">Search</label>
+          <input class="live-input" id="live-query" type="search" value="analysis" maxlength="80" />
+          <button class="live-button" id="live-run" type="button">Read live index</button>
+        </div>
+        <p class="status" id="live-status" role="status" aria-live="polite"></p>
+        <ul class="live-results" id="live-results"></ul>
+        <p class="live-limits" id="live-limits" hidden></p>
+      </section>
+
       <section class="placeholder" id="placeholder" aria-live="polite">
         <p class="verdict-label">Decision</p>
         <p class="placeholder-line">

@@ -372,10 +372,96 @@ function showPlaceholder() {
   $("result").hidden = true;
 }
 
+/**
+ * Live Wellknown candidates.
+ *
+ * Data from an external index: every field arrives from someone else's service,
+ * so it goes through textContent and created elements like everything else —
+ * never innerHTML. A handle or summary is attacker-controlled text.
+ *
+ * The panel reports "disabled", "unavailable" and "error" as ordinary states:
+ * a network problem must not look like "no agents exist", and it must never look
+ * like a verdict about any agent.
+ */
+async function loadLiveCandidates() {
+  const query = $("live-query").value.trim() || "analysis";
+  const list = $("live-results");
+  list.replaceChildren();
+  $("live-limits").hidden = true;
+  setLiveStatus("Reading the public index…", "pending");
+  $("live-run").disabled = true;
+  try {
+    const response = await fetch(`/api/live-candidates?q=${encodeURIComponent(query)}&limit=5`, {
+      headers: { accept: "application/json" },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const body = await response.json();
+
+    if (body.outcome !== "candidates") {
+      setLiveStatus(body.reason ?? `Live discovery is ${body.outcome}.`, body.outcome === "disabled" ? "idle" : "error");
+    } else if (!body.candidates || body.candidates.length === 0) {
+      setLiveStatus(`No live agents matched "${query}".`, "idle");
+    } else {
+      setLiveStatus(
+        `${body.candidates.length} candidate(s) from the public index, read at ${body.readAt}.`,
+        "ok",
+      );
+      for (const candidate of body.candidates) list.append(liveCandidateNode(candidate));
+    }
+
+    // The limits travel with the data, so they are shown next to it rather than
+    // assumed to have been read in the docs.
+    const limits = body.limitations ?? [];
+    if (limits.length > 0) {
+      const node = $("live-limits");
+      node.replaceChildren();
+      node.append(el("p", "live-limits-title", "What this list does not mean"));
+      const items = el("ul", "live-limits-list");
+      for (const limit of limits) items.append(el("li", undefined, limit));
+      node.append(items);
+      node.hidden = false;
+    }
+  } catch (error) {
+    setLiveStatus(`The live index could not be read (${error.message}). The scenarios above are unaffected.`, "error");
+  } finally {
+    $("live-run").disabled = false;
+  }
+}
+
+function liveCandidateNode(candidate) {
+  const item = el("li", "live-candidate");
+  const head = el("div", "live-candidate-head");
+  head.append(el("span", "live-handle", candidate.handle));
+  head.append(el("span", `live-status-dot live-${String(candidate.observed?.status ?? "unknown")}`, candidate.observed?.status ?? "unknown"));
+  item.append(head);
+  item.append(el("p", "live-name", candidate.name ?? ""));
+  if (candidate.summary) item.append(el("p", "live-summary", candidate.summary));
+  const facts = el("p", "live-facts");
+  facts.append(el("span", "live-label-inline", "publisher: "));
+  facts.append(el("span", undefined, candidate.declared?.publisher ?? "unknown"));
+  if (candidate.observed?.reason) {
+    facts.append(el("span", "live-sep", " · "));
+    facts.append(el("span", "live-label-inline", "observed: "));
+    facts.append(el("span", undefined, candidate.observed.reason));
+  }
+  item.append(facts);
+  return item;
+}
+
+function setLiveStatus(text, kind) {
+  const node = $("live-status");
+  node.textContent = text;
+  node.dataset.kind = kind ?? "";
+}
+
 async function main() {
   showPlaceholder();
   $("refresh-audit").addEventListener("click", () => void loadAudit());
   $("copy-decision").addEventListener("click", () => void copyDecisionId());
+  $("live-run").addEventListener("click", () => void loadLiveCandidates());
+  $("live-query").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") void loadLiveCandidates();
+  });
   try {
     renderButtons(await loadScenarios());
   } catch (error) {
