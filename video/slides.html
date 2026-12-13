@@ -1,0 +1,271 @@
+<!doctype html>
+<!-- Animated SVG slides for the submission video (issue #21).
+     Deterministic clock: the capture script calls window.__setTime(t) with the
+     absolute time in seconds inside the current segment, so every frame is
+     reproducible. Segments are selected with ?seg=<id>. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --ink:#1a1a2e; --accent:#0b5f3a; --no:#8b1a1a; --review:#8a6d0b; --muted:#555b66; }
+  html,body { margin:0; height:100%; background:#ffffff; font-family:Arial, Helvetica, sans-serif; }
+  #stage { width:1280px; height:720px; position:relative; overflow:hidden; }
+  text { font-family:Arial, Helvetica, sans-serif; }
+</style>
+</head>
+<body>
+<div id="stage"><svg id="svg" width="1280" height="720" viewBox="0 0 1280 720"></svg></div>
+<script>
+const INK = "#1a1a2e", ACCENT = "#0b5f3a", NO = "#8b1a1a", REVIEW = "#8a6d0b", MUTED = "#555b66";
+const svg = document.getElementById("svg");
+const ease = (x) => Math.max(0, Math.min(1, x)) < 1
+  ? 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 3)
+  : 1;
+const at = (t, from, dur) => ease((t - from) / dur);
+
+function el(tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function title(slide, text, color = ACCENT) {
+  svg.appendChild(el("rect", { x: 52, y: 44, width: 12, height: 62, fill: color }));
+  const t = el("text", { x: 84, y: 94, "font-size": 40, "font-weight": "bold", fill: INK, opacity: at(slide.t, 0, 0.5) }, text);
+  svg.appendChild(t);
+  return t;
+}
+function lines(items, x, y0, width, lh, size = 24) {
+  let y = y0;
+  for (const item of items) {
+    const [text, color, from] = item;
+    const words = text.split(" ");
+    const out = [];
+    let line = "";
+    for (const w of words) {
+      const candidate = line ? line + " " + w : w;
+      if (candidate.length * (size * 0.52) > width) { out.push(line); line = w; } else line = candidate;
+    }
+    out.push(line);
+    const appear = at(slide.t, from ?? 0.4, 0.5);
+    for (const part of out) {
+      const t = el("text", { x, y, "font-size": size, fill: color || INK, opacity: appear }, part);
+      svg.appendChild(t);
+      y += lh;
+    }
+    y += 12;
+  }
+  return y;
+}
+function wrap(text, width, size = 24) {
+  const words = text.split(" ");
+  const out = [];
+  let line = "";
+  for (const w of words) {
+    const candidate = line ? line + " " + w : w;
+    if (candidate.length * (size * 0.52) > width) { out.push(line); line = w; } else line = candidate;
+  }
+  out.push(line);
+  return out;
+}
+
+// Diagram primitives: boxes, labels and arrows for the architecture / flow
+// slides. Everything is drawn with the same deterministic clock as the text,
+// so a frame is still a pure function of t.
+function defs() {
+  const d = el("defs", {});
+  const m = el("marker", { id: "arrowhead", markerWidth: 8, markerHeight: 8, refX: 6, refY: 3, orient: "auto" });
+  m.appendChild(el("path", { d: "M0,0 L6,3 L0,6 Z", fill: INK }));
+  d.appendChild(m);
+  svg.appendChild(d);
+}
+function box(x, y, w, h, opts = {}) {
+  const { fill = "#f6f8f7", stroke = "#d5dcd8", opacity = 1, rx = 10 } = opts;
+  svg.appendChild(el("rect", { x, y, width: w, height: h, rx, fill, stroke, opacity }));
+}
+function txt(x, y, s, opts = {}) {
+  const { size = 18, color = INK, bold = false, opacity = 1 } = opts;
+  svg.appendChild(el("text", { x, y, "font-size": size, fill: color, opacity, "font-weight": bold ? "bold" : "normal" }, s));
+}
+function arrow(x1, y1, x2, y2, opacity, color = INK, width = 3) {
+  svg.appendChild(el("line", { x1, y1, x2, y2, stroke: color, "stroke-width": width, "marker-end": "url(#arrowhead)", opacity }));
+}
+
+const slides = {
+  "s1-title": (t) => {
+    svg.appendChild(el("rect", { x: 0, y: 0, width: 1280, height: 720, fill: "#fff" }));
+    const a = at(t, 0.2, 0.8);
+    svg.appendChild(el("text", { x: 110, y: 280, "font-size": 64, "font-weight": "bold", fill: INK, opacity: a }, "Trust-aware Agent Gateway"));
+    const b = at(t, 1.0, 0.8);
+    svg.appendChild(el("text", { x: 112, y: 350, "font-size": 28, fill: ACCENT, opacity: b }, "A verifiable, explainable gateway for agent-to-agent delegation."));
+    const q = wrap("Before delegating, an operator needs two separate answers:", 900, 24);
+    let y = 440;
+    for (const line of q) { svg.appendChild(el("text", { x: 112, y, "font-size": 24, fill: INK, opacity: at(t, 1.8, 0.6) }, line)); y += 34; }
+    const two = [
+      "1. Contract consistency — does the interaction conform to the declared task contract?",
+      "2. Identity & provenance — what does the evidence actually establish?",
+    ];
+    y += 6;
+    for (const line of two) { svg.appendChild(el("text", { x: 112, y, "font-size": 24, fill: ACCENT, opacity: at(t, 2.6, 0.6) }, line)); y += 36; }
+    svg.appendChild(el("text", { x: 112, y: 600, "font-size": 22, fill: NO, opacity: at(t, 3.6, 0.8) }, "No trust score. No implicit authorization. Evidence, or an honest \"cannot establish\"."));
+    const bar = el("rect", { x: 110, y: 630, width: 720 * Math.min(1, t / 24), height: 6, fill: ACCENT });
+    svg.appendChild(bar);
+  },
+
+  "s2-domains": (t) => {
+    defs();
+    title({ t }, "Three separate evidence domains");
+    // Request
+    const a0 = at(t, 0.4, 0.6);
+    box(60, 160, 280, 150, { opacity: a0 });
+    txt(80, 196, "Delegation request", { size: 21, bold: true, opacity: a0 });
+    txt(80, 228, "taskRef · targetRef", { size: 16, opacity: a0 });
+    txt(80, 252, "invocations", { size: 16, opacity: a0 });
+    txt(80, 276, "policy: demo.strict", { size: 16, opacity: a0 });
+    arrow(345, 235, 400, 235, at(t, 1.0, 0.5));
+    // Three domains, each an adapter with a named source
+    const domains = [
+      ["Contract Builder", "declared contract build/check", "contract-builder-cli", 120, 1.4, INK],
+      ["UIA", "identity binding · lineage · proof", "uia-refimpl", 280, 3.0, INK],
+      ["Wellknown", "optional observation context", "wellknown (supplementary)", 440, 4.6, MUTED],
+    ];
+    for (const [name, what, source, y, from, color] of domains) {
+      const a = at(t, from, 0.6);
+      box(405, y, 410, 120, { opacity: a });
+      txt(425, y + 36, name, { size: 22, bold: true, opacity: a, color });
+      txt(425, y + 68, what, { size: 16, opacity: a, color });
+      txt(425, y + 96, source, { size: 14, opacity: a, color: MUTED });
+      arrow(818, y + 60, 865, 335, a);
+    }
+    // Frozen policy
+    const ap = at(t, 7.0, 0.7);
+    box(870, 270, 350, 130, { opacity: ap });
+    txt(890, 306, "Frozen policy", { size: 24, bold: true, opacity: ap });
+    txt(890, 340, "demo.strict v0.1", { size: 19, opacity: ap });
+    txt(890, 370, "the only authority", { size: 16, opacity: ap, color: MUTED });
+    const ao = at(t, 9.0, 0.7);
+    txt(870, 442, "accepted · rejected · needs_review", { size: 18, bold: true, color: ACCENT, opacity: ao });
+    txt(870, 474, "with source-labelled evidence", { size: 16, color: MUTED, opacity: ao });
+    const aa = at(t, 11.0, 0.7);
+    txt(870, 540, "decisionId + audit ledger", { size: 16, color: MUTED, opacity: aa });
+    // Boundary claims
+    txt(60, 630, "The gateway never invokes the target agent.", { size: 22, color: NO, opacity: at(t, 13, 0.8) });
+    txt(60, 668, "It never issues authority, and it never collapses evidence into a trust score.", { size: 22, color: NO, opacity: at(t, 14, 0.8) });
+  },
+
+  "s3-decisions": (t) => {
+    title({ t }, "Decisions fail closed — and say why");
+    const rows = [
+      ["accepted", "every required rule is satisfied by appropriate evidence", ACCENT, 0.6],
+      ["rejected", "a required rule is demonstrably violated", NO, 3.0],
+      ["needs_review", "a required condition cannot be established", REVIEW, 5.5],
+    ];
+    let y = 160;
+    for (const [name, text, color, from] of rows) {
+      const a = at(t, from, 0.6);
+      svg.appendChild(el("rect", { x: 70, y: y - 34, width: 1140, height: 64, rx: 8, fill: "#f6f8f7", stroke: "#d5dcd8", opacity: a }));
+      svg.appendChild(el("text", { x: 92, y: y + 8, "font-size": 26, "font-weight": "bold", fill: color, opacity: a }, name));
+      svg.appendChild(el("text", { x: 320, y: y + 8, "font-size": 22, fill: INK, opacity: a }, text));
+      y += 90;
+    }
+    svg.appendChild(el("text", { x: 70, y: 470, "font-size": 24, "font-weight": "bold", fill: INK, opacity: at(t, 8.5, 0.8) }, "Missing evidence is never positive evidence."));
+    svg.appendChild(el("text", { x: 70, y: 510, "font-size": 22, fill: MUTED, opacity: at(t, 9.5, 0.8) }, "Tooling failures map to error — never to a fabricated failed."));
+    svg.appendChild(el("text", { x: 70, y: 556, "font-size": 22, fill: MUTED, opacity: at(t, 10.5, 0.8) }, "Optional evidence is recorded as a limitation — it cannot flip the decision."));
+  },
+
+  "s4-trust": (t) => {
+    defs();
+    title({ t }, "Trust boundaries: registration is not trust", NO);
+    // Left: a registry is data, so its verdict is capped
+    const a1 = at(t, 0.5, 0.6);
+    box(60, 150, 430, 120, { opacity: a1 });
+    txt(80, 186, "Runtime target registry", { size: 22, bold: true, opacity: a1 });
+    txt(80, 218, "external data · separate path", { size: 16, opacity: a1 });
+    txt(80, 244, "cannot declare its own origin", { size: 16, color: MUTED, opacity: a1 });
+    const a2 = at(t, 1.6, 0.6);
+    arrow(275, 272, 275, 315, a2, NO);
+    box(60, 320, 430, 60, { fill: "#fdf1f1", stroke: "#e3bcbc", opacity: a2 });
+    txt(80, 357, "capped at needs_review", { size: 20, bold: true, color: NO, opacity: a2 });
+    txt(60, 410, "The ceiling is applied by the policy,", { size: 16, color: MUTED, opacity: a2 });
+    txt(60, 434, "not by an adapter or a profile.", { size: 16, color: MUTED, opacity: a2 });
+    // Right: signed evidence, three separate facts
+    const a3 = at(t, 2.6, 0.6);
+    box(670, 150, 550, 105, { opacity: a3 });
+    txt(690, 186, "Signed evidence bundle", { size: 22, bold: true, opacity: a3 });
+    txt(690, 216, "detached Ed25519 · JCS payload", { size: 16, opacity: a3 });
+    txt(690, 242, "evidence · assessor verdicts (purpose-separated)", { size: 16, color: MUTED, opacity: a3 });
+    const gates = [
+      ["✓ signature verifies", 3.8],
+      ["✓ bundle names this target", 5.2],
+      ["✓ key authorized for this scope", 6.6],
+    ];
+    let gy = 290;
+    for (const [label, from] of gates) {
+      const a = at(t, from, 0.6);
+      box(670, gy, 550, 48, { opacity: a });
+      txt(690, gy + 31, label, { size: 19, bold: true, color: ACCENT, opacity: a });
+      gy += 62;
+    }
+    const al = at(t, 8.0, 0.8);
+    txt(690, 505, "all three → ceiling lifted", { size: 20, bold: true, color: ACCENT, opacity: al });
+    txt(690, 533, "any one missing → the cap stays", { size: 16, color: MUTED, opacity: al });
+    // Trust root is code: it pins the key, it is not registry data
+    const a4 = at(t, 9.4, 0.6);
+    box(670, 565, 550, 95, { opacity: a4 });
+    txt(690, 597, "Trust root = code", { size: 20, bold: true, opacity: a4 });
+    txt(690, 624, "src/trustRoots.ts · static key set", { size: 15, color: MUTED, opacity: a4 });
+    txt(690, 646, "no rotation, no revocation, no expiry", { size: 15, color: MUTED, opacity: a4 });
+    arrow(945, 560, 945, 467, a4, INK, 2);
+    // Left-bottom notes: what a signature does and does not establish
+    const an = at(t, 11.0, 0.8);
+    txt(60, 500, "A signature is not truth:", { size: 20, bold: true, color: ACCENT, opacity: an });
+    txt(60, 530, "the policy still evaluates every rule.", { size: 17, color: MUTED, opacity: an });
+    txt(60, 562, "A valid signature over insufficient", { size: 17, color: MUTED, opacity: an });
+    txt(60, 586, "evidence is still needs_review.", { size: 17, color: MUTED, opacity: an });
+    const ak = at(t, 12.4, 0.8);
+    txt(60, 650, "Keys are never registry data:", { size: 18, bold: true, opacity: ak });
+    txt(60, 676, "a registry cannot certify itself.", { size: 18, opacity: ak });
+  },
+
+  "s5-limitations": (t) => {
+    title({ t }, "What this is not — honest limitations", MUTED);
+    const rows = [
+      ["No proof of runtime behavior of any agent", "CB checks declared consistency, not execution.", 0.6],
+      ["No honesty guarantee, no authorization grant", "Evidence is labelled and scoped to what it proves.", 3.4],
+      ["Discovery is context, never selection", "Ranked, evidence-labelled candidates for a human.", 6.2],
+      ["Missing primitives fail closed", "If upstream does not provide it: unavailable — not invented evidence.", 9.0],
+      ["Keys do not rotate or revoke", "The trust root is static for the build; a compromised key lasts until a release.", 11.8],
+    ];
+    let y = 160;
+    for (const [head, text, from] of rows) {
+      const a = at(t, from, 0.6);
+      svg.appendChild(el("circle", { cx: 92, cy: y - 8, r: 5, fill: MUTED, opacity: a }));
+      svg.appendChild(el("text", { x: 116, y: y, "font-size": 24, "font-weight": "bold", fill: INK, opacity: a }, head));
+      svg.appendChild(el("text", { x: 116, y: y + 32, "font-size": 19, fill: MUTED, opacity: a }, text));
+      y += 90;
+    }
+    svg.appendChild(el("text", { x: 70, y: 650, "font-size": 21, fill: ACCENT, opacity: at(t, 15.0, 0.8) }, "Trust anchors in the demo are explicit, local and documented — not a global trust decision."));
+  },
+
+  "s6-close": (t) => {
+    const a = at(t, 0.2, 0.7);
+    svg.appendChild(el("text", { x: 110, y: 300, "font-size": 56, "font-weight": "bold", fill: INK, opacity: a }, "Trust-aware Agent Gateway"));
+    const b = at(t, 0.9, 0.7);
+    svg.appendChild(el("text", { x: 112, y: 360, "font-size": 24, fill: ACCENT, opacity: b }, "Repo: https://github.com/agent-federation/trust-aware-agent-gateway"));
+    svg.appendChild(el("text", { x: 112, y: 400, "font-size": 24, fill: ACCENT, opacity: b }, "Demo: https://gateway.zae.life"));
+    svg.appendChild(el("text", { x: 112, y: 470, "font-size": 22, fill: MUTED, opacity: at(t, 1.6, 0.7) }, "MCP: evaluate_delegation · discover_agents"));
+    svg.appendChild(el("text", { x: 112, y: 505, "font-size": 22, fill: MUTED, opacity: at(t, 1.9, 0.7) }, "stdio and POST /mcp (streamable HTTP) — evidence-labelled, fail closed"));
+  },
+};
+
+window.__setTime = (t) => {
+  svg.innerHTML = "";
+  const seg = new URLSearchParams(location.search).get("seg");
+  const fn = slides[seg];
+  if (!fn) { svg.appendChild(el("text", { x: 60, y: 100, "font-size": 30, fill: NO }, "unknown seg: " + seg)); return; }
+  fn(t);
+};
+window.__setTime(0);
+</script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+{
+  "$comment": "Segments for the submission video. duration_s must be >= voice length; build.sh pads the tail with silence. Voice files live in video/voice/<id>.mp3 (ElevenLabs, one file per segment).",
+  "fps": 24,
+  "width": 1280,
+  "height": 720,
+  "segments": [
+    {
+      "id": "s1-title",
+      "type": "slide",
+      "duration_s": 21,
+      "voice": "AI agents increasingly delegate tasks to other agents. Before delegating, an operator needs two separate answers: does the interaction conform to the declared contract, and what does identity and provenance evidence actually establish? Collapsing both into one trust score is exactly what this project refuses to do."
+    },
+    {
+      "id": "s2-domains",
+      "type": "slide",
+      "duration_s": 33,
+      "voice": "The gateway exposes two M C P tools: evaluate delegation and read-only discover agents. It runs three evidence domains: Contract Builder checks the declared task contract; U I A proves identity, lineage and the required binding; Wellknown adds optional context, nothing more. A frozen policy returns accepted, rejected or needs review, with labelled evidence. It never invokes the target agent and never issues authority."
+    },
+    {
+      "id": "s3-decisions",
+      "type": "slide",
+      "duration_s": 16,
+      "voice": "Decisions fail closed and explain why. Accepted when every required rule is satisfied. Rejected on a demonstrable violation. Needs review when a required condition cannot be established. Missing evidence is never positive evidence."
+    },
+    {
+      "id": "s4-trust",
+      "type": "slide",
+      "duration_s": 28,
+      "voice": "Trust boundaries matter. A runtime target registry is external data: entries are capped at needs review unless the evidence carries a detached Ed25519 signature that verifies against a pinned trust root, from an authorized key, for this target. All three must hold. A signature is not truth: the policy still evaluates every rule. Keys are code, not data, so a registry cannot certify itself."
+    },
+    {
+      "id": "d1-accepted",
+      "type": "site",
+      "duration_s": 24,
+      "voice": "This is the hosted demo: one page over the same orchestrator the M C P server uses, and every click runs a real Contract Builder process inside the container. Accepted: the invocation matches the declared contract, the identity binding matches, and the trusted assessment proof holds under the frozen policy. Every check on the page is labelled with its source."
+    },
+    {
+      "id": "d2-rejected",
+      "type": "site",
+      "duration_s": 22,
+      "voice": "Rejected, with a real Contract Builder diagnostic: the invocation payload kind does not match the declared task input kind. This is not a heuristic. It is the engine's own check, preserved verbatim, and the decision names exactly which rule was violated. Explain conformance can diff the two runs to say what changed."
+    },
+    {
+      "id": "d3-needs-review",
+      "type": "site",
+      "duration_s": 23,
+      "voice": "Needs review. The assessment evidence a required provenance rule needs is missing. Note what happens with the optional Wellknown observation: it is recorded as supplementary context, it never satisfies identity or provenance rules, and it cannot flip the decision. Missing evidence stays missing. The outcome is a question for a human, not a silent accept."
+    },
+    {
+      "id": "d4-audit",
+      "type": "site",
+      "duration_s": 35,
+      "voice": "Everything is auditable and reproducible. Every decision lands in an append-only ledger with a verified sha two five six chain. The exact pinned revisions of Contract Builder and U I A are published in the repository, and the same three outcomes reproduce locally, ending with a demo pass. The same two tools are also served over streamable HTTP at slash m c p. And the live Wellknown panel is separate: it reads the public index, keeps declared and observed apart, and never selects a target. Ranking is not trust."
+    },
+    {
+      "id": "s5-limitations",
+      "type": "slide",
+      "duration_s": 28,
+      "voice": "What this is not: no proof of runtime behavior of any agent, no honesty guarantee, no authorization grant. Discovery is ranked, evidence-labelled context for a human, never auto-selection. The key set is static for this build: no rotation, no revocation. And when an upstream primitive does not exist, the gateway reports unavailable and fails closed instead of inventing evidence."
+    },
+    {
+      "id": "s6-close",
+      "type": "slide",
+      "duration_s": 10,
+      "voice": "Trust-aware Agent Gateway. Verifiable, explainable agent-to-agent delegation. The repository and the hosted demo are linked below."
+    }
+  ]
+}
