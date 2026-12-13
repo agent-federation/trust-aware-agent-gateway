@@ -48,13 +48,13 @@ degradation case, the live agents panel and honest limitations).
 
 ## Slide Presentation field
 
-Upload `docs/submission/slides.pptx` (11 slides; regenerate any time with
+Upload `docs/submission/slides.pptx` (12 slides, including the evaluation-flow diagram; regenerate any time with
 `scripts/make-submission-slides.py`).
 
 ## Technologies Used field
 
 ```
-TypeScript, Bun, MCP (@modelcontextprotocol/sdk), Contract Builder (pinned engine), UIA-CORE-001 (pinned refimpl), Wellknown API v1 (fixture + bounded live read), Ed25519 detached signatures (RFC 8785 JCS canonicalisation), Docker
+TypeScript, Bun, MCP (@modelcontextprotocol/sdk), Contract Builder (pinned engine), UIA-CORE-001 (pinned refimpl), Wellknown API v1 (fixture + bounded live read), Ed25519 detached signatures (RFC 8785 JCS canonicalisation), signed assessor verdicts, Docker
 ```
 
 ## Track selection **[human — assigned via the lablab form]**
@@ -79,6 +79,8 @@ required evidence cannot be established, the outcome is needs_review and a
 human decides. A valid signature only proves which key signed these bytes: it
 does not make the evidence true and cannot produce accepted on its own. The
 trust root is static for this build (no key rotation, revocation or expiry).
+Assessor verdicts are signed too, each bound to one target and one claim; two
+assessors that disagree are both reported and the gateway resolves neither.
 ```
 
 ## Team ops **[human]**

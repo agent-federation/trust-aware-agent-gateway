@@ -7,6 +7,8 @@
 # (#15/#54), and the live Wellknown candidates panel.
 from pptx import Presentation
 from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 INK = RGBColor(0x1A, 0x1A, 0x2E)
@@ -59,6 +61,37 @@ def footer(slide, text):
     run.font.color.rgb = MUTED
 
 
+def dbox(slide, x, y, w, h, head, sub, accent=False):
+    """A labelled diagram box (title + one-line detail)."""
+    shape = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = RGBColor(0xF6, 0xF8, 0xF7)
+    shape.line.color.rgb = ACCENT if accent else RGBColor(0xD5, 0xDC, 0xD8)
+    shape.line.width = Pt(1.25 if accent else 0.75)
+    frame = shape.text_frame
+    frame.word_wrap = True
+    frame.margin_left = frame.margin_right = Inches(0.08)
+    frame.margin_top = frame.margin_bottom = Inches(0.04)
+    for i, (text, size, bold, color) in enumerate([(head, 12.5, True, INK), (sub, 9.5, False, MUTED)]):
+        para = frame.paragraphs[0] if i == 0 else frame.add_paragraph()
+        run = para.add_run()
+        run.text = text
+        run.font.size = Pt(size)
+        run.font.bold = bold
+        run.font.color.rgb = color
+    return shape
+
+
+def darrow(slide, x1, y1, x2, y2):
+    """A straight connector with a triangle arrowhead at (x2, y2)."""
+    conn = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1), Inches(y1), Inches(x2), Inches(y2))
+    conn.line.color.rgb = MUTED
+    conn.line.width = Pt(1.25)
+    ln = conn.line._get_or_add_ln()
+    ln.append(ln.makeelement(qn("a:tailEnd"), {"type": "triangle", "w": "med", "len": "med"}))
+    return conn
+
+
 # 1 — title
 slide = deck.slides.add_slide(deck.slide_layouts[6])
 box = slide.shapes.add_textbox(Inches(0.9), Inches(2.2), Inches(11.6), Inches(1.4))
@@ -106,7 +139,28 @@ bullets(
     size=19,
 )
 
-# 4 — decisions
+# 4 — architecture / call flow
+slide = add_slide("How one evaluation flows")
+dbox(slide, 0.5, 2.6, 1.9, 1.0, "Delegation request", "taskRef · targetRef · invocations · policy")
+darrow(slide, 2.4, 3.1, 2.85, 3.1)
+dbox(slide, 2.85, 2.6, 1.85, 1.0, "Local registries", "target · assessors · policy profile")
+dbox(slide, 5.15, 1.25, 2.55, 0.9, "Contract Builder CLI", "real build/check on a temp workspace")
+dbox(slide, 5.15, 2.65, 2.55, 0.9, "UIA (in-process)", "identity binding · lineage · proof")
+dbox(slide, 5.15, 4.05, 2.55, 0.9, "Wellknown (optional)", "observation context · supplementary only")
+darrow(slide, 4.7, 3.0, 5.15, 1.7)
+darrow(slide, 4.7, 3.1, 5.15, 3.1)
+darrow(slide, 4.7, 3.2, 5.15, 4.5)
+dbox(slide, 8.15, 2.6, 2.0, 1.0, "Frozen policy", "demo.strict v0.1 · applies the ceiling", accent=True)
+darrow(slide, 7.7, 1.7, 8.15, 2.9)
+darrow(slide, 7.7, 3.1, 8.15, 3.1)
+darrow(slide, 7.7, 4.5, 8.15, 3.3)
+dbox(slide, 10.6, 2.6, 2.2, 1.0, "Decision", "accepted · rejected · needs_review", accent=True)
+darrow(slide, 10.15, 3.1, 10.6, 3.1)
+dbox(slide, 10.6, 4.35, 2.2, 0.85, "decisionId + audit", "sha256 over request, checks, decision")
+darrow(slide, 11.7, 3.6, 11.7, 4.35)
+footer(slide, "src/orchestrator.ts is the pipeline · src/policy.ts is the pure decision function · no target agent is invoked, no authority is issued")
+
+# 5 — decisions
 slide = add_slide("Decisions fail closed — and say why")
 items = []
 for text, color in [
@@ -127,8 +181,8 @@ bullets(
         ("Runtime target registry = external data: entries are capped at needs_review by the policy.", None),
         ("A detached Ed25519 signature can lift the ceiling only if the signature verifies AND the key is authorized AND the bundle names this target.", ACCENT),
         ("A signature is not truth: the policy still evaluates every rule. A valid signature over insufficient evidence stays needs_review.", None),
-        ("Keys are code (src/trustRoots.ts), never registry data — a registry cannot certify itself.", None),
-        ("Static key set for this build: no rotation, no revocation, no expiry. Gateway verifies; it never holds a signing key.", MUTED),
+        ("Assessor verdicts are signed too: one target, one claim; two assessors that disagree are both reported, and the gateway resolves neither.", None),
+        ("Keys are code (src/trustRoots.ts), never registry data — a registry cannot certify itself. Static key set: no rotation, no revocation, no expiry.", None),
         ("The ceiling only lowers a verdict: it can never turn needs_review into accepted.", ACCENT),
     ],
     size=19,

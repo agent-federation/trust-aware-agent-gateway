@@ -45,6 +45,6 @@ verified-evidence ceiling (#45), `discover_agents` and MCP over streamable HTTP
 
 ## Speaker notes per slide (slides deck mirrors this structure)
 
-Slides live at `docs/submission/slides.pptx`; slide numbers match rows 1, 3, 4,
-5, 6, 7, 8, 9, 10 above (the deck has an extra "what it is" slide for the MCP
-surface).
+Slides live at `docs/submission/slides.pptx` (12 slides: this script's
+structure plus a "what it is" slide for the MCP surface and an
+evaluation-flow diagram).
