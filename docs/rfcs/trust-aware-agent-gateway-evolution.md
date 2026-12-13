@@ -544,22 +544,50 @@ clock_evidence = {
   observation: { observed_at, clock_value, source, uncertainty_ms, health },
   witness?: { witness_record_id, witness_digest, witness_time },
   provenance: {
-    source_id, source_revision, adapter_id, adapter_revision,
-    authentication: { status, method, verification_basis_digest? },
+    source:  { source_id, source_revision, authentication },
+    adapter: { adapter_id, adapter_revision, authentication },
+    binding: { evidence_to_source, evidence_to_adapter,
+               basis_digests: [sorted lexicographically] },
     limitations
   },
   limitations
 }
+authentication = { status, method, verification_basis_digest? }
+status = "verified" | "declared" | "unavailable"
 evidence_digest = "urn:hash:sha256:" +
   H(DS("tagw.clock-evidence.v1") || JCS(clock_evidence_without_digest))
 ```
 
-- **Three independent properties.** (1) *Integrity*: the evidence bytes match the declared digest and canonical representation. (2) *Source authenticity*: the evidence is bound to an identifiable source by a specified verification mechanism. (3) *Claim validity*: the evidence actually supports the declared defect predicate. None implies another; a digest establishes only (1).
-- **Provenance contract.** `authentication.status` is `verified | declared | unavailable`; `method` names the mechanism (for example a recorded source revision plus a reproducible checkout digest, or a local signer); `verification_basis_digest` references the bytes checked. The field never means merely "a revision string was present". `source_id`/`source_revision` describe the evidence source, `adapter_id`/`adapter_revision` the adapter that produced the object; each is separately declared or verified.
-- **Fail-closed rules.** Missing provenance fields, an unsupported authentication method, or a failed authentication check ⇒ `correction_unverifiable` and no change to the high-water. Declared-only provenance is never promoted to verified. A deployment policy cannot override failed or unavailable mandatory verification.
-- **Bounded exception.** Declared-only authentication is permitted only for corrections that cover records already carrying `clock_trusted: false` (an unhealthy clock basis). It is recorded explicitly in the DecisionRecord. It MUST NOT be used to invalidate a record that was `clock_trusted: true` with a healthy basis.
-- An independent verifier must check, beyond digest equality and structural binding: the defect predicate; witness trust at `s - 1`; the three sequence positions; absence of circular dependencies; the uncertainty bound; every `new_value` constraint on the overlay; and the provenance authentication claim against the applicable local trust configuration.
-- Fixtures: (1) valid source authentication and valid evidence binding → accepted; (2) correct digest, unauthenticated source → `correction_unverifiable`; (3) declared-only source with policy attempting promotion → rejected; (4) valid authentication but evidence does not establish the defect → rejected; (5) adapter identity declared but not verified → recorded as declared, never promoted.
+- **Independent authentication states.** `source.authentication` and `adapter.authentication` are separate assertions. `source` identifies the upstream evidence source; `adapter` identifies the producing adapter; `binding` states whether the evidence object is tied to each. A verified adapter never implies an authenticated source, and a verified source never implies a verified adapter.
+- **Three independent properties.** (1) *Integrity*: bytes match the declared digest and canonical representation. (2) *Source authenticity*: the evidence is bound to an identifiable source by a specified mechanism. (3) *Claim validity*: the evidence actually supports the defect predicate. None implies another; a digest establishes only (1).
+- **Closed v1 authentication methods.** Any other method is unsupported and yields `correction_unverifiable`.
+
+| Method | Applies to | Required inputs | Trust anchor | What it verifies | Limitation |
+|---|---|---|---|---|---|
+| `pin-revision-match` | source, adapter | id, declared revision, local pin entry | local trust configuration | declared revision equals the pinned revision; artifact bytes match if retained | does not prove the observation came from that artifact |
+| `artifact-digest-match` | source, adapter | artifact bytes, declared digest | none (integrity only) | byte identity | not authenticity |
+| `local-signature` | source | signature, key id, signed digest | local trust configuration key | origin under the configured key binding | key compromise; not truth |
+| `independent-verifier-report` | any | verifier id/version, input digests, report digest | local trust entry for that verifier | a separately implemented verifier re-derived the assertion | verifier correctness |
+
+- **Mandatory verification basis.** `status: "verified"` requires `verification_basis_digest`, which MUST resolve to a typed basis object: `tagw.auth-basis/pin-entry`, `tagw.auth-basis/signature`, or `tagw.auth-basis/verifier-report`. Missing, malformed, unresolved or mismatched basis ⇒ `correction_unverifiable`.
+- **What a basis proves.** A pin or checkout digest establishes artifact identity. A signature establishes origin under a configured key binding. Neither alone establishes that a particular observation was actually produced by that source; `binding.evidence_to_source` is checked separately against the native document identity and digest.
+- **Fail-closed rules.** Missing provenance fields, unsupported method, failed authentication, or unresolved binding ⇒ `correction_unverifiable`, and the high-water is unchanged. Declared-only provenance is never promoted. A deployment policy cannot override failed or unavailable mandatory verification.
+- **Result vocabulary.** `correction_unverifiable` = evidence missing, unauthenticated or unresolved. `correction_invalid` = evidence is authentic and available but the defect predicate is not established, or an overlay constraint fails. Neither changes the high-water.
+- **Bounded exception.** Declared-only authentication is permitted only for corrections covering records already carrying `clock_trusted: false`, is recorded explicitly in the DecisionRecord, and MUST NOT be used to invalidate a `clock_trusted: true` record with a healthy basis.
+- **Independent verifier duties.** Without importing gateway-private helpers or trusting gateway assertions, it independently verifies: (1) source identity and authentication; (2) adapter identity and authentication; (3) evidence-to-source binding; (4) evidence-to-adapter binding where claimed; (5) the supported method and its trust basis; (6) claim validity, separately from authentication and integrity. It preserves declared, verified and unavailable states without promotion.
+- **Negative fixtures.**
+
+| # | Fixture | Expected |
+|---|---|---|
+| 1 | Source verified, adapter declared | Accepted for the source assertion; adapter recorded `declared`; no promotion |
+| 2 | Adapter verified, source declared | Source assertion remains `declared`; a healthy trusted record may not be covered |
+| 3 | `verified` without `verification_basis_digest` | `correction_unverifiable` |
+| 4 | Correct digest, unauthenticated source | `correction_unverifiable` |
+| 5 | Authentic adapter artifact, no binding to the evidence object | `correction_unverifiable` (binding failure) |
+| 6 | Unsupported authentication method | `correction_unverifiable` |
+| 7 | Valid authentication, evidence does not establish the defect | `correction_invalid` |
+| 8 | Declared-only provenance, policy attempts promotion | Rejected; remains `declared` |
+
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
 - Corrections are an **overlay**, never a mutation of history:
@@ -692,6 +720,7 @@ Rules:
 - [ ] Correction evidence has a normative trust and dependency model: witness trust is evaluated against the overlay as of `s - 1`, evidence dependencies are acyclic, evidence provenance is declared-versus-verified, and a fixture shows a witness invalidated by an earlier correction being rejected.
 - [ ] Witness sequence positions are strictly `r.seq < w.seq < correction.seq`, with fixtures for future, earlier and equal/ambiguous positions.
 - [ ] Correction evidence provenance distinguishes integrity, source authenticity and claim validity; fail-closed rules and the bounded declared-only exception are tested.
+- [ ] Source and adapter authentication are independently represented, every `verified` state has a mandatory verifiable basis, supported methods are a closed normative set, evidence-to-source and evidence-to-adapter bindings are explicit, and the eight negative fixtures are present.
 - [ ] Conflict policy is restricted to `needs_review`; rejection on conflict requires an explicit `no_conflict` rule.
 - [ ] Provenance records per-assertion basis, including adapter identity, and represents mixed verification states without a global flag.
 - [ ] Independent verifier scope agreed.
@@ -725,3 +754,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Rev 12 (review F-14): a clock correction may cover a record only with verifiable defect evidence bound to that record; authority alone is insufficient; complete `correction_id` preimage and repeated-coverage rules defined; negative fixtures added.
 - Rev 13 (review F-15): correction evidence trust and dependency model defined; witness trust is evaluated against the overlay before the correction; circular evidence is rejected; evidence schema and provenance checks specified; witness-invalidated fixture added.
 - Rev 14 (review F-16–F-17): witness sequence strictly between the covered record and the correction; provenance contract separates integrity, source authenticity and claim validity, with fail-closed rules and a bounded declared-only exception for already-untrusted records.
+- Rev 15 (review F-18): source and adapter authentication represented independently; closed v1 authentication method set; mandatory verification basis with typed basis objects; explicit evidence-to-source and evidence-to-adapter bindings; independent verifier duties and eight negative fixtures; `correction_unverifiable` distinguished from `correction_invalid`.
