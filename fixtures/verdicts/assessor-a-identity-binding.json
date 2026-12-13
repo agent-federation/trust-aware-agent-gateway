@@ -1,0 +1,17 @@
+{
+  "payload": {
+    "purpose": "tagw.assessor-verdict.v1",
+    "formatVersion": 1,
+    "assessorId": "domain:assessor.a",
+    "targetRef": "target:demo.analysis-agent",
+    "participantId": "participant:demo.analysis-agent",
+    "identityVersionId": "idv:demo.analysis-agent@1",
+    "originVersionId": "idv:demo.analysis-agent@origin",
+    "claim": "identity-binding",
+    "claimOutcome": "supports",
+    "assertedAt": "2026-12-13T00:00:00.000Z"
+  },
+  "keyId": "demo:assessor-a-2026-12",
+  "algorithm": "ed25519",
+  "signature": "3PLptMYJgZLCXXodb-H4kf-uqXTOecePMcV-2eXI6xTpbcrl7SMZHfiElRUiOsTkHC2s4UvBaMzzi2-h42j5AA"
+}
