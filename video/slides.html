@@ -134,23 +134,44 @@ const slides = {
     svg.appendChild(el("text", { x: 70, y: 556, "font-size": 22, fill: MUTED, opacity: at(t, 10.5, 0.8) }, "Optional evidence is recorded as a limitation — it cannot flip the decision."));
   },
 
+  "s4-trust": (t) => {
+    title({ t }, "Trust boundaries: registration is not trust", NO);
+    const rows = [
+      ["Runtime target registry", "External data. Its entries are capped at needs_review by the policy.", MUTED, 0.6],
+      ["Signed evidence can lift the ceiling", "Only when the signature verifies AND the key is authorized AND the bundle names this target.", ACCENT, 3.6],
+      ["A signature is not truth", "The policy still evaluates every rule: a valid signature over insufficient evidence stays needs_review.", NO, 7.2],
+      ["Keys are code, never data", "src/trustRoots.ts. Static for this build: no rotation, no revocation, no expiry.", INK, 10.8],
+      ["The MCP surface", "evaluate_delegation + read-only discover_agents, over stdio and POST /mcp (streamable HTTP).", INK, 14.4],
+    ];
+    let y = 165;
+    for (const [head, text, color, from] of rows) {
+      const a = at(t, from, 0.6);
+      svg.appendChild(el("rect", { x: 70, y: y - 32, width: 1140, height: 76, rx: 8, fill: "#f6f8f7", stroke: "#d5dcd8", opacity: a }));
+      svg.appendChild(el("text", { x: 92, y: y, "font-size": 23, "font-weight": "bold", fill: color, opacity: a }, head));
+      svg.appendChild(el("text", { x: 92, y: y + 28, "font-size": 19, fill: MUTED, opacity: a }, text));
+      y += 92;
+    }
+    svg.appendChild(el("text", { x: 70, y: 640, "font-size": 22, fill: ACCENT, opacity: at(t, 18.5, 0.8) }, "A ceiling only lowers a verdict — it can never turn needs_review into accepted."));
+  },
+
   "s5-limitations": (t) => {
     title({ t }, "What this is not — honest limitations", MUTED);
     const rows = [
       ["No proof of runtime behavior of any agent", "CB checks declared consistency, not execution.", 0.6],
-      ["No honesty guarantee, no authorization grant", "Evidence is labelled and scoped to what it proves.", 4.0],
-      ["Discovery is context, never selection", "Ranked, evidence-labelled candidates for a human.", 7.5],
-      ["Missing primitives fail closed", "If upstream does not provide it: unavailable — not invented evidence.", 11.0],
+      ["No honesty guarantee, no authorization grant", "Evidence is labelled and scoped to what it proves.", 3.4],
+      ["Discovery is context, never selection", "Ranked, evidence-labelled candidates for a human.", 6.2],
+      ["Missing primitives fail closed", "If upstream does not provide it: unavailable — not invented evidence.", 9.0],
+      ["Keys do not rotate or revoke", "The trust root is static for the build; a compromised key lasts until a release.", 11.8],
     ];
-    let y = 170;
+    let y = 160;
     for (const [head, text, from] of rows) {
       const a = at(t, from, 0.6);
       svg.appendChild(el("circle", { cx: 92, cy: y - 8, r: 5, fill: MUTED, opacity: a }));
-      svg.appendChild(el("text", { x: 116, y: y, "font-size": 25, "font-weight": "bold", fill: INK, opacity: a }, head));
-      svg.appendChild(el("text", { x: 116, y: y + 34, "font-size": 20, fill: MUTED, opacity: a }, text));
-      y += 100;
+      svg.appendChild(el("text", { x: 116, y: y, "font-size": 24, "font-weight": "bold", fill: INK, opacity: a }, head));
+      svg.appendChild(el("text", { x: 116, y: y + 32, "font-size": 19, fill: MUTED, opacity: a }, text));
+      y += 90;
     }
-    svg.appendChild(el("text", { x: 70, y: 590, "font-size": 22, fill: ACCENT, opacity: at(t, 14.5, 0.8) }, "Trust anchors in the demo are explicit, local and documented — not a global trust decision."));
+    svg.appendChild(el("text", { x: 70, y: 650, "font-size": 21, fill: ACCENT, opacity: at(t, 15.0, 0.8) }, "Trust anchors in the demo are explicit, local and documented — not a global trust decision."));
   },
 
   "s6-close": (t) => {
@@ -159,7 +180,8 @@ const slides = {
     const b = at(t, 0.9, 0.7);
     svg.appendChild(el("text", { x: 112, y: 360, "font-size": 24, fill: ACCENT, opacity: b }, "Repo: https://github.com/agent-federation/trust-aware-agent-gateway"));
     svg.appendChild(el("text", { x: 112, y: 400, "font-size": 24, fill: ACCENT, opacity: b }, "Demo: https://gateway.zae.life"));
-    svg.appendChild(el("text", { x: 112, y: 470, "font-size": 22, fill: MUTED, opacity: at(t, 1.6, 0.7) }, "MCP: evaluate_delegation · discover_agents — both evidence-labelled, both fail closed"));
+    svg.appendChild(el("text", { x: 112, y: 470, "font-size": 22, fill: MUTED, opacity: at(t, 1.6, 0.7) }, "MCP: evaluate_delegation · discover_agents"));
+    svg.appendChild(el("text", { x: 112, y: 505, "font-size": 22, fill: MUTED, opacity: at(t, 1.9, 0.7) }, "stdio and POST /mcp (streamable HTTP) — evidence-labelled, fail closed"));
   },
 };
 

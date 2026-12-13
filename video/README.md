@@ -17,15 +17,18 @@ The video script these came from is `docs/submission/video-script.md`.
 
 ## Capture
 
-- **Slide segments** (`s1-title`, `s2-domains`, `s3-decisions`, `s5-limitations`,
-  `s6-close`) are deterministic SVG animations in `slides.html`: the capture
-  script drives `window.__setTime(t)` frame by frame, so every render is
-  reproducible — no realtime screen recording.
+- **Slide segments** (`s1-title`, `s2-domains`, `s3-decisions`, `s4-trust`,
+  `s5-limitations`, `s6-close`) are deterministic SVG animations in
+  `slides.html`: the capture script drives `window.__setTime(t)` frame by
+  frame, so every render is reproducible — no realtime screen recording.
 - **Site segments** (`d1-accepted`, `d2-rejected`, `d3-needs-review`,
   `d4-audit`) load the hosted demo, click the scenario button, wait for the
   real evaluation (a Contract Builder process runs in the container), and
-  capture key moments: opening, clicked, result top, checks, reasons. `build.sh`
-  turns the stills into slow Ken Burns pans.
+  capture key moments: opening, clicked, result top, checks, reasons. The
+  `d4-audit` segment also captures the audit chain and the separate live
+  Wellknown panel (network on the page, never on the evaluation path; an
+  unavailable index is a captured state, not a failure). `build.sh` turns the
+  stills into slow Ken Burns pans.
 
 Requires `google-chrome` (or chromium) and `ffmpeg` on PATH. The capture uses
 `puppeteer-core` installed inside this folder (`bun add puppeteer-core` with

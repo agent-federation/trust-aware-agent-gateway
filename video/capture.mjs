@@ -120,7 +120,21 @@ if (siteSegs.length > 0) {
       await page.evaluate(() => window.scrollBy(0, 600));
       await new Promise((r) => setTimeout(r, 400));
       await shoot(dir, "key3-audit-chain.jpg");
-      console.log("d4-audit: audit trail captures");
+      // The live Wellknown panel is a separate feature (network on the page,
+      // never on the evaluation path). Capture its real state; an unavailable
+      // index is a state, not a failure, and the narration still holds.
+      await page.evaluate(() => {
+        const live = document.getElementById("live");
+        if (live) live.scrollIntoView({ block: "start" });
+      });
+      await new Promise((r) => setTimeout(r, 500));
+      await page.evaluate(() => document.getElementById("live-run")?.click());
+      await new Promise((r) => setTimeout(r, 4000));
+      await shoot(dir, "key4-live-panel.jpg");
+      await page.evaluate(() => window.scrollBy(0, 420));
+      await new Promise((r) => setTimeout(r, 400));
+      await shoot(dir, "key5-live-results.jpg");
+      console.log("d4-audit: audit trail + live panel captures");
     }
   }
   await page.close();

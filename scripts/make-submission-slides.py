@@ -1,8 +1,12 @@
 # Submission deck for Agent Stack 48 (issue #21). Run from the repo root:
 # .venv-pptx/bin/python scripts/make-submission-slides.py
+#
+# Updated 2026-12-13 for what shipped after the first cut: signed evidence
+# bundles with a pinned trust root (#23), the runtime target registry and its
+# verified-evidence ceiling (#45), discover_agents + MCP over streamable HTTP
+# (#15/#54), and the live Wellknown candidates panel.
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.text import PP_ALIGN
 from pptx.util import Inches, Pt
 
 INK = RGBColor(0x1A, 0x1A, 0x2E)
@@ -87,10 +91,11 @@ bullets(
 )
 
 # 3 — what it is
-slide = add_slide("One MCP tool, three separate evidence domains")
+slide = add_slide("Two MCP tools, three separate evidence domains")
 bullets(
     slide,
     [
+        ("The MCP surface is evaluate_delegation plus the read-only discover_agents.", None),
         ("evaluate_delegation resolves local registries, then:", None),
         ("   Contract Builder — a real build/check of the declared task-contract project (pinned engine, structured diagnostics)", None),
         ("   UIA — real library operations: identity-version binding, lineage graph, the required proof (pinned, in-process)", None),
@@ -114,7 +119,22 @@ for text, color in [
     items.append((text, color))
 bullets(slide, items, size=20)
 
-# 5 — live demo (accepted)
+# 5 — trust boundaries
+slide = add_slide("Trust boundaries: registration is not trust", NO)
+bullets(
+    slide,
+    [
+        ("Runtime target registry = external data: entries are capped at needs_review by the policy.", None),
+        ("A detached Ed25519 signature can lift the ceiling only if the signature verifies AND the key is authorized AND the bundle names this target.", ACCENT),
+        ("A signature is not truth: the policy still evaluates every rule. A valid signature over insufficient evidence stays needs_review.", None),
+        ("Keys are code (src/trustRoots.ts), never registry data — a registry cannot certify itself.", None),
+        ("Static key set for this build: no rotation, no revocation, no expiry. Gateway verifies; it never holds a signing key.", MUTED),
+        ("The ceiling only lowers a verdict: it can never turn needs_review into accepted.", ACCENT),
+    ],
+    size=19,
+)
+
+# 6 — live demo (accepted)
 slide = add_slide("Demo — accepted", OK)
 bullets(
     slide,
@@ -127,7 +147,7 @@ bullets(
     ],
 )
 
-# 6 — live demo (rejected)
+# 7 — live demo (rejected)
 slide = add_slide("Demo — rejected with real diagnostics", NO)
 bullets(
     slide,
@@ -139,7 +159,7 @@ bullets(
     ],
 )
 
-# 7 — needs review + wellknown degradation
+# 8 — needs review + wellknown degradation
 slide = add_slide("Demo — needs_review (the honest outcome)", REVIEW)
 bullets(
     slide,
@@ -152,21 +172,22 @@ bullets(
     ],
 )
 
-# 8 — audit & reproducibility
-slide = add_slide("Auditable and reproducible")
+# 9 — audit & reproducibility & surfaces
+slide = add_slide("Auditable, reproducible, and served over MCP")
 bullets(
     slide,
     [
         ("Every decision lands in an append-only ledger with a verified sha256 chain.", None),
         ("decisionId hashes request + checks + decision; the ledger's chain verdict is recomputed on every read.", None),
-        ("Exact pinned SHAs for Contract Builder and UIA live in docs/pins.json — the CI and the hosted image both consume them.", None),
+        ("Exact pinned SHAs for Contract Builder and UIA live in docs/pins.json — CI and the hosted image both consume them.", None),
         ("bun run demo reproduces all three outcomes locally and ends with DEMO PASS.", None),
-        ("Human judgment enters as first-class evidence: needs_review verdicts are recorded as local acceptance records.", ACCENT),
+        ("The same two tools are served over stdio and POST /mcp (streamable HTTP, stateless, JSON responses).", ACCENT),
+        ("Live Wellknown candidates are a separate opt-in panel: declared vs observed kept apart, ranking is not trust, never selects a target.", MUTED),
     ],
-    size=19,
+    size=18,
 )
 
-# 9 — limitations
+# 10 — limitations
 slide = add_slide("What this is not (honest limitations)", MUTED)
 bullets(
     slide,
@@ -175,25 +196,27 @@ bullets(
         ("No honesty guarantee, no authorization grant — evidence is labelled and scoped to what it proves.", None),
         ("Discovery is ranked, evidence-labelled context for a human — never auto-selection.", None),
         ("When a needed upstream primitive does not exist, the gateway reports unavailable and fails closed.", None),
+        ("The trust root is static for the build: no key rotation or revocation; a compromised key lasts until a release.", None),
         ("Trust anchors in the demo are explicit, local and documented — not a global trust decision.", None),
     ],
-    size=19,
+    size=18,
 )
 
-# 10 — close
+# 11 — close
 slide = deck.slides.add_slide(deck.slide_layouts[6])
-box = slide.shapes.add_textbox(Inches(0.9), Inches(2.6), Inches(11.6), Inches(1.2))
+box = slide.shapes.add_textbox(Inches(0.9), Inches(2.4), Inches(11.6), Inches(1.2))
 run = box.text_frame.paragraphs[0].add_run()
 run.text = "Trust-aware Agent Gateway"
 run.font.size = Pt(40)
 run.font.bold = True
 run.font.color.rgb = INK
-box = slide.shapes.add_textbox(Inches(0.9), Inches(3.9), Inches(11.6), Inches(1.6))
+box = slide.shapes.add_textbox(Inches(0.9), Inches(3.7), Inches(11.6), Inches(1.8))
 for i, line in enumerate(
     [
         "Repo: https://github.com/agent-federation/trust-aware-agent-gateway",
         "Hosted demo: https://gateway.zae.life",
-        "MCP: evaluate_delegation · discover_agents — both evidence-labelled, both fail closed",
+        "MCP: evaluate_delegation · discover_agents — stdio and POST /mcp",
+        "Both evidence-labelled, both fail closed, neither issues authority.",
     ]
 ):
     para = box.text_frame.paragraphs[0] if i == 0 else box.text_frame.add_paragraph()
@@ -203,4 +226,4 @@ for i, line in enumerate(
     run.font.color.rgb = ACCENT if i == 0 else MUTED
 
 deck.save("docs/submission/slides.pptx")
-print(f"saved docs/submission/slides.pptx with {len(deck.slides.__iter__.__self__._sldIdLst)} slides")
+print(f"saved docs/submission/slides.pptx with {len(deck.slides._sldIdLst)} slides")
