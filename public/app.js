@@ -211,7 +211,6 @@ function renderDecision(decision, scenario) {
   const verdict = $("verdict");
   verdict.dataset.decision = decision.decision;
   $("verdict-word").textContent = DECISION_TEXT[decision.decision]?.word ?? decision.decision;
-  const verdict = $("verdict");
   verdict.setAttribute("aria-label", `Decision: ${DECISION_TEXT[decision.decision]?.word ?? decision.decision}`);
   $("verdict-expected").textContent = scenario
     ? `Scenario: ${scenario.title}`
