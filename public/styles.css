@@ -1,24 +1,25 @@
 /* Hosted demo styles (Issue #20). Plain CSS, no external fonts or assets. */
 
 :root {
-  color-scheme: light;
-  --bg: #f7f7f5;
-  --surface: #ffffff;
-  --ink: #17181c;
-  --ink-soft: #4a4d57;
-  --ink-muted: #6d717d;
-  --line: #e2e2dd;
-  --line-strong: #c9c9c2;
-  --accepted: #16653a;
-  --accepted-bg: #e6f4ec;
-  --rejected: #8f1d1d;
-  --rejected-bg: #fbe9e9;
-  --review: #8a5200;
-  --review-bg: #fdf1dc;
-  --accent: #1f4b99;
+  color-scheme: dark;
+  --bg: #0f172a;
+  --surface: #182032;
+  --surface-2: #222b3c;
+  --ink: #f8fafc;
+  --ink-soft: #cbd5e1;
+  --ink-muted: #94a3b8;
+  --line: #2a3446;
+  --line-strong: #3b4658;
+  --accepted: #49c970;
+  --accepted-bg: rgba(73, 201, 112, 0.12);
+  --rejected: #f64e4d;
+  --rejected-bg: rgba(246, 78, 77, 0.12);
+  --review: #f4b239;
+  --review-bg: rgba(244, 178, 57, 0.12);
+  --accent: #34c4e6;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  --radius: 10px;
-  --shadow: 0 1px 2px rgb(23 24 28 / 6%), 0 8px 24px rgb(23 24 28 / 4%);
+  --radius: 12px;
+  --shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 12px 32px rgb(0 0 0 / 35%);
 }
 
 * {
