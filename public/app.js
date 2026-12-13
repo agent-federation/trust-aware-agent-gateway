@@ -238,6 +238,35 @@ function renderDecision(decision, scenario) {
   renderRules(decision.policy);
   renderList($("limitations"), decision.limitations, "No limitations recorded for this decision.");
   renderList($("resolution-errors"), decision.resolutionErrors, "None: every reference resolved.");
+
+  const confCard = $("conformance-card");
+  if (confCard) {
+    const c = decision.conformance;
+    if (c) {
+      confCard.hidden = false;
+      const out = $("conformance-outcome");
+      if (out) {
+        out.textContent = c.outcome === "compared"
+          ? `compared — conformant: ${String(c.conformant)}`
+          : `inconclusive — ${c.reason}`;
+      }
+      const diffNode = $("conformance-diffs");
+      if (diffNode) {
+        clear(diffNode);
+        const diffs = c.diffs ?? [];
+        if (diffs.length === 0) {
+          diffNode.append(el("li", null, "No deltas."));
+        } else {
+          for (const d of diffs) {
+            diffNode.append(el("li", null, `${d.kind ?? d.rule ?? JSON.stringify(d)}`));
+          }
+        }
+      }
+      renderList($("conformance-limitations"), c.limitations ?? [], "No limitations.");
+    } else {
+      confCard.hidden = true;
+    }
+  }
   renderReproducibility(decision);
   const raw = $("raw-json");
   if (raw) raw.textContent = JSON.stringify(decision, null, 2);
@@ -246,6 +275,9 @@ function renderDecision(decision, scenario) {
   void result.offsetWidth;
   result.classList.add("flash");
   result.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (decision.decisionId) {
+    try { history.replaceState(null, "", `#decision=${encodeURIComponent(decision.decisionId)}`); } catch { /* ignore */ }
+  }
 }
 
 function setStatus(text, kind) {
