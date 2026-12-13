@@ -188,7 +188,9 @@ h4 {
 .card h3 { border-bottom: 1px solid var(--rule); padding-bottom: 0.3rem; }
 
 /* ---- tables ------------------------------------------------------------ */
-.table-scroll { overflow-x: auto; }
+.table-scroll { overflow-x: auto; scrollbar-width: none; }
+.table-scroll::-webkit-scrollbar { display: none; }
+.audit .table-scroll { overflow-x: hidden; }
 table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
 th, td { padding: 0.5rem 0.6rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--rule); }
 th { font-family: var(--mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.1em; color: var(--ink-muted); font-weight: 600; border-bottom: 2px solid var(--ink); }
