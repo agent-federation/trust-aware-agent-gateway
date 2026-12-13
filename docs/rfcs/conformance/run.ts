@@ -202,6 +202,9 @@ function validateEvidenceRef(ref: any): string[] {
       errors.push(`missing:provenance.${role}`);
       continue;
     }
+    if (typeof entry.verified !== "boolean") errors.push(`missing-verified:${role}`);
+    if (entry.declared === undefined || typeof entry.declared !== "object" || Array.isArray(entry.declared))
+      errors.push(`missing-declared:${role}`);
     if (!["declared", "verified_by_gateway", "verified_by_independent_verifier"].includes(entry.basis))
       errors.push(`bad-basis:${role}`);
     if (entry.verified === true && entry.basis === "declared")
@@ -218,21 +221,67 @@ const DECISION_RECORD_REQUIRED = [
   "outcome", "rule_outcomes", "reasons", "limitations", "conflicts", "authorization",
 ];
 
+const DECISION_NESTED: Record<string, string[]> = {
+  request: ["task_ref", "target_ref", "invocation_digest", "policy_profile"],
+  temporal: ["evaluation_time", "clock_basis", "per_item_claims_used", "freshness_policy_digest", "revocation_as_of"],
+  evaluator: ["id", "version", "implementation_digest", "cb_revision", "uia_revision", "runtime_version"],
+  authorization: ["is_authorization", "note"],
+};
+
 function validateDecisionRecord(record: any): string[] {
   const errors: string[] = [];
   for (const field of DECISION_RECORD_REQUIRED)
     if (record[field] === undefined) errors.push(`missing:${field}`);
+  for (const [field, members] of Object.entries(DECISION_NESTED)) {
+    if (record[field] === undefined) continue; // already reported as missing
+    if (record[field] === null || typeof record[field] !== "object" || Array.isArray(record[field])) {
+      errors.push(`bad-object:${field}`);
+      continue;
+    }
+    for (const member of members) if (record[field][member] === undefined) errors.push(`missing:${field}.${member}`);
+  }
   if (record.authorization?.is_authorization !== false) errors.push("authorization-must-be-false");
+  if (!Array.isArray(record.evidence)) errors.push("bad-array:evidence");
+  else for (const [index, item] of record.evidence.entries())
+    for (const field of ["evidence_type", "digest", "source_revision"])
+      if (item?.[field] === undefined) errors.push(`missing:evidence.${index}.${field}`);
+  if (!Array.isArray(record.rule_outcomes)) errors.push("bad-array:rule_outcomes");
+  else for (const [index, item] of record.rule_outcomes.entries())
+    for (const field of ["rule", "status", "basis", "reason_code"])
+      if (item?.[field] === undefined) errors.push(`missing:rule_outcomes.${index}.${field}`);
   for (const field of ["decision_fingerprint", "evaluation_event_id"])
     if (typeof record[field] === "string" && !/^urn:hash:sha256:[0-9a-f]{64}$/.test(record[field]))
       errors.push(`bad-id:${field}`);
   return errors.sort();
 }
 
+function hasDependencyCycle(edges: [string, string][]): boolean {
+  const graph = new Map<string, string[]>();
+  for (const [from, to] of edges) graph.set(from, [...(graph.get(from) ?? []), to]);
+  const visiting = new Set<string>();
+  const done = new Set<string>();
+  const visit = (node: string): boolean => {
+    if (visiting.has(node)) return true;
+    if (done.has(node)) return false;
+    visiting.add(node);
+    for (const next of graph.get(node) ?? []) if (visit(next)) return true;
+    visiting.delete(node);
+    done.add(node);
+    return false;
+  };
+  for (const node of graph.keys()) if (visit(node)) return true;
+  return false;
+}
+
 function witnessPredicate(c: any): { ok: boolean; reason?: string } {
   if (c.w_seq <= c.r_seq) return { ok: false, reason: "witness_order_invalid" };
   if (c.w_seq >= c.correction_seq) return { ok: false, reason: "witness_not_available_at_correction" };
-  if (c.w_covered_before_s) return { ok: false, reason: "witness_not_trusted" };
+  // Overlay as of s-1 is recomputed here, not supplied as a boolean.
+  const covered = (c.prior_corrections ?? []).some((correction: any) =>
+    correction.covered_record_ids.includes(c.w_record_id),
+  );
+  if (covered) return { ok: false, reason: "witness_not_trusted" };
+  if (hasDependencyCycle(c.evidence_dependencies ?? [])) return { ok: false, reason: "circular_evidence" };
   if (!(c.w_time + c.w_uncertainty < c.r_time)) return { ok: false, reason: "contradiction_not_established" };
   return { ok: true };
 }
@@ -573,14 +622,30 @@ for (const relative of MANIFEST.vectors) {
         } catch {
           signatureValid = false;
         }
-        if (!signatureValid) actual = "invalid_signature";
+        if (c.attestation.key_id !== c.authority.key_id) actual = "key-id-mismatch";
+        else if (c.attestation.algorithm !== c.authority.algorithm || c.authority.algorithm !== "Ed25519") actual = "algorithm-mismatch";
+        else if (!signatureValid) actual = "invalid_signature";
         else if (!c.authority.scopes.includes("trust-config")) actual = "unauthorized";
         else if (!(c.authority.not_before <= c.body.issued_at && c.body.issued_at < c.authority.not_after)) actual = "key-invalid";
         else if (c.authority.revoked_at !== undefined && c.authority.revoked_at <= c.evaluation_time) actual = "revoked";
-        else if (!c.on_chain) actual = "rollback";
-        else if (c.equivocation) actual = "equivocation";
-        else if (!(c.body.effective_from <= c.target_time && c.target_time < c.body.effective_until)) actual = "not-effective";
-        else actual = "authenticated";
+        else {
+          const chain = c.chain_records as { digest: string; previous_snapshot_digest: string | null; effective_from: string; effective_until: string }[];
+          const byDigest = new Map(chain.map((record) => [record.digest, record]));
+          const onChain = new Set<string>();
+          let cursor: string | null = c.anchored_head;
+          while (cursor !== null && !onChain.has(cursor)) {
+            onChain.add(cursor);
+            cursor = byDigest.get(cursor)?.previous_snapshot_digest ?? null;
+          }
+          const current = byDigest.get(computedDigest);
+          const overlapping = current === undefined ? [] : chain.filter((record) =>
+            onChain.has(record.digest) && record.digest !== computedDigest &&
+            record.effective_from < current.effective_until && current.effective_from < record.effective_until);
+          if (current === undefined || !onChain.has(computedDigest)) actual = "rollback";
+          else if (overlapping.length > 0) actual = "equivocation";
+          else if (!(c.body.effective_from <= c.target_time && c.target_time < c.body.effective_until)) actual = "not-effective";
+          else actual = "authenticated";
+        }
         expect(`${vector.id}.${c.id}`, actual, c.expected);
       }
       break;

@@ -4,99 +4,180 @@
   "note": "Strict order r.seq < w.seq < correction.seq, overlay as-of s-1, and worst-case time contradiction.",
   "cases": [
     {
-      "id": "CW01",
       "r_seq": 1,
       "w_seq": 2,
       "correction_seq": 3,
-      "w_covered_before_s": false,
+      "w_record_id": "w2",
       "w_time": 100,
       "w_uncertainty": 1,
       "r_time": 102,
+      "prior_corrections": [],
+      "evidence_dependencies": [
+        [
+          "r1",
+          "w2"
+        ]
+      ],
+      "id": "CW01",
       "expected": {
         "ok": true
       }
     },
     {
-      "id": "CW02",
       "r_seq": 2,
       "w_seq": 2,
       "correction_seq": 3,
-      "w_covered_before_s": false,
+      "w_record_id": "w2",
       "w_time": 100,
       "w_uncertainty": 1,
       "r_time": 102,
+      "prior_corrections": [],
+      "evidence_dependencies": [
+        [
+          "r1",
+          "w2"
+        ]
+      ],
+      "id": "CW02",
       "expected": {
         "ok": false,
         "reason": "witness_order_invalid"
       }
     },
     {
-      "id": "CW03",
       "r_seq": 1,
       "w_seq": 4,
       "correction_seq": 3,
-      "w_covered_before_s": false,
+      "w_record_id": "w2",
       "w_time": 100,
       "w_uncertainty": 1,
       "r_time": 102,
+      "prior_corrections": [],
+      "evidence_dependencies": [
+        [
+          "r1",
+          "w2"
+        ]
+      ],
+      "id": "CW03",
       "expected": {
         "ok": false,
         "reason": "witness_not_available_at_correction"
       }
     },
     {
-      "id": "CW04",
       "r_seq": 1,
       "w_seq": 2,
       "correction_seq": 3,
-      "w_covered_before_s": true,
+      "w_record_id": "w2",
       "w_time": 100,
       "w_uncertainty": 1,
       "r_time": 102,
+      "prior_corrections": [
+        {
+          "correction_seq": 1,
+          "covered_record_ids": [
+            "w2"
+          ]
+        }
+      ],
+      "evidence_dependencies": [
+        [
+          "r1",
+          "w2"
+        ]
+      ],
+      "id": "CW04",
       "expected": {
         "ok": false,
         "reason": "witness_not_trusted"
       }
     },
     {
-      "id": "CW05",
       "r_seq": 1,
       "w_seq": 2,
       "correction_seq": 3,
-      "w_covered_before_s": false,
+      "w_record_id": "w2",
       "w_time": 101,
       "w_uncertainty": 1,
       "r_time": 102,
+      "prior_corrections": [],
+      "evidence_dependencies": [
+        [
+          "r1",
+          "w2"
+        ]
+      ],
+      "id": "CW05",
       "expected": {
         "ok": false,
         "reason": "contradiction_not_established"
       }
     },
     {
-      "id": "CW06",
       "r_seq": 1,
       "w_seq": 2,
       "correction_seq": 3,
-      "w_covered_before_s": false,
+      "w_record_id": "w2",
       "w_time": 100,
       "w_uncertainty": 0,
       "r_time": 101,
+      "prior_corrections": [],
+      "evidence_dependencies": [
+        [
+          "r1",
+          "w2"
+        ]
+      ],
+      "id": "CW06",
       "expected": {
         "ok": true
       }
     },
     {
-      "id": "CW07",
       "r_seq": 5,
       "w_seq": 4,
       "correction_seq": 6,
-      "w_covered_before_s": false,
+      "w_record_id": "w2",
       "w_time": 100,
       "w_uncertainty": 1,
       "r_time": 102,
+      "prior_corrections": [],
+      "evidence_dependencies": [
+        [
+          "r1",
+          "w2"
+        ]
+      ],
+      "id": "CW07",
       "expected": {
         "ok": false,
         "reason": "witness_order_invalid"
+      }
+    },
+    {
+      "r_seq": 1,
+      "w_seq": 2,
+      "correction_seq": 3,
+      "w_record_id": "w2",
+      "w_time": 100,
+      "w_uncertainty": 1,
+      "r_time": 102,
+      "prior_corrections": [],
+      "evidence_dependencies": [
+        [
+          "a",
+          "b"
+        ],
+        [
+          "b",
+          "a"
+        ]
+      ],
+      "id": "CW08",
+      "expected": {
+        "ok": false,
+        "reason": "circular_evidence"
       }
     }
   ]

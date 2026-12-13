@@ -142,6 +142,65 @@
           ]
         }
       }
+    },
+    {
+      "id": "DR03",
+      "record": {
+        "schema": "tagw.decision-record/1",
+        "decision_fingerprint": "urn:hash:sha256:b1a2893db4d5b1520edd1b2f178ffb9105be37d0fc8bd03796c901428b373654",
+        "evaluation_event_id": "urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83",
+        "request": "not-an-object",
+        "evidence": [
+          {
+            "evidence_type": "uia.continuity-assessment",
+            "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issuer": "domain:demo.assessor",
+            "native_id": "as-1"
+          }
+        ],
+        "inputs_manifest_digest": "urn:hash:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "trust_policy_digest": "urn:hash:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "temporal": {
+          "evaluation_time": "2026-12-12T22:00:00Z",
+          "per_item_claims_used": [],
+          "freshness_policy_digest": "urn:hash:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "revocation_as_of": []
+        },
+        "evaluator": {
+          "id": "trust-aware-agent-gateway",
+          "implementation_digest": "urn:hash:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "cb_revision": "feafdfd",
+          "uia_revision": "ffe2e91",
+          "runtime_version": "bun 1.4.2"
+        },
+        "outcome": "accepted",
+        "rule_outcomes": [
+          {
+            "rule": "contract",
+            "status": "ok",
+            "basis": "upstream_proof",
+            "reason_code": "CB_BUILD_OK"
+          }
+        ],
+        "reasons": [],
+        "limitations": [],
+        "conflicts": [],
+        "authorization": {
+          "is_authorization": false,
+          "note": "preflight only"
+        }
+      },
+      "expected": {
+        "canonical_sha256": "sha256:4a3e257c3ded3f9877922433ae7b5dba37630dd3d761912b7cf8e441e0475a8d",
+        "validation": {
+          "errors": [
+            "bad-object:request",
+            "missing:evaluator.version",
+            "missing:evidence.0.source_revision",
+            "missing:temporal.clock_basis"
+          ]
+        }
+      }
     }
   ]
 }

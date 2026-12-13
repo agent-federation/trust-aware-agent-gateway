@@ -176,6 +176,37 @@
           "declared-requires-declared-basis:adapter"
         ]
       }
+    },
+    {
+      "id": "ER07",
+      "ref": {
+        "evidence_type": "uia.continuity-assessment",
+        "version": "0.3",
+        "source": "uia-refimpl",
+        "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": {
+          "source": {
+            "declared": {
+              "artifact": "uia",
+              "revision": "ffe2e91"
+            },
+            "verified": true,
+            "basis": "verified_by_gateway"
+          },
+          "adapter": {
+            "declared": {
+              "id": "uia-adapter",
+              "revision": "0.1"
+            },
+            "basis": "declared"
+          }
+        }
+      },
+      "expected": {
+        "errors": [
+          "missing-verified:adapter"
+        ]
+      }
     }
   ]
 }
