@@ -311,3 +311,13 @@ td code { font-size: 0.82rem; }
   white-space: pre;
   max-height: 400px;
 }
+
+/* ---- print ------------------------------------------------------------- */
+@media print {
+  body { background: #fff; color: #000; background-image: none; font-size: 11pt; }
+  .skip, .buttons, .live, .ghost, .copy, #refresh-audit, .raw-json { display: none !important; }
+  .masthead { border-bottom: 2px solid #000; }
+  .card, .verdict { border: 1px solid #000; background: #fff; box-shadow: none; break-inside: avoid; }
+  a { color: #000; text-decoration: none; }
+  .wrap { width: 100%; }
+}
