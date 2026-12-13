@@ -168,8 +168,16 @@ export function validateAssessorEntry(value: unknown, at: string): string[] {
   if (entry.publicKey !== null && typeof entry.publicKey !== "string") {
     problems.push(`${at}.publicKey must be a string or null`);
   }
-  if (entry.attestation === "detached-signature" && !hasKey) {
-    problems.push(`${at} claims detached-signature attestation but names no publicKey`);
+  if (entry.attestation === "detached-signature" && !hasKey && !isNonEmptyString(entry.keyId)) {
+    problems.push(
+      `${at} claims detached-signature attestation but names neither a keyId into the trust root nor a publicKey`,
+    );
+  }
+  if (entry.keyId !== undefined && entry.keyId !== null && !isNonEmptyString(entry.keyId)) {
+    problems.push(`${at}.keyId must be a non-empty string or null`);
+  }
+  if (entry.attestation === "none" && isNonEmptyString(entry.keyId)) {
+    problems.push(`${at} is attested "none" but names a keyId; an unsigned assessor has no key`);
   }
   if (entry.attestation === "none" && entry.publicKey !== null) {
     problems.push(
@@ -180,7 +188,16 @@ export function validateAssessorEntry(value: unknown, at: string): string[] {
   // Unknown fields are refused: a misspelt `trustBasis` must not silently become
   // a missing trust basis, and a future schema addition must be a deliberate
   // change to this list rather than something older code quietly ignores.
-  const KNOWN_FIELDS = new Set(["id", "kind", "trustBasis", "addedBy", "publicKey", "attestation", "notes"]);
+  const KNOWN_FIELDS = new Set([
+    "id",
+    "kind",
+    "trustBasis",
+    "addedBy",
+    "publicKey",
+    "keyId",
+    "attestation",
+    "notes",
+  ]);
   for (const key of Object.keys(entry)) {
     if (!KNOWN_FIELDS.has(key)) {
       problems.push(`${at} has unknown field "${key}"`);

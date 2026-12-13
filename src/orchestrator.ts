@@ -37,11 +37,18 @@ import {
   loadAssessorRegistry,
   trustedAssessorIds,
 } from "./assessors.js";
+import {
+  parseVerdict,
+  VerdictError,
+  type VerdictSubject,
+  type VerdictVerification,
+  verifyVerdict,
+} from "./assessorVerdict.js";
 import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { canonicalizeToString } from "./canonical.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { makeCheck } from "./evidence.js";
-import { decodeUtf8Strict, readBytesInsideRoot } from "./pathGuard.js";
+import { decodeUtf8Strict, readBytesInsideRoot, readFileInsideRoot } from "./pathGuard.js";
 import { evaluatePolicy, type PolicyEvaluation, type VerdictCeiling } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -143,6 +150,24 @@ export interface DelegationDecision {
    * are reported separately.
    */
   readonly signedEvidence?: SignedEvidenceIdentity;
+  /**
+   * Assessor verdicts that were checked (Issue #57).
+   *
+   * The decision says WHO vouched and WHAT they spoke to, and whether the
+   * gateway could verify it. It does not rank vouchers and does not resolve a
+   * disagreement between them: that would derive authority from an assertion,
+   * which this project does not do.
+   */
+  readonly assessorVerdicts?: readonly {
+    readonly assessorId: string;
+    readonly keyId: string;
+    readonly claim: string;
+    readonly claimOutcome: string;
+    readonly signatureStatus: string;
+    readonly authorization: string;
+    readonly subjectBinding: string;
+    readonly established: boolean;
+  }[];
   readonly reproducibility: {
     readonly gatewaySource: string;
     readonly cbSource: string;
@@ -181,6 +206,15 @@ export interface OrchestratorConfig {
   readonly wellknownFixturePath?: string;
   /** Overrides the local assessor registry path (Issue #22). */
   readonly assessorRegistryPath?: string;
+  /**
+   * Assessor verdict files to check (Issue #57), as repository-relative paths.
+   *
+   * Explicit rather than discovered: a verdict vouches for a claim, and deciding
+   * which claims are in play by scanning a directory would let a stray file
+   * change a decision. Empty by default — the demo path passes its two verdicts
+   * from the registry, so nothing is silent about what was considered.
+   */
+  readonly assessorVerdictPaths?: readonly string[];
   /** Overrides the runtime target registry path (Issue #45). */
   readonly targetRegistryPath?: string;
   /**
@@ -966,6 +1000,51 @@ export async function evaluateDelegation(
       );
     }
   }
+  // Issue #57: assessor VERDICTS. A signed assessor vouches for a claim about
+  // THIS target; the verdict is checked (signature, key scope, subject) and the
+  // result is reported as its own outcome. It is supplementary like every other
+  // assessment: it never satisfies a required rule by itself and never flips the
+  // decision, so a failure is a limitation rather than an error on the decision.
+  //
+  // Everything here is checked against `resolvedTarget`/`snapshot` — the same
+  // one-definition objects the proof uses — so a verdict cannot vouch for a
+  // target the evaluation does not have.
+  const verdictSubject: VerdictSubject | null =
+    resolvedTarget === null
+      ? null
+      : {
+          targetRef: resolvedTarget.targetRef,
+          participantId: resolvedTarget.participantId,
+          identityVersionId: resolvedTarget.identityVersionId,
+          originVersionId: resolvedTarget.originVersionId,
+        };
+  const verdicts: VerdictVerification[] = [];
+  for (const relative of config.assessorVerdictPaths ?? []) {
+    try {
+      const verdict = parseVerdict(JSON.parse(readFileInsideRoot(REPO_ROOT, relative)) as unknown);
+      verdicts.push(verifyVerdict(verdict, verdictSubject));
+    } catch (error) {
+      // A verdict that cannot even be read is reported, not silently skipped:
+      // otherwise a mistyped path would look like "no assessor vouched".
+      checks.push(
+        makeCheck({
+          check: "provenance",
+          status: "error",
+          source: "assessor-verdict",
+          diagnostics: [
+            `Assessor verdict ${relative} could not be used (fail-closed): ${
+              error instanceof VerdictError
+                ? `${error.message}: ${error.problems.join("; ")}`
+                : error instanceof Error
+                  ? error.message
+                  : String(error)
+            }`,
+          ],
+        }),
+      );
+    }
+  }
+
   // R2/R3 trust anchors come from the local assessor registry (Issue #22). A
   // registry that cannot be read is NOT a licence to fall back to a built-in
   // anchor: the provenance rule becomes an `error` check and the decision fails
@@ -1133,6 +1212,37 @@ export async function evaluateDelegation(
     );
   }
 
+  // Issue #57: say what the verdicts did and did not establish. A verified
+  // verdict removes "nobody is accountable for this assessment"; it does not
+  // make the claim true, and disagreement between assessors is reported, never
+  // resolved.
+  const verdictLimitations: string[] = [];
+  if (verdicts.length > 0) {
+    const established = verdicts.filter((verdict) => verdict.established);
+    for (const verdict of verdicts) {
+      if (!verdict.established) {
+        verdictLimitations.push(
+          `Assessor verdict from "${verdict.assessorId}" on "${verdict.claim}" was not established (signature: ${verdict.signature.status}, key: ${verdict.authorization.kind}, subject: ${verdict.subjectBinding}); it does not support the decision. This is a limitation of the gateway's knowledge, not a finding about the target.`,
+        );
+      }
+    }
+    if (established.length > 0) {
+      verdictLimitations.push(
+        `Assessor verdicts were verified for: ${established.map((v) => `${v.assessorId} (${v.claim} — ${v.claimOutcome})`).join(", ")}. A verified verdict establishes that the named assessor signed that statement about this target; it does not make the claim true and does not by itself satisfy a required rule.`,
+      );
+      const claims = new Set(established.map((verdict) => verdict.claim));
+      for (const claim of claims) {
+        const onClaim = established.filter((verdict) => verdict.claim === claim);
+        const outcomes = new Set(onClaim.map((verdict) => verdict.claimOutcome));
+        if (outcomes.size > 1) {
+          verdictLimitations.push(
+            `Assessors disagree on "${claim}" (${onClaim.map((v) => `${v.assessorId}: ${v.claimOutcome}`).join(", ")}). The gateway reports both; it does not decide which assessor is authoritative.`,
+          );
+        }
+      }
+    }
+  }
+
   // Issue #23: the verification context the decision id binds.
   const signedEvidenceIdentity: SignedEvidenceIdentity | null =
     resolvedTarget === null
@@ -1187,10 +1297,24 @@ export async function evaluateDelegation(
     policy,
     resolutionErrors: [],
     reasons: [...policy.reasons],
-    limitations: [...policy.limitations, ...signedEvidenceLimitations],
+    limitations: [...policy.limitations, ...signedEvidenceLimitations, ...verdictLimitations],
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
     ...(signedEvidenceIdentity === null ? {} : { signedEvidence: signedEvidenceIdentity }),
+    ...(verdicts.length === 0
+      ? {}
+      : {
+          assessorVerdicts: verdicts.map((verdict) => ({
+            assessorId: verdict.assessorId,
+            keyId: `key:${verdict.authorization.kind === "unknown-key" ? "unknown" : (verdict.authorization.key.keyId ?? "unknown")}`,
+            claim: verdict.claim,
+            claimOutcome: verdict.claimOutcome,
+            signatureStatus: verdict.signature.status,
+            authorization: verdict.authorization.kind,
+            subjectBinding: verdict.subjectBinding,
+            established: verdict.established,
+          })),
+        }),
     ...(resolvedTarget === null
       ? {}
       : {

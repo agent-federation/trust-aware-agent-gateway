@@ -27,7 +27,7 @@
 export const KEY_SCOPES = [
   /** May sign target evidence bundles consumed by `evaluate_delegation`. */
   "target-evidence",
-  /** Reserved: assessor verdicts. No key holds it in this build. */
+  /** May sign assessor verdicts consumed by `evaluate_delegation` (Issue #57). */
   "assessor-verdict",
 ] as const;
 
@@ -140,8 +140,40 @@ const DEMO_TARGET_EVIDENCE_KEY: TrustedKey = {
   description: "Demo key for sample bundles. Not a production trust root.",
 };
 
+/**
+ * Two assessor keys (Issue #57).
+ *
+ * Each is scoped to `assessor-verdict` ONLY: a key that may vouch for a claim is
+ * not thereby a key that may attest target evidence. Separate scopes keep the two
+ * statements from being interchangeable, which is the whole reason the two
+ * modules have different purpose strings.
+ *
+ * Two, not one, on purpose: with a single assessor a "verified" flag would be
+ * indistinguishable from a hard-coded pass. Two prove the decision is actually
+ * assessor-dependent.
+ */
+const DEMO_ASSESSOR_A_KEY: TrustedKey = {
+  keyId: "demo:assessor-a-2026-12",
+  publicKeyRaw: "fRxos4l5noZnRXCztuz00f6_1OnrJ3EAPMOzkrgjEIA",
+  scopes: ["assessor-verdict"],
+  environment: "demo",
+  description: "Assessor A. Signs demo verdicts; not a production trust root.",
+};
+
+const DEMO_ASSESSOR_B_KEY: TrustedKey = {
+  keyId: "demo:assessor-b-2026-12",
+  publicKeyRaw: "1EN-On5I7RmGvHLqWm5_M37oLol0orsK4QICFmhe8wM",
+  scopes: ["assessor-verdict"],
+  environment: "demo",
+  description: "Assessor B. Signs demo verdicts; not a production trust root.",
+};
+
 /** The pinned key set for this build. Order is irrelevant; keyId is unique. */
-export const TRUSTED_KEYS: readonly TrustedKey[] = Object.freeze([DEMO_TARGET_EVIDENCE_KEY]);
+export const TRUSTED_KEYS: readonly TrustedKey[] = Object.freeze([
+  DEMO_TARGET_EVIDENCE_KEY,
+  DEMO_ASSESSOR_A_KEY,
+  DEMO_ASSESSOR_B_KEY,
+]);
 
 /**
  * Bumped whenever `TRUSTED_KEYS` or the authorization rules change.

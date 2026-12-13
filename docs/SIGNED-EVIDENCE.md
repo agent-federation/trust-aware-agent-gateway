@@ -183,3 +183,47 @@ and any claim that a signature makes evidence true. UIA's credential semantics
 are not used here: the pinned UIA marks cryptographic verification "out of scope
 by design" (A-12), so wiring a verifier through it would produce UIA-shaped
 output backed by our code — no additional assurance, one more place to be wrong.
+
+## Assessor verdicts (Issue #57)
+
+A second kind of signed statement: an **assessor** vouches for a claim about one
+target. It is deliberately not the same object as an evidence bundle, and the two
+cannot be swapped — the purpose string is inside the signed bytes.
+
+| | evidence bundle | assessor verdict |
+|---|---|---|
+| purpose | `tagw.evidence-bundle.v1` | `tagw.assessor-verdict.v1` |
+| says | "these bytes are this target's evidence" | "I, this assessor, assert this about that target" |
+| key scope | `target-evidence` | `assessor-verdict` |
+| lives in | `fixtures/evidence/` | `fixtures/verdicts/` |
+
+Scopes are separate in both directions: an evidence key cannot sign a verdict,
+and an assessor key cannot attest evidence. `src/assessorVerdict.ts` checks
+**signature**, **key authorization** and **subject binding** as three distinct
+outcomes, all of which must hold.
+
+### Why two assessors
+
+With one, a "verified" flag is indistinguishable from a hard-coded pass. Two make
+the decision visibly **assessor-dependent**: it reports which assessor vouched and
+for which claim. When they disagree, both are reported and the decision says so —
+**the gateway does not decide which assessor is authoritative**, because that
+would be deriving authority from an assertion.
+
+### What a verified verdict buys
+
+It removes one limitation: *"this assessment is unsigned, so nobody is accountable
+for it."* It does **not** make the claim true, does not satisfy a required rule on
+its own, and does not produce `accepted`. A verification failure is a
+**limitation on the decision**, not a `failed` check and not a finding about the
+target.
+
+### Keys
+
+Both assessor keys (`demo:assessor-a-2026-12`, `demo:assessor-b-2026-12`) are
+pinned in `src/trustRoots.ts` and are **demo keys**: the same static-set
+limitation applies — no rotation, no revocation, no expiry. The assessor registry
+names a `keyId` and **never** a public key: a registry that could supply its own
+trust anchor could certify itself, which is the bypass #45 and #23 both forbid.
+
+Signing is offline (`scripts/sign-verdict.ts`); the gateway only verifies.
