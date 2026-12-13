@@ -343,3 +343,105 @@ describe("local registries", () => {
     expect(TRUSTED_ASSESSOR).toBe("domain:demo.assessor");
   });
 });
+
+// ---- Issue #79: the ceiling guarantee is the function's, not the caller's ----
+//
+// The adversarial pass (#78) called `evaluatePolicy` directly with hand-built
+// ceilings and got three things that are not verdicts: `undefined` from an empty
+// object, `accepted` raised over missing evidence, and a throw from `null`.
+//
+// Not reachable through the product — the orchestrator always passes
+// `needs_review` and the type narrows the field to that literal — but the
+// function's own doc comment claims the guarantee, and an exported function is
+// reachable with anything. Each case below was verified failing before the fix.
+
+describe("#79: a ceiling can only lower a verdict, whatever it contains", () => {
+  const ok = (check: EvidenceCheck["check"]): EvidenceCheck =>
+    makeCheck({ check, status: "ok", source: CB, sourceRevision: PIN_CB, diagnostics: [], evidenceRefs: [] });
+  const allSatisfied = [ok("contract"), ok("identity"), ok("provenance")];
+  const VERDICTS = ["accepted", "rejected", "needs_review"];
+
+  test("an empty ceiling object does not produce an undefined decision", () => {
+    const result = evaluatePolicy(allSatisfied, undefined, {} as never);
+    expect(VERDICTS).toContain(result.decision);
+    // Nothing was capped, so the evidence alone decided it.
+    expect(result.decision).toBe("accepted");
+    expect(result.limitations.join(" ")).toContain("was ignored");
+  });
+
+  test("a ceiling claiming `accepted` cannot raise the verdict", () => {
+    // One required check present: the honest verdict is needs_review. A ceiling
+    // that says "accepted" would have made the cap a permission slip.
+    const result = evaluatePolicy([ok("contract")], undefined, {
+      maxDecision: "accepted",
+      reason: "attacker",
+    } as never);
+    expect(result.decision).toBe("needs_review");
+    expect(result.limitations.join(" ")).toContain("was ignored");
+  });
+
+  test("a ceiling claiming `rejected` does not assert an undemonstrated violation", () => {
+    const result = evaluatePolicy(allSatisfied, undefined, {
+      maxDecision: "rejected",
+      reason: "attacker",
+    } as never);
+    expect(result.decision).toBe("accepted");
+  });
+
+  test("a null ceiling does not throw", () => {
+    expect(() => evaluatePolicy(allSatisfied, undefined, null as never)).not.toThrow();
+    expect(evaluatePolicy(allSatisfied, undefined, null as never).decision).toBe("accepted");
+  });
+
+  test("a non-object ceiling does not throw", () => {
+    expect(() => evaluatePolicy(allSatisfied, undefined, "needs_review" as never)).not.toThrow();
+  });
+
+  test("a well-formed ceiling still caps, and still says why", () => {
+    const result = evaluatePolicy(allSatisfied, undefined, {
+      maxDecision: "needs_review",
+      reason: "trust configuration is stale",
+    });
+    expect(result.decision).toBe("needs_review");
+    expect(result.reasons.join(" ")).toContain("trust configuration is stale");
+    expect(result.limitations.join(" ")).toContain("trust configuration is stale");
+  });
+
+  test("a ceiling never lowers a demonstrable violation", () => {
+    // rejected is already below the ceiling; a cap must not turn it into review.
+    const failed = [
+      makeCheck({
+        check: "contract",
+        status: "failed",
+        source: CB,
+        sourceRevision: PIN_CB,
+        diagnostics: ["bad"],
+        evidenceRefs: [],
+      }),
+    ];
+    const result = evaluatePolicy(failed, undefined, { maxDecision: "needs_review", reason: "stale" });
+    expect(result.decision).toBe("rejected");
+  });
+
+  test("a ceiling with no reason is reported, not quoted as undefined", () => {
+    const result = evaluatePolicy(allSatisfied, undefined, { maxDecision: "needs_review" } as never);
+    expect(result.decision).toBe("needs_review");
+    expect(result.reasons.join(" ")).not.toContain("undefined");
+  });
+
+  test("whatever the ceiling, the decision is one of the three verdicts", () => {
+    const ceilings = [
+      undefined,
+      null,
+      {},
+      { maxDecision: "accepted" },
+      { maxDecision: "needs_review" },
+      42,
+      "x",
+    ];
+    for (const ceiling of ceilings) {
+      const result = evaluatePolicy(allSatisfied, undefined, ceiling as never);
+      expect(VERDICTS, `ceiling=${JSON.stringify(ceiling)}`).toContain(result.decision);
+    }
+  });
+});
