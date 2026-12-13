@@ -92,6 +92,58 @@ export interface VerdictCeiling {
   readonly reason: string;
 }
 
+/**
+ * Reads a ceiling that arrived from outside the type system (Issue #79).
+ *
+ * The declared type allows one value — `needs_review` — but an exported function
+ * is reachable with anything, and `undefined` is a decision while `undefined` is
+ * not a verdict. So a ceiling that cannot be understood is **ignored and
+ * reported**, never obeyed and never allowed to throw:
+ *
+ * - absent (`undefined`/`null`), or a non-object → no ceiling, and a limitation
+ *   if the caller passed something that was not absent;
+ * - `maxDecision` other than `needs_review` → ignored, because a ceiling that
+ *   could say `accepted` would be a ceiling that does not cap anything, and one
+ *   that said `rejected` would assert a violation nobody demonstrated;
+ * - a `reason` that is not a string → replaced with a stated placeholder, since
+ *   the reason is quoted into the decision's own reasons.
+ *
+ * Fail-closed in the direction that matters: dropping a ceiling can only make the
+ * verdict more permissive, so an unusable ceiling that was silently obeyed would
+ * be the worse failure — which is why the drop is recorded as a limitation
+ * rather than being silent.
+ */
+function normalizeCeiling(ceiling: unknown): {
+  readonly ceiling?: VerdictCeiling;
+  readonly malformed?: string;
+} {
+  if (ceiling === undefined || ceiling === null) return {};
+  if (typeof ceiling !== "object") {
+    return {
+      malformed: `A verdict ceiling of type ${typeof ceiling} was ignored: it is not a ceiling object.`,
+    };
+  }
+  const candidate = ceiling as Partial<VerdictCeiling>;
+  if (candidate.maxDecision !== "needs_review") {
+    // Do NOT clamp to needs_review here: a ceiling claiming `accepted` was not
+    // asking for more review, and silently turning it into one would invent a
+    // reason the caller never gave. Ignoring it keeps the decision driven by the
+    // evidence, which is the safer direction.
+    return {
+      malformed: `A verdict ceiling with maxDecision ${JSON.stringify(candidate.maxDecision)} was ignored: only "needs_review" can cap a verdict.`,
+    };
+  }
+  return {
+    ceiling: {
+      maxDecision: "needs_review",
+      reason:
+        typeof candidate.reason === "string" && candidate.reason !== ""
+          ? candidate.reason
+          : "(no reason given)",
+    },
+  };
+}
+
 export function evaluatePolicy(
   checks: readonly EvidenceCheck[],
   profileEntry?: Pick<PolicyProfileEntry, "policyProfile" | "revision">,
@@ -206,16 +258,29 @@ export function evaluatePolicy(
   // Issue #45: an external ceiling can only lower the verdict, never raise it.
   // A demonstrable violation still wins (rejected is already below the ceiling),
   // and a ceiling can never turn needs_review into accepted.
+  //
+  // Issue #79: the guarantee above is enforced HERE, not by the type annotation
+  // at the one call site. `evaluatePolicy` is exported and its callers are not
+  // all the orchestrator; a hand-built ceiling reached it and produced a decision
+  // of `undefined`, an `accepted` raised over missing evidence, or a throw. A
+  // function that owns a guarantee has to check it rather than trust its caller.
   let ceilingApplied = false;
-  if (ceiling !== undefined && decision !== "rejected" && decision !== ceiling.maxDecision) {
-    decision = ceiling.maxDecision;
+  const ceilingInstruction = normalizeCeiling(ceiling);
+  if (ceilingInstruction.malformed) limitations.push(ceilingInstruction.malformed);
+  const effectiveCeiling = ceilingInstruction.ceiling;
+  if (
+    effectiveCeiling !== undefined &&
+    decision !== "rejected" &&
+    decision !== effectiveCeiling.maxDecision
+  ) {
+    decision = effectiveCeiling.maxDecision;
     ceilingApplied = true;
   }
 
-  if (ceilingApplied) {
-    reasons.push(`Verdict capped at ${ceiling?.maxDecision ?? ""}: ${ceiling?.reason ?? ""}`);
+  if (ceilingApplied && effectiveCeiling !== undefined) {
+    reasons.push(`Verdict capped at ${effectiveCeiling.maxDecision}: ${effectiveCeiling.reason}`);
     limitations.push(
-      `The strongest verdict this decision could reach was ${ceiling?.maxDecision ?? ""}, independently of the evidence checks: ${ceiling?.reason ?? ""}`,
+      `The strongest verdict this decision could reach was ${effectiveCeiling.maxDecision}, independently of the evidence checks: ${effectiveCeiling.reason}`,
     );
   }
 
