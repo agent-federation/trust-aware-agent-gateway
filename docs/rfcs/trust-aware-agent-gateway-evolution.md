@@ -605,7 +605,7 @@ tagw.auth-basis/binding-attestation = {
 }
 binding_attestation_body = {
   schema: "tagw.auth-basis/binding-attestation/1",
-  evidence_digest, subject_kind, subject_id, subject_revision,
+  evidence_digest, evidence_type, subject_kind, subject_id, subject_revision,
   subject_artifact_digest, bound_native_ids: [sorted],
   protocol_version, attester_id, attester_domain,
   issued_at, nonce
@@ -1099,3 +1099,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38โ
 - Rev 27 (conformance corpus): `tagw.conformance/1` committed under `docs/rfcs/conformance/` with a standalone runner (Node built-ins only; 37 checks over 5 vectors) covering fingerprint/event identity, canonical record digest, temporal mapping, policy precedence and profile validity. The corpus exposed and corrected an inconsistency in the RFC's ยง7.5.1 vector: the expected fingerprint had been computed with the policy artifact digest in place of the policy profile digest. Independent execution is still required before F-07 can be closed.
 - Rev 28 (JCS review): key ordering is stated as UTF-16 code-unit order per RFC 8785 (not code-point order); explicit pre-validation rejects non-NFC strings, unpaired surrogates and unsafe integers; the runner enforces these; canonical-edition vectors added; the expected-value generator is committed at `docs/rfcs/conformance/tools/generate-expected.py`.
 - Rev 29 (corpus hardening): strict JSON text validation (duplicate keys rejected; decimal/exponent number forms rejected before rounding); PAE framing vectors with multibyte UTF-8 lengths; executable binding-attestation vectors (test-only Ed25519 key) covering valid signature, unauthorized adapter, wrong signature, mutated body, key invalid at issuance and current revocation.
+- Rev 30 (binding-attestation conformance): `evidence_type` is an explicit field of `binding_attestation_body` (it was previously only implied by `authorized_evidence_types`); the corpus checks the attestation digest separately from the signature and exercises adapter revision and evidence type authorization.

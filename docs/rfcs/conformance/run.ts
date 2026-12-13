@@ -446,6 +446,8 @@ for (const relative of MANIFEST.vectors) {
       });
       for (const c of vector.cases) {
         const canonical = jcs(c.body);
+        const computedDigest = digest("tagw.binding-attestation.v1", c.body);
+        expect(`${vector.id}.${c.id}.expected_digest`, computedDigest, c.expected_digest);
         let actual: { status: string; reason?: string };
         const signatureValid = verifySignature(
           null,
@@ -456,11 +458,16 @@ for (const relative of MANIFEST.vectors) {
         const authority = c.authority;
         const issuedAt = c.body.issued_at;
         const evaluationTime = c.evaluation_time;
-        if (!signatureValid) actual = { status: "unverifiable", reason: "signature" };
+        if (c.claimed_digest !== computedDigest) actual = { status: "unverifiable", reason: "digest-mismatch" };
+        else if (!signatureValid) actual = { status: "unverifiable", reason: "signature" };
         else if (c.body.attester_id !== authority.attester_id || c.body.attester_domain !== authority.domain)
           actual = { status: "unverifiable", reason: "attester-identity" };
         else if (!authority.adapter_ids.includes(c.body.subject_id))
           actual = { status: "unverifiable", reason: "adapter-not-authorized" };
+        else if (!authority.adapter_revisions.includes(c.body.subject_revision))
+          actual = { status: "unverifiable", reason: "adapter-revision-not-authorized" };
+        else if (!authority.authorized_evidence_types.includes(c.body.evidence_type))
+          actual = { status: "unverifiable", reason: "evidence-type-not-authorized" };
         else if (!(authority.not_before <= issuedAt && issuedAt < authority.not_after))
           actual = { status: "unverifiable", reason: "key-invalid-at-issuance" };
         else if (authority.revoked_at !== undefined && authority.revoked_at <= evaluationTime)
