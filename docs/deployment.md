@@ -51,7 +51,17 @@ docker run -d --name tagw-demo \
   --mount type=volume,source=tagw-demo-data,target=/app/data \
   --network caddy_default \
   -e PORT=8080 -e HOST=0.0.0.0 \
+  -e GATEWAY_ENVIRONMENT=demo \
+  -e GATEWAY_CB_ROOT=/pins/contract-builder \
+  -e GATEWAY_UIA_ROOT=/pins/uia \
+  -e GATEWAY_WELLKNOWN_LIVE=1 \
+  -e GATEWAY_WELLKNOWN_LIVE_ACK=1 \
   trust-aware-agent-gateway:demo
+```
+
+`GATEWAY_WELLKNOWN_LIVE=1` (+ `_ACK=1`) opts the hosted demo into the live
+Wellknown index panel. Omit both to keep the deployment fully network-free;
+the three delegation scenarios never touch the network either way.
 ```
 
 `docker/run.sh` does the same with a host port, for local inspection.
