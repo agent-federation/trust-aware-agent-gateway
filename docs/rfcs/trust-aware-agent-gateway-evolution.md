@@ -280,7 +280,8 @@ evaluation_event_id =
 - `H(x)` = SHA-256 over bytes `x`, rendered lowercase hex.
 - `DS(tag)` = UTF-8 bytes of `tag` followed by `0x00`.
 - `digest(tag, value)` = `"urn:hash:sha256:" + H(DS(tag) + JCS(value))`.
-- `JCS(value)` = RFC 8785 canonical JSON over I-JSON. In v1: object keys sorted by Unicode code point; no insignificant whitespace; integers only (no floats); strings NFC with no unpaired surrogates; timestamps are RFC 3339 UTC strings; booleans and `null` as JSON literals.
+- `JCS(value)` = RFC 8785 canonical JSON over I-JSON. In v1: object member names are sorted by **UTF-16 code-unit order**, as RFC 8785 specifies; no insignificant whitespace; integers only (no floats); timestamps are RFC 3339 UTC strings; booleans and `null` as JSON literals.
+- Pre-validation (reject, never repair): before canonicalization, v1 rejects strings that are not NFC, strings containing unpaired surrogates, and integers outside the I-JSON safe range `|n| <= 2^53 - 1`. Floats, `NaN` and `Infinity` are rejected. A rejected value makes the input unverifiable; it is never canonicalized on a best-effort basis.
 - Absent values are represented as `null`; keys are never omitted from a canonical object whose schema declares them.
 - Arrays are sorted only where the definition says so; otherwise their order is significant.
 
@@ -1096,3 +1097,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38โ
 - Rev 25 (review F-22 residual): journal-head statement `as_of` must not exceed its `issued_at`; a future cutoff is not a verified state; fixture 60 added.
 - Rev 26 (final closure review): `binding-attestation` has an exact canonical body, digest, PAE signature input, `adapter_attester_authority` resolution and time checks; `signature` basis scope is explicitly `signed_digest` only, with trust configuration revalidated per use (fixture 37 reconciled); four further fixtures added.
 - Rev 27 (conformance corpus): `tagw.conformance/1` committed under `docs/rfcs/conformance/` with a standalone runner (Node built-ins only; 37 checks over 5 vectors) covering fingerprint/event identity, canonical record digest, temporal mapping, policy precedence and profile validity. The corpus exposed and corrected an inconsistency in the RFC's ยง7.5.1 vector: the expected fingerprint had been computed with the policy artifact digest in place of the policy profile digest. Independent execution is still required before F-07 can be closed.
+- Rev 28 (JCS review): key ordering is stated as UTF-16 code-unit order per RFC 8785 (not code-point order); explicit pre-validation rejects non-NFC strings, unpaired surrogates and unsafe integers; the runner enforces these; canonical-edition vectors added; the expected-value generator is committed at `docs/rfcs/conformance/tools/generate-expected.py`.

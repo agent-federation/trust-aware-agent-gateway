@@ -19,20 +19,40 @@ const MANIFEST = JSON.parse(readFileSync(path.join(ROOT, "manifest.json"), "utf8
 
 // ---------------------------------------------------------------- primitives
 
+function assertString(value: string): void {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("unpaired-surrogate");
+      index += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      throw new Error("unpaired-surrogate");
+    }
+  }
+  if (value.normalize("NFC") !== value) throw new Error("not-nfc");
+}
+
 function jcs(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
-    if (!Number.isInteger(value)) throw new Error("v1 canonical form permits integers only");
+    if (!Number.isSafeInteger(value)) throw new Error("unsafe-integer");
     return String(value);
   }
-  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "string") {
+    assertString(value);
+    return JSON.stringify(value);
+  }
   if (Array.isArray(value)) return `[${value.map(jcs).join(",")}]`;
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
     return `{${Object.keys(record)
       .sort()
-      .map((key) => `${JSON.stringify(key)}:${jcs(record[key])}`)
+      .map((key) => {
+        assertString(key);
+        return `${JSON.stringify(key)}:${jcs(record[key])}`;
+      })
       .join(",")}}`;
   }
   throw new Error(`unsupported canonical value: ${typeof value}`);
@@ -280,6 +300,18 @@ for (const relative of MANIFEST.vectors) {
         const profile = applyMutation(vector.base, c.mutation);
         const errors = validateProfile(profile);
         expect(`${vector.id}.${c.id}`, { valid: errors.length === 0 }, c.expected);
+      }
+      break;
+    }
+    case "canonical-cases": {
+      for (const c of vector.cases) {
+        let actual: { canonical?: string; error?: string };
+        try {
+          actual = { canonical: jcs(c.value) };
+        } catch (error) {
+          actual = { error: error instanceof Error ? error.message : String(error) };
+        }
+        expect(`${vector.id}.${c.id}`, actual, c.expected);
       }
       break;
     }

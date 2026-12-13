@@ -9,7 +9,7 @@ Versioned conformance corpus for the gateway v1 RFC
 bun docs/rfcs/conformance/run.ts
 ```
 
-Expected output: `PASS tagw.conformance/1: 37 checks across 5 vectors`.
+Expected output ends with `PASS tagw.conformance/1`.
 
 ## Layout
 
@@ -17,11 +17,13 @@ Expected output: `PASS tagw.conformance/1: 37 checks across 5 vectors`.
 |---|---|
 | `manifest.json` | corpus version and the list of vectors |
 | `run.ts` | standalone runner and the normative primitives (`JCS`, domain-separated SHA-256, DSSE PAE) |
+| `vectors/canonical-001.json` | UTF-16 key ordering and pre-validation rejection cases |
 | `vectors/fingerprint-001.json` | the checkable fingerprint vector from RFC §7.5.1 |
 | `vectors/record-digest-001.json` | canonical serialization and digest of a decision-log record |
 | `vectors/temporal-001.json` | temporal verdict and outcome mapping cases |
 | `vectors/policy-001.json` | policy outcome cases, including duplicate and optional evidence |
 | `vectors/profile-validity-001.json` | valid profile plus mutations that must be rejected |
+| `tools/generate-expected.py` | independent generator for digest-vector expected values |
 
 ## Independence rules
 
@@ -29,7 +31,8 @@ Expected output: `PASS tagw.conformance/1: 37 checks across 5 vectors`.
   `tests/` of the gateway; a verifier that does tests internal consistency, not
   conformance.
 - Expected values are derived from the normative definitions, not copied from
-  the reference gateway's output.
+  the reference gateway's output. Digest-vector expectations are regenerable
+  with `python3 docs/rfcs/conformance/tools/generate-expected.py`.
 - A mismatch is a finding against the corpus, the RFC or the implementation;
   it is not resolved by updating the expectation to whatever the gateway does.
 - The corpus is versioned with the contract: a normative behavior change

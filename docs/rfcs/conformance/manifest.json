@@ -3,8 +3,9 @@
   "version": "tagw.conformance/1",
   "created": "2026-12-13",
   "normative_basis": "docs/rfcs/trust-aware-agent-gateway-evolution.md",
-  "independence": "The runner imports nothing from src/ or tests/ of the gateway. Expected values are derived from the normative definitions by a separate generator script, not from the reference gateway implementation.",
+  "independence": "The runner imports nothing from src/ or tests/ of the gateway. Expected values for digest vectors are regenerable with tools/generate-expected.py, which implements the normative definitions independently of the reference gateway.",
   "vectors": [
+    "vectors/canonical-001.json",
     "vectors/fingerprint-001.json",
     "vectors/record-digest-001.json",
     "vectors/temporal-001.json",
