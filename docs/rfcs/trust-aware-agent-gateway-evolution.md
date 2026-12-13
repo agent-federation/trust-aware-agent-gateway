@@ -583,6 +583,8 @@ adapter_attester_authority = {
 }
 ```
 
+`public_key` is the base64-encoded DER SubjectPublicKeyInfo (SPKI) of the attester key. The signature is verified under exactly this key after resolving `attestation_signature.key_id` to `authority.key_id`.
+
   Verification is exact: recompute `binding_attestation_digest`; recompute the PAE input and verify the Ed25519 signature under the resolved key; require `attester_id`/`attester_domain` to match the authority entry; require the attested adapter id, revision and evidence type to be authorized; evaluate the key at `issued_at` (historical validity) and at `evaluation_time` (current usability). An unsigned `binding-attestation` can never produce `verified` (it is at best `declared`). If the artifact is verified but the attester is not authorized or its key status is unknown, the binding is `unavailable` or `declared`, the reason is `correction_unverifiable`, and it cannot cover a healthy trusted record. This contract is separate from the verifier-report DSSE PAE contract: different payload type, different preimage, different authority.
 - **Basis objects** are content-addressed; `basis_digest = "urn:hash:sha256:" + H(DS("tagw.auth-basis.v1") || JCS(basis_body))`:
 
@@ -1101,3 +1103,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38â
 - Rev 29 (corpus hardening): strict JSON text validation (duplicate keys rejected; decimal/exponent number forms rejected before rounding); PAE framing vectors with multibyte UTF-8 lengths; executable binding-attestation vectors (test-only Ed25519 key) covering valid signature, unauthorized adapter, wrong signature, mutated body, key invalid at issuance and current revocation.
 - Rev 30 (binding-attestation conformance): `evidence_type` is an explicit field of `binding_attestation_body` (it was previously only implied by `authorized_evidence_types`); the corpus checks the attestation digest separately from the signature and exercises adapter revision and evidence type authorization.
 - Rev 31 (key resolution conformance): the corpus resolves the attestation key by `key_id` through the authority entry, checks algorithm agreement, and verifies the signature under the resolved key; unknown/mismatched key IDs and unsupported/mismatched algorithms are negative vectors.
+- Rev 32 (authority key representation): `adapter_attester_authority.public_key` is defined as base64 DER SubjectPublicKeyInfo (SPKI); the runner and vectors use that exact field name; the unused top-level key is removed from the vector.

@@ -462,7 +462,7 @@ for (const relative of MANIFEST.vectors) {
             null,
             pae(vector.payloadType, canonical),
             createPublicKey({
-              key: Buffer.from(authority.public_key_der, "base64"),
+              key: Buffer.from(authority.public_key, "base64"),
               format: "der",
               type: "spki",
             }),

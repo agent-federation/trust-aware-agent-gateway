@@ -3,7 +3,6 @@
   "kind": "binding-attestation-cases",
   "note": "Test-only Ed25519 key. Signature input is PAE(payloadType, JCS(body)). The attestation digest is checked separately from the signature.",
   "payloadType": "application/vnd.tagw.binding-attestation.v1+json",
-  "publicKeyDer": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI=",
   "cases": [
     {
       "id": "BA01",
@@ -43,7 +42,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -94,7 +93,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -146,7 +145,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -198,7 +197,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -250,7 +249,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -302,7 +301,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-21T00:00:00Z",
       "expected": {
@@ -354,7 +353,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -406,7 +405,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -458,7 +457,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
@@ -491,7 +490,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "expected": {
         "status": "unverifiable",
@@ -543,7 +542,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEA2DGiNI4SVELPIjt9G7lg7RcO96zDZdTmx/U2zjN7weI="
+        "public_key": "MCowBQYDK2VwAyEA2DGiNI4SVELPIjt9G7lg7RcO96zDZdTmx/U2zjN7weI="
       },
       "expected": {
         "status": "unverifiable",
@@ -595,7 +594,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "Ed25519",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "expected": {
         "status": "unverifiable",
@@ -647,7 +646,7 @@
         "revoked_at": "2026-12-20T00:00:00Z",
         "key_id": "attester-key-1",
         "algorithm": "RS256",
-        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+        "public_key": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "expected": {
         "status": "unverifiable",
