@@ -11,7 +11,9 @@
 //       --issued-at 2023-11-01T00:00:00.000Z --expires-at 2035-01-01T00:00:00.000Z \
 //       --out fixtures/trust-snapshot.json
 //
-//   rotation  from the current snapshot (bumps the epoch, chains the digest):
+//   rotation  from the current snapshot (bumps the epoch, chains the digest,
+//             and RENEWS the validity window: default issued now, expiring one
+//             year later. The previous expiry is never inherited):
 //     bun run scripts/generate-snapshot.ts --key /tmp/authority.json \
 //       --from fixtures/trust-snapshot.json --revoke demo:old-key \
 //       --out /tmp/trust-snapshot-2.json
@@ -27,6 +29,7 @@ import {
   TRUST_SNAPSHOT_GENESIS_DIGEST,
   TRUST_SNAPSHOT_SCHEMA,
   trustSnapshotDigest,
+  trustSnapshotTimesForNewEpoch,
   type TrustSnapshotKey,
   type TrustSnapshotPayload,
   parseTrustSnapshot,
@@ -89,8 +92,16 @@ const epoch = Number(arg("epoch") ?? (previous === null ? 1 : previous.epoch + 1
 const previousDigest =
   arg("previous-snapshot-digest") ??
   (previous === null ? TRUST_SNAPSHOT_GENESIS_DIGEST : trustSnapshotDigest(previous));
-const issuedAt = arg("issued-at") ?? previous?.issued_at ?? "2023-11-01T00:00:00.000Z";
-const expiresAt = arg("expires-at") ?? previous?.expires_at ?? "2035-01-01T00:00:00.000Z";
+const issuedAtArg = arg("issued-at");
+const expiresAtArg = arg("expires-at");
+// A new epoch gets a NEW validity window. Explicit values still win, and the
+// script's own clock is used when they are absent (never the previous expiry).
+const times = trustSnapshotTimesForNewEpoch(previous, Date.now(), {
+  ...(issuedAtArg === undefined ? {} : { issuedAt: issuedAtArg }),
+  ...(expiresAtArg === undefined ? {} : { expiresAt: expiresAtArg }),
+});
+const issuedAt = times.issuedAt;
+const expiresAt = times.expiresAt;
 
 const payload: TrustSnapshotPayload = {
   schema: TRUST_SNAPSHOT_SCHEMA,
@@ -111,6 +122,9 @@ const out = required("out");
 writeFileSync(path.resolve(out), `${JSON.stringify(snapshot, null, 2)}\n`);
 
 console.log(`epoch ${String(snapshot.epoch)} -> ${out}`);
+console.log(
+  `window:   ${issuedAt} .. ${expiresAt}${times.renewedAfterExpiry ? " (renewed after the previous snapshot had expired)" : ""}`,
+);
 console.log(`previous: ${snapshot.previous_snapshot_digest}`);
 console.log(`digest:   ${trustSnapshotDigest(snapshot)}`);
 console.log(`keys:     ${snapshot.keys.map((key) => key.keyId).join(", ") || "(none)"}`);

@@ -21,6 +21,7 @@ import { createHandler, MAX_TRUST_SNAPSHOT_BYTES } from "../src/demoServer.js";
 import { evaluateDelegation } from "../src/orchestrator.js";
 import { authorizeKey, type SnapshotAuthorityKey } from "../src/trustRoots.js";
 import {
+  DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS,
   dssePae,
   EMPTY_TRUST_SNAPSHOT_HEAD,
   loadTrustSnapshotRuntime,
@@ -37,6 +38,7 @@ import {
   type TrustSnapshotPayload,
   type TrustSnapshotRuntime,
   trustSnapshotDigest,
+  trustSnapshotTimesForNewEpoch,
   verifyTrustSnapshot,
 } from "../src/trustSnapshot.js";
 
@@ -1173,5 +1175,73 @@ describe("#62 trust freshness follows the runtime instant, not the demo scenario
     const pinned = await viewOf(createHandler({ ...options, now: DEMO_NOW_MS }));
     expect(pinned.status).toBe("invalid");
     expect(pinned.code).toBe("ERR_TRUST_SNAPSHOT_INVALID");
+  });
+});
+
+// ---- generator temporal defaults (F-04) ---------------------------------
+
+describe("#62 a new snapshot epoch gets a fresh validity window", () => {
+  const generationNow = Date.parse("2026-12-13T00:00:00.000Z");
+
+  test("rotation from an EXPIRED snapshot does not inherit its expiry", () => {
+    const expired = { issued_at: "2020-01-01T00:00:00.000Z", expires_at: "2021-01-01T00:00:00.000Z" };
+    const times = trustSnapshotTimesForNewEpoch(expired, generationNow);
+    expect(times.issuedAt).toBe("2026-12-13T00:00:00.000Z");
+    expect(times.expiresAt).not.toBe(expired.expires_at);
+    expect(Date.parse(times.expiresAt)).toBe(generationNow + DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS);
+    expect(times.renewedAfterExpiry).toBe(true);
+  });
+
+  test("rotation from a NEARLY expired snapshot gets the full window, not the remainder", () => {
+    const nearly = { issued_at: "2026-01-01T00:00:00.000Z", expires_at: "2026-12-13T00:30:00.000Z" };
+    const times = trustSnapshotTimesForNewEpoch(nearly, generationNow);
+    expect(Date.parse(times.expiresAt) - generationNow).toBe(DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS);
+    expect(times.renewedAfterExpiry).toBe(false);
+  });
+
+  test("explicit bounds win; an empty, backwards or malformed window is refused", () => {
+    expect(
+      trustSnapshotTimesForNewEpoch(null, generationNow, {
+        issuedAt: "2026-06-01T00:00:00.000Z",
+        expiresAt: "2027-06-01T00:00:00.000Z",
+      }),
+    ).toMatchObject({
+      issuedAt: "2026-06-01T00:00:00.000Z",
+      expiresAt: "2027-06-01T00:00:00.000Z",
+    });
+    for (const explicit of [
+      { issuedAt: "2027-01-01T00:00:00.000Z", expiresAt: "2027-01-01T00:00:00.000Z" },
+      { issuedAt: "2027-01-01T00:00:00.000Z", expiresAt: "2026-01-01T00:00:00.000Z" },
+      { issuedAt: "soon" },
+      { expiresAt: "later" },
+    ]) {
+      expect(() => trustSnapshotTimesForNewEpoch(null, generationNow, explicit)).toThrow(
+        TrustSnapshotError,
+      );
+    }
+  });
+
+  test("an explicit issued_at without expires_at still gets the default validity", () => {
+    const times = trustSnapshotTimesForNewEpoch(null, generationNow, {
+      issuedAt: "2026-06-01T00:00:00.000Z",
+    });
+    expect(Date.parse(times.expiresAt) - Date.parse(times.issuedAt)).toBe(
+      DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS,
+    );
+  });
+
+  test("a rotated snapshot built with the fresh window still chains", () => {
+    const genesis = signed();
+    const times = trustSnapshotTimesForNewEpoch(
+      { issued_at: genesis.issued_at, expires_at: genesis.expires_at },
+      generationNow,
+    );
+    const rotated = signed({
+      epoch: 2,
+      previous_snapshot_digest: trustSnapshotDigest(genesis),
+      issued_at: times.issuedAt,
+      expires_at: times.expiresAt,
+    });
+    expect(verify(rotated, headOf(genesis), new Date(generationNow).toISOString()).ok).toBe(true);
   });
 });

@@ -577,6 +577,63 @@ export function trustSnapshotGenesisDigest(env: Record<string, string | undefine
   return raw;
 }
 
+/** Default validity of a newly generated snapshot: one year. */
+export const DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS = 365 * 24 * 60 * 60 * 1000;
+
+/** Temporal bounds for a new snapshot epoch. */
+export interface TrustSnapshotTimes {
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+  /** True when the previous snapshot was already expired at the new issuedAt. */
+  readonly renewedAfterExpiry: boolean;
+}
+
+/**
+ * Temporal bounds for a NEW snapshot epoch.
+ *
+ * A new epoch is a new statement with a new validity window, so the previous
+ * snapshot's expiry is NEVER inherited: rotating a nearly expired (or already
+ * expired) configuration would produce a document that is fresh in epoch but
+ * stale in time, and the rotation would silently renew nothing.
+ *
+ * Defaults: issued now, expiring one year later. Explicit values are honoured
+ * verbatim and must leave a non-empty window.
+ */
+export function trustSnapshotTimesForNewEpoch(
+  previous: { readonly issued_at: string; readonly expires_at: string } | null,
+  nowMs: number,
+  explicit: { readonly issuedAt?: string; readonly expiresAt?: string } = {},
+): TrustSnapshotTimes {
+  if (!Number.isFinite(nowMs)) {
+    throw new TrustSnapshotError("the generation instant is not a finite timestamp", [String(nowMs)]);
+  }
+  const issuedMs = explicit.issuedAt === undefined ? nowMs : Date.parse(explicit.issuedAt);
+  if (!Number.isFinite(issuedMs)) {
+    throw new TrustSnapshotError(`issued_at ${JSON.stringify(explicit.issuedAt)} is not a timestamp`, [
+      "issued_at",
+    ]);
+  }
+  const expiresMs =
+    explicit.expiresAt === undefined
+      ? issuedMs + DEFAULT_TRUST_SNAPSHOT_VALIDITY_MS
+      : Date.parse(explicit.expiresAt);
+  if (!Number.isFinite(expiresMs)) {
+    throw new TrustSnapshotError(`expires_at ${JSON.stringify(explicit.expiresAt)} is not a timestamp`, [
+      "expires_at",
+    ]);
+  }
+  if (expiresMs <= issuedMs) {
+    throw new TrustSnapshotError("expires_at must be strictly after issued_at", [
+      `issued_at ${new Date(issuedMs).toISOString()} >= expires_at ${new Date(expiresMs).toISOString()}`,
+    ]);
+  }
+  return {
+    issuedAt: new Date(issuedMs).toISOString(),
+    expiresAt: new Date(expiresMs).toISOString(),
+    renewedAfterExpiry: previous !== null && Date.parse(previous.expires_at) <= issuedMs,
+  };
+}
+
 function toTrustedKey(key: TrustSnapshotKey, environment: DeploymentEnvironment, epoch: number): TrustedKey {
   return {
     keyId: key.keyId,
