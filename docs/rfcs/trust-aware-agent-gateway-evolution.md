@@ -398,7 +398,7 @@ A committed entry never references an object that was not durable and verified f
 
 **Replay inputs.** The full DecisionRecord and every input needed to replay it (canonical request, native evidence documents, policy/trust/review snapshots, decision-input manifest, clock/revocation as-of records) are retained in the content-addressed store. A digest without retrievable bytes is not replay. Missing or mismatched inputs yield `unverified_historical_record`.
 
-**Retention and high-water.** The authoritative temporal high-water is `max(evaluation_time)` over committed log records whose `clock_basis` is healthy and whose time was inside the admissible bound. Records with an unhealthy or bound-violating clock remain committed and auditable but carry `clock_trusted: false` and do not advance the high-water. A prefix may be deleted only after appending and `fsync`ing a `compaction_genesis` record that preserves `max_evaluation_time_of_deleted_prefix`; otherwise deletion is prohibited. A prefix missing without such a record makes the high-water `unavailable` -> `UNKNOWN` -> `needs_review`; the system never recomputes a lower value and treats it as valid. If a high-water is later shown to be poisoned by a clock fault, correction requires an explicit `clock_correction` record binding the affected records, the evidence, the old and new values and the authorizing principal; it is never silent. Deleted history is no longer replayable.
+**Retention and high-water.** The authoritative temporal high-water is exactly `effective_high_water` as defined in Section 8.5, including the correction overlay. Records with an unhealthy or bound-violating clock remain committed and auditable but carry `clock_trusted: false` and do not advance the high-water. A prefix may be deleted only after appending and `fsync`ing a `compaction_genesis` record that preserves `effective_high_water` of the deleted prefix; otherwise deletion is prohibited. A prefix missing without such a record makes the high-water `unavailable` -> `UNKNOWN` -> `needs_review`; the system never recomputes a lower value and treats it as valid. Corrections follow the overlay rules in Section 8.5; they are never silent. Deleted history is no longer replayable.
 
 ## 8. Temporal semantics (F-37)
 
@@ -493,7 +493,7 @@ forward_jump_suspected      iff deviation_ms > max_forward_step_ms
 
   Within one process this distinguishes ordinary elapsed time from a clock jump: elapsed time is already accounted for by the monotonic term, so it does not appear as deviation. `clock_adjustment_ms = deviation_ms` is recorded. Any `rollback_suspected` or `forward_jump_suspected` yields `UNKNOWN` and does not advance the high-water.
 
-  At restart there is no monotonic continuity, so a forward difference from the high-water cannot be distinguished from ordinary downtime. The status is then `unverified_after_restart`: time-sensitive required evidence is `UNKNOWN` unless the local policy explicitly accepts an unverified clock, and that acceptance is recorded. A backward difference below `high_water - uncertainty_ms` is a rollback and is `UNKNOWN` regardless of policy.
+  At restart there is no monotonic continuity, so a forward difference from the high-water cannot be distinguished from ordinary downtime. The status is then `unverified_after_restart`: time-sensitive required evidence is `UNKNOWN` and yields `needs_review`. There is no policy-level override in v1. A backward difference below `high_water - uncertainty_ms` is a rollback and is `UNKNOWN` as well.
 - An admissible forward step is at most `max_forward_step_ms`; a larger jump yields `UNKNOWN` and does not advance the high-water.
 - `clock_authority` is a configured principal, distinct from the evaluation requester, that may append a `clock_correction` record. A correction MUST contain: `correction_id`, `correction_seq`, the reason, evidence digests (unhealthy observations, bound violations), `covered_record_ids`, old and new high-water values, and the authorization reference.
 - Corrections are an **overlay**, never a mutation of history:
@@ -501,16 +501,19 @@ forward_jump_suspected      iff deviation_ms > max_forward_step_ms
 ```text
 base_trusted(r)      = r.clock_trusted           // as committed
 overlay_trusted(r)   = false if any correction covers r, else base_trusted(r)
-clock_epoch_base     = max(new_value of applied corrections)   // 0 if none
+clock_epoch_base     = new_value of the latest applied correction (by correction_seq),
+                       or 0 if none
 effective_high_water = max(clock_epoch_base,
                            max(evaluation_time(r) for overlay_trusted(r)))
 ```
 
   - A correction can only invalidate records, never resurrect them: no operation sets `overlay_trusted` back to true.
-  - A correction MUST NOT lower the effective value below the maximum `evaluation_time` of records that remain trusted and are not covered. It may lower the effective value only when no trusted record above `new_value` remains.
-  - Corrections are ordered by `correction_seq` and are idempotent by `correction_id`; conflicting corrections fail closed.
+  - A correction MUST NOT lower the effective value below the maximum `evaluation_time` of records that remain trusted and are not covered. It may lower the effective value only when no trusted record above `new_value` remains. A second correction that invalidates additional records may therefore lower the value further.
+  - `clock_epoch_base` is the **latest applied correction value**, not a running maximum: corrections are ordered by `correction_seq`, and each applied correction replaces the base. This is what permits a valid later correction to lower the effective high-water after further invalidation.
+  - `correction_id` is content-derived from the canonical correction body excluding `correction_seq` (covered record IDs sorted, `new_value`, evidence digest, authority reference). The log assigns `correction_seq`. Retrying the same `correction_id` is idempotent; two different bodies under one ID are a conflict and fail closed.
   - Historical DecisionRecords keep their original `evaluation_time`, `clock_trusted` field and fingerprint. The overlay applies only to future evaluations; replay uses the original recorded values.
   - The overlay is recomputable from the committed log, so it is auditable and reproducible.
+  - Fixture: records at times 10:00 (trusted), 12:00 (trusted, faulty clock), 13:00 (trusted). Correction 1 covers 12:00 and sets base 10:30: effective = max(10:30, 13:00) = 13:00. Correction 2 covers 13:00 and sets base 10:45: effective = max(10:45, 10:00) = 10:45. The second correction validly lowers the value because all records above it are now invalidated.
 - Replay of a historical decision uses the recorded values and does not apply later corrections to past records.
 - Not provided: protection against the host administrator or a compromised gateway account, an external trusted time authority, or a global time reference. The uncertainty and forward-step configuration are local trust inputs and may be misconfigured (residual).
 
@@ -618,7 +621,7 @@ Rules:
 - [ ] The clock contract and `clock_correction` authority are documented and tested, including the correction that cannot lower a trusted high-water.
 - [ ] Declared provenance is distinguished from verified provenance; no adapter reports a pin it did not check.
 - [ ] The versioned conformance corpus in Section 12.1 exists in the repository and is executable without reference-gateway internals. **This is a ratification blocker until it exists.**
-- [ ] Clock health is derived from the previous observation (not the high-water), restart semantics are tested, and a correction overlay cannot resurrect or silently lower a trusted high-water.
+- [ ] Clock health is derived from the previous observation (not the high-water); `unverified_after_restart` yields `needs_review` with no policy override; Section 7.6 and Section 8.5 use the same `effective_high_water`; sequential corrections are tested, including a valid second correction that lowers the effective value after invalidating additional records.
 - [ ] Conflict policy is restricted to `needs_review`; rejection on conflict requires an explicit `no_conflict` rule.
 - [ ] Provenance records per-assertion basis, including adapter identity, and represents mixed verification states without a global flag.
 - [ ] Independent verifier scope agreed.
@@ -648,3 +651,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Rev 8 (auditor F-01–F-05): component digest definitions and fixture vector; temporal DENY fixed to `rejected`; native status mapping; review snapshot excluded from the semantic fingerprint; `evaluation_time` described as local policy time, not an independently trusted timestamp.
 - Rev 9 (PR review F-01–F-07): closed enums and validity constraints for conflict and freshness policy; normative temporal verdict-to-outcome table; clock contract with correction authority and limits; declared-versus-verified evidence provenance; audit-only review snapshot separation reaffirmed; versioned conformance corpus requirements.
 - Rev 10 (second-round review F-08–F-11): conflict policy restricted to `needs_review` (rejection on conflict requires an explicit `no_conflict` rule); clock health measured against the previous observation with restart semantics; clock-correction overlay defined; provenance schema made per-assertion consistent, including adapter identity.
+- Rev 11 (review F-12–F-13): restart clock status fixed to `UNKNOWN -> needs_review` with no policy override; Section 7.6 now uses the same `effective_high_water` as Section 8.5; `clock_epoch_base` is the latest applied correction value, with ordering, idempotency and a sequential-correction fixture.
