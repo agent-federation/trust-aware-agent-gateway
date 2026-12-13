@@ -795,10 +795,11 @@ journal_head_statement_authentication = {
 
   **Snapshot time binding.** The revocation snapshot and the journal-head statement must agree on time:
   - `revocation_snapshot_body.as_of == journal_head_statement_body.as_of` is required;
+  - `journal_head_statement_body.as_of <= journal_head_statement_body.issued_at` is required: a signed statement cannot attest a journal state at a future instant the source could not yet have observed. A planned cutoff is not a verified state;
   - `journal_head_statement_body.issued_at <= revocation_snapshot_body.issued_at`;
   - the head-statement signing key is evaluated at `journal_head_statement_body.issued_at` (validity and revocation), and current usability at `evaluation_time`;
   - freshness of the absence-of-revocation claim is measured from the shared `as_of`, never from a later re-issue by the snapshot publisher.
-  A correctly signed older head re-issued in a newer snapshot with a later `as_of` is rejected as `correction_unverifiable`.
+  A correctly signed older head re-issued in a newer snapshot with a later `as_of`, or a head statement with a future `as_of`, is rejected as `correction_unverifiable`.
 
   **Trust snapshot chain.** `previous_snapshot_digest` is required except for the genesis snapshot. Genesis is identified by a pinned `trust_snapshot_genesis_digest` in protected local configuration, established out-of-band at deployment by the relying domain's operator/maintainer; a snapshot with no predecessor is genesis only if its digest equals that pin. Changing the pin is a maintainer-authorized re-bootstrap recorded as a new ownership-domain decision, not an ordinary update.
 
@@ -880,6 +881,7 @@ journal_head_statement_authentication = {
 | 57 | Snapshot re-issues an old, correctly signed head with a later `as_of` than the head statement | `not_applied` / `correction_unverifiable` |
 | 58 | Snapshot has no predecessor but its digest is not the pinned genesis | `not_applied` / `correction_unverifiable` (`trust_snapshot_rollback`) |
 | 59 | Trust snapshot head is below the pinned genesis or the previously recorded head | `not_applied` / `correction_unverifiable` (`trust_snapshot_rollback`) |
+| 60 | Journal-head statement has `as_of` later than its `issued_at` (future cutoff) | `not_applied` / `correction_unverifiable` |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -1060,3 +1062,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38â
 - Rev 22 (review snapshot authenticity F-20): snapshot digest preimages and domain tags defined over bodies excluding their own digest and attestation; snapshot authority entries and Ed25519 attestations over exact PAE inputs defined; authenticated journal-head statement and completeness proof required before an absent revocation counts as evidence; four further fixtures added.
 - Rev 23 (review completeness proof F-21): revocation journal entry body and digest, genesis and head chaining defined; journal-head statement body, digest and PAE input defined; `revocation_source_authority` trust mapping added; completeness restricted to fully specified contiguous mode (Merkle range deferred as OQ-52); trust snapshot chain, rollback and equivocation rules added; eight further fixtures added.
 - Rev 24 (review F-22 and genesis bootstrap): snapshot `as_of` bound to the journal-head statement `as_of`, with head-statement issuance and key time rules and freshness measured from the shared as-of; trust-snapshot genesis is a pinned local digest with an explicit re-bootstrap procedure; three further fixtures added.
+- Rev 25 (review F-22 residual): journal-head statement `as_of` must not exceed its `issued_at`; a future cutoff is not a verified state; fixture 60 added.
