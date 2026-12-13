@@ -406,14 +406,15 @@ separate loading path**, never by a field inside the data.
 | Path | Loads | Verdict |
 |---|---|---|
 | **demo** (default) | the built-in registry, compiled from the reviewed demo fixtures | the existing `demo.strict` rules — `accepted` stays reachable |
-| **runtime** (`targetRegistryPath`) | externally supplied registry data | capped at `needs_review` while evidence is declared, not verified |
+| **runtime** (`targetRegistryPath`) | externally supplied registry data | capped at `needs_review` unless the evidence carries a verified detached signature |
 
 Which path ran decides the trust level; an entry cannot declare it. There is no
 `origin`/`trusted`/`evidenceReviewedIn` field and no caller-controlled
-promotion to reviewed content. A runtime registry must declare
-`attestation: "none"` — anything claiming a cryptographic attestation is refused
-until a verifier exists (#23), because an unchecked claim of authenticity is
-false proof of trust.
+promotion to reviewed content. A runtime entry may declare
+`attestation: "detached-signature"` and name its bundle; anything less than a
+signature that verifies against the pinned trust root **and** an authorized key
+**and** a matching target keeps the cap, because an unchecked claim of
+authenticity is false proof of trust.
 
 The ceiling is applied by the policy, not by an evaluator, so no adapter or
 profile can lift it: every required rule may match and the verdict still stays
@@ -432,8 +433,9 @@ is not a guarantee about contents. The reviewed demo evidence is therefore
 points at, verified against the bytes actually read before any proof runs. A
 modified demo fixture makes the demo path refuse to evaluate — an evaluation
 error, not `rejected`, because a replaced document is not a finding about the
-target. (Runtime entries may pin too; their authenticity is #23's problem, not a
-pin's.)
+target. (Runtime entries may pin too; a pin is about content integrity, and says
+nothing about who authored the content — that is what the signature below is
+for.)
 
 Runtime evidence may be attested by an **Ed25519 detached signature**
 (`attestation: "detached-signature"`, see [docs/SIGNED-EVIDENCE.md](docs/SIGNED-EVIDENCE.md)).
@@ -479,8 +481,9 @@ bytes it pins, not whatever currently sits at the reviewed path.
   built-in anchor.
 - Adding a real assessor is not just an id in a JSON file: an entry whose
   assessments are unsigned says `attestation: "none"`, and a signed one must
-  name its key. Verifying those signatures is #23 (signed evidence bundles) —
-  until then the registry records the claim, it does not prove it.
+  name its key. Signature verification exists (#23) and is used for **target
+  evidence**; assessor verdicts are not yet wired through it, so the registry
+  still records that claim rather than proving it.
 - `demo.strict` v0 configures no UIA `conflictPredicate`: contested status is
   unreachable by design. Introducing one requires a documented, domain-specific
   contradiction rule.
