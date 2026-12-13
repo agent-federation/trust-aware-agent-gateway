@@ -1,0 +1,22 @@
+{
+  "id": "record-digest-001",
+  "kind": "record-digest-vector",
+  "note": "Exercises the domain-separated canonical digest definition from RFC Sections 7.5.1 and 7.6.",
+  "tag": "tagw.decision-log-record.v1",
+  "body": {
+    "schema": "tagw.decision-log-record/1",
+    "seq": 0,
+    "prev_digest": "sha256:genesis",
+    "operation_id": "op-1",
+    "decision_fingerprint": "urn:hash:sha256:b1a2893db4d5b1520edd1b2f178ffb9105be37d0fc8bd03796c901428b373654",
+    "evaluation_event_id": "urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83",
+    "evaluation_time": "2026-12-12T22:00:00Z",
+    "outcome": "accepted",
+    "commit_status": "committed",
+    "recorded_at": "2026-12-12T22:00:02Z"
+  },
+  "expected": {
+    "canonical": "{\"commit_status\":\"committed\",\"decision_fingerprint\":\"urn:hash:sha256:b1a2893db4d5b1520edd1b2f178ffb9105be37d0fc8bd03796c901428b373654\",\"evaluation_event_id\":\"urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83\",\"evaluation_time\":\"2026-12-12T22:00:00Z\",\"operation_id\":\"op-1\",\"outcome\":\"accepted\",\"prev_digest\":\"sha256:genesis\",\"recorded_at\":\"2026-12-12T22:00:02Z\",\"schema\":\"tagw.decision-log-record/1\",\"seq\":0}",
+    "digest": "urn:hash:sha256:7af9743a07da6035a4b0241e3a08627958cf941554fc76e43a4c87533fb89451"
+  }
+}

@@ -1,0 +1,53 @@
+# tagw.conformance/1
+
+Versioned conformance corpus for the gateway v1 RFC
+(`../trust-aware-agent-gateway-evolution.md`).
+
+## Run
+
+```bash
+bun docs/rfcs/conformance/run.ts
+```
+
+Expected output: `PASS tagw.conformance/1: 37 checks across 5 vectors`.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `manifest.json` | corpus version and the list of vectors |
+| `run.ts` | standalone runner and the normative primitives (`JCS`, domain-separated SHA-256, DSSE PAE) |
+| `vectors/fingerprint-001.json` | the checkable fingerprint vector from RFC §7.5.1 |
+| `vectors/record-digest-001.json` | canonical serialization and digest of a decision-log record |
+| `vectors/temporal-001.json` | temporal verdict and outcome mapping cases |
+| `vectors/policy-001.json` | policy outcome cases, including duplicate and optional evidence |
+| `vectors/profile-validity-001.json` | valid profile plus mutations that must be rejected |
+
+## Independence rules
+
+- `run.ts` imports only Node built-ins. It must never import from `src/` or
+  `tests/` of the gateway; a verifier that does tests internal consistency, not
+  conformance.
+- Expected values are derived from the normative definitions, not copied from
+  the reference gateway's output.
+- A mismatch is a finding against the corpus, the RFC or the implementation;
+  it is not resolved by updating the expectation to whatever the gateway does.
+- The corpus is versioned with the contract: a normative behavior change
+  requires a corpus version change.
+
+## Coverage and limitations
+
+Covered: canonical primitives and digest vectors, fingerprint/event identity,
+temporal verdict-to-outcome mapping, policy outcome precedence, and profile
+validity constraints.
+
+Not yet covered: full `EvidenceRef` normalization fixtures, complete
+DecisionRecord serialization vectors, human-review correction/witness
+fixtures, and snapshot-authentication vectors. These are required before the
+corpus can be called complete; their absence is why the RFC still treats the
+corpus as pending independent execution.
+
+Building this corpus already exposed one inconsistency in the RFC's own
+fingerprint vector: the `policy_profile_digest` used for the expected
+`decision_fingerprint` was the policy artifact digest, not the profile digest.
+The RFC and the vector have been corrected.

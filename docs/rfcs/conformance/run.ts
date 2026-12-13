@@ -1,0 +1,297 @@
+// Standalone conformance runner for the gateway v1 RFC.
+//
+// It imports nothing from the gateway implementation (src/ or tests/): only
+// node built-ins. It implements the normative definitions from
+// docs/rfcs/trust-aware-agent-gateway-evolution.md and checks the vectors in
+// vectors/ against their recorded expected values.
+//
+// Run: bun docs/rfcs/conformance/run.ts
+
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+const ROOT = import.meta.dir;
+const MANIFEST = JSON.parse(readFileSync(path.join(ROOT, "manifest.json"), "utf8")) as {
+  version: string;
+  vectors: string[];
+};
+
+// ---------------------------------------------------------------- primitives
+
+function jcs(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isInteger(value)) throw new Error("v1 canonical form permits integers only");
+    return String(value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(jcs).join(",")}]`;
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${jcs(record[key])}`)
+      .join(",")}}`;
+  }
+  throw new Error(`unsupported canonical value: ${typeof value}`);
+}
+
+function sha256(bytes: string | Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function ds(tag: string): Buffer {
+  return Buffer.concat([Buffer.from(tag, "utf8"), Buffer.from([0])]);
+}
+
+function digest(tag: string, value: unknown): string {
+  return `urn:hash:sha256:${sha256(Buffer.concat([ds(tag), Buffer.from(jcs(value), "utf8")]))}`;
+}
+
+function pae(payloadType: string, payload: string): Buffer {
+  const type = Buffer.from(payloadType, "utf8");
+  const body = Buffer.from(payload, "utf8");
+  return Buffer.concat([
+    Buffer.from("DSSEv1 "),
+    Buffer.from(String(type.length)),
+    Buffer.from(" "),
+    type,
+    Buffer.from(" "),
+    Buffer.from(String(body.length)),
+    Buffer.from(" "),
+    body,
+  ]);
+}
+
+// ------------------------------------------------------------ fingerprint
+
+interface FingerprintInput {
+  request: Record<string, unknown>;
+  evidence_digests: string[];
+  manifest_entries: { kind: string; id: string; digest: string }[];
+  temporal: Record<string, unknown>;
+  trust_policy_digest: string;
+  policy_profile_digest: string;
+  outcome: string;
+  rule_outcomes: { rule: string; status: string; basis: string; reason_code: string }[];
+  event: { event_time: string; evaluator_instance_id: string; nonce: string };
+}
+
+function fingerprintValues(input: FingerprintInput) {
+  const request_digest = digest("tagw.request.v1", input.request);
+  const manifest_entries = [...input.manifest_entries].sort((a, b) =>
+    a.kind === b.kind ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.kind < b.kind ? -1 : 1,
+  );
+  const inputs_manifest_digest = digest("tagw.inputs-manifest.v1", manifest_entries);
+  const temporal_inputs_digest = digest("tagw.temporal-inputs.v1", input.temporal);
+  const rule_outcome_digests = [...input.rule_outcomes]
+    .sort((a, b) => (a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : 0))
+    .map((rule) => digest("tagw.rule-outcome.v1", rule));
+  const evidence_digests = [...input.evidence_digests].sort();
+  const decision_fingerprint = digest("tagw.decision-fingerprint.v1", {
+    schema: "tagw.decision-fingerprint/1",
+    request_digest,
+    evidence_digests,
+    inputs_manifest_digest,
+    trust_policy_digest: input.trust_policy_digest,
+    temporal_inputs_digest,
+    policy_profile_digest: input.policy_profile_digest,
+    outcome: input.outcome,
+    rule_outcome_digests,
+  });
+  const evaluation_event_id = digest("tagw.evaluation-event.v1", {
+    decision_fingerprint,
+    event_time: input.event.event_time,
+    evaluator_instance_id: input.event.evaluator_instance_id,
+    nonce: input.event.nonce,
+  });
+  return {
+    request_digest,
+    inputs_manifest_digest,
+    temporal_inputs_digest,
+    rule_outcome_digests,
+    decision_fingerprint,
+    evaluation_event_id,
+  };
+}
+
+// ----------------------------------------------------------------- temporal
+
+interface TemporalCase {
+  id: string;
+  t_lo: number;
+  t_hi: number;
+  u_claim?: number;
+  not_before?: number;
+  not_after?: number;
+  observed_at?: number;
+  max_age?: number;
+  revocation?: "effective_before" | "effective_after" | "unavailable" | "stale";
+  expected: { verdict: "ALLOW" | "DENY" | "UNKNOWN"; outcome: string };
+}
+
+function temporalVerdict(c: TemporalCase): { verdict: "ALLOW" | "DENY" | "UNKNOWN"; outcome: string } {
+  let verdict: "ALLOW" | "DENY" | "UNKNOWN" = "ALLOW";
+  const raise = (next: "DENY" | "UNKNOWN") => {
+    if (next === "DENY") verdict = "DENY";
+    else if (verdict !== "DENY") verdict = "UNKNOWN";
+  };
+  const u = c.u_claim ?? 0;
+  if (c.not_before !== undefined) {
+    if (c.t_lo >= c.not_before + u) {
+      // holds
+    } else if (c.t_hi + u < c.not_before) raise("DENY");
+    else raise("UNKNOWN");
+  }
+  if (c.not_after !== undefined) {
+    if (c.t_hi + u < c.not_after) {
+      // holds
+    } else if (c.t_lo >= c.not_after) raise("DENY");
+    else raise("UNKNOWN");
+  }
+  if (c.observed_at !== undefined && c.max_age !== undefined) {
+    if (c.t_hi - (c.observed_at - u) <= c.max_age) {
+      // holds
+    } else if (c.t_lo - (c.observed_at + u) > c.max_age) raise("DENY");
+    else raise("UNKNOWN");
+  }
+  if (c.revocation === "effective_before") raise("DENY");
+  if (c.revocation === "unavailable" || c.revocation === "stale") raise("UNKNOWN");
+  const outcome = verdict === "DENY" ? "rejected" : verdict === "UNKNOWN" ? "needs_review" : "continue";
+  return { verdict, outcome };
+}
+
+// ------------------------------------------------------------------- policy
+
+const REQUIRED = ["contract", "identity", "provenance"] as const;
+
+function policyOutcome(checks: { check: string; status: string }[]): string {
+  const first = new Map<string, string>();
+  const duplicates: string[] = [];
+  for (const check of checks) {
+    if (!(REQUIRED as readonly string[]).includes(check.check)) continue;
+    if (first.has(check.check)) duplicates.push(check.status);
+    else first.set(check.check, check.status);
+  }
+  let violated = false;
+  let unknown = false;
+  for (const rule of REQUIRED) {
+    const status = first.get(rule);
+    if (status === undefined) unknown = true;
+    else if (status === "failed") violated = true;
+    else if (status !== "ok") unknown = true;
+  }
+  for (const status of duplicates) {
+    if (status === "failed") violated = true;
+    else if (status !== "ok") unknown = true;
+  }
+  return violated ? "rejected" : unknown ? "needs_review" : "accepted";
+}
+
+// ---------------------------------------------------------- profile validity
+
+function validateProfile(profile: Record<string, any>): string[] {
+  const errors: string[] = [];
+  const expectedPrecedence = JSON.stringify(["rejected", "needs_review", "accepted"]);
+  if (JSON.stringify(profile.decision?.precedence) !== expectedPrecedence) errors.push("precedence");
+  if (profile.decision?.unknown !== "needs_review") errors.push("unknown");
+  if (JSON.stringify(profile.decision?.outcomes) !== JSON.stringify(["accepted", "rejected", "needs_review"]))
+    errors.push("outcomes");
+  for (const [index, rule] of (profile.rules ?? []).entries()) {
+    if (rule.requirement !== "required") continue;
+    if (rule.on_failed !== "rejected") errors.push(`on_failed:${index}`);
+    if (rule.on_missing !== "needs_review") errors.push(`on_missing:${index}`);
+  }
+  if (profile.conflict?.default !== "needs_review") errors.push("conflict");
+  for (const [kind, policy] of Object.entries(profile.freshness?.per_evidence_type ?? {})) {
+    for (const field of ["on_missing", "on_stale", "on_unavailable"]) {
+      if ((policy as Record<string, unknown>)[field] !== "needs_review")
+        errors.push(`freshness:${kind}:${field}`);
+    }
+  }
+  return errors;
+}
+
+function applyMutation(target: Record<string, any>, mutation: string): Record<string, any> {
+  const clone = JSON.parse(JSON.stringify(target)) as Record<string, any>;
+  if (mutation === "none") return clone;
+  const [rawPath, rawValue] = mutation.split("=");
+  const segments = rawPath.split(".");
+  let cursor: any = clone;
+  for (const segment of segments.slice(0, -1)) cursor = cursor[segment];
+  let value: unknown;
+  try {
+    value = JSON.parse(rawValue);
+  } catch {
+    value = rawValue;
+  }
+  cursor[segments[segments.length - 1]] = value;
+  return clone;
+}
+
+// -------------------------------------------------------------------- runner
+
+const failures: string[] = [];
+let checks = 0;
+
+function expect(label: string, actual: unknown, expected: unknown): void {
+  checks += 1;
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    failures.push(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+}
+
+for (const relative of MANIFEST.vectors) {
+  const vector = JSON.parse(readFileSync(path.join(ROOT, relative), "utf8")) as any;
+  switch (vector.kind) {
+    case "fingerprint-vector": {
+      const actual = fingerprintValues(vector.input);
+      for (const [key, value] of Object.entries(vector.expected ?? {})) {
+        expect(`${vector.id}.${key}`, (actual as any)[key], value);
+      }
+      break;
+    }
+    case "record-digest-vector": {
+      const canonical = jcs(vector.body);
+      expect(`${vector.id}.canonical`, canonical, vector.expected?.canonical);
+      expect(
+        `${vector.id}.digest`,
+        `urn:hash:sha256:${sha256(Buffer.concat([ds(vector.tag), Buffer.from(canonical, "utf8")]))}`,
+        vector.expected?.digest,
+      );
+      break;
+    }
+    case "temporal-cases": {
+      for (const c of vector.cases as TemporalCase[]) {
+        expect(`${vector.id}.${c.id}`, temporalVerdict(c), c.expected);
+      }
+      break;
+    }
+    case "policy-cases": {
+      for (const c of vector.cases) {
+        expect(`${vector.id}.${c.id}`, policyOutcome(c.checks), c.expected);
+      }
+      break;
+    }
+    case "profile-validity-cases": {
+      for (const c of vector.cases) {
+        const profile = applyMutation(vector.base, c.mutation);
+        const errors = validateProfile(profile);
+        expect(`${vector.id}.${c.id}`, { valid: errors.length === 0 }, c.expected);
+      }
+      break;
+    }
+    default:
+      failures.push(`${vector.id}: unknown kind ${String(vector.kind)}`);
+  }
+}
+
+if (failures.length > 0) {
+  console.error(`FAIL ${MANIFEST.version}: ${failures.length} of ${checks} checks failed`);
+  for (const failure of failures) console.error(`  - ${failure}`);
+  process.exitCode = 1;
+} else {
+  console.log(`PASS ${MANIFEST.version}: ${checks} checks across ${MANIFEST.vectors.length} vectors`);
+}

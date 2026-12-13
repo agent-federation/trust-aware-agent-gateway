@@ -339,7 +339,7 @@ rule_outcome_digest(rule) = digest("tagw.rule-outcome.v1",
                            "availability": "available" }]
   },
   "trust_policy_digest": "urn:hash:sha256:770ce2a0fba9c36e056cbe3e2d9eca09520b4345c3690a8a8a2b68199d45e478",
-  "policy_profile_digest": "urn:hash:sha256:af08a1c640d06273855d5effed69325f201e944f8be52a8f8a41db2f194c5fa8",
+  "policy_profile_digest": "urn:hash:sha256:063dcca0ed263fd8bfbf38affb5a676577e0537567ff23d2757a4904c9ae84c0",
   "outcome": "accepted",
   "rule_outcomes": [
     { "rule": "contract", "status": "ok", "basis": "upstream_proof", "reason_code": "CB_BUILD_OK" },
@@ -572,7 +572,17 @@ evidence_digest = "urn:hash:sha256:" +
 | `evidence_to_adapter` | binding | `binding-attestation`, `independent-verifier-report` | `binding-attestation`, `verifier-report` |
 
   `status: "verified"` requires the method and basis type to match that row. `artifact-digest-match` can never set `origin_authentication = verified`. A second assertion for the same property is a conflict and fails closed.
-- **Adapter production attester.** `evidence_to_adapter = verified` requires all of: `artifact_identity` verified for the adapter, a verified production binding, and `origin_authentication` verified for the attester. The attester is authenticated by a local trust entry `{attester_id, adapter_ids[], adapter_revisions[], key_id, trust_config_digest, not_before, not_after, authorized_evidence_types[]}`; it is authorized to attest production only for those adapters, revisions and evidence types. An unsigned `binding-attestation` can never produce `verified` (it is at best `declared`). If the artifact is verified but the attester is not, the binding is `unavailable` or `declared` and cannot cover a healthy trusted record.
+- **Adapter production attester.** `evidence_to_adapter = verified` requires all of: `artifact_identity` verified for the adapter, a verified production binding, and `origin_authentication` verified for the attester. The attester is authorized by a local `adapter_attester_authority` entry:
+
+```text
+adapter_attester_authority = {
+  attester_id, domain, key_id, public_key, algorithm,
+  adapter_ids[], adapter_revisions[], authorized_evidence_types[],
+  not_before, not_after, revocation_refs[]
+}
+```
+
+  Verification is exact: recompute `binding_attestation_digest`; recompute the PAE input and verify the Ed25519 signature under the resolved key; require `attester_id`/`attester_domain` to match the authority entry; require the attested adapter id, revision and evidence type to be authorized; evaluate the key at `issued_at` (historical validity) and at `evaluation_time` (current usability). An unsigned `binding-attestation` can never produce `verified` (it is at best `declared`). If the artifact is verified but the attester is not authorized or its key status is unknown, the binding is `unavailable` or `declared`, the reason is `correction_unverifiable`, and it cannot cover a healthy trusted record. This contract is separate from the verifier-report DSSE PAE contract: different payload type, different preimage, different authority.
 - **Basis objects** are content-addressed; `basis_digest = "urn:hash:sha256:" + H(DS("tagw.auth-basis.v1") || JCS(basis_body))`:
 
 ```text
@@ -588,9 +598,26 @@ tagw.auth-basis/signature = {
   signature, trust_config_digest, signed_at
 }
 tagw.auth-basis/binding-attestation = {
-  schema, evidence_digest, subject_kind, subject_id, subject_revision,
+  binding_attestation_body,
+  binding_attestation_digest,
+  attestation_signature
+}
+binding_attestation_body = {
+  schema: "tagw.auth-basis/binding-attestation/1",
+  evidence_digest, subject_kind, subject_id, subject_revision,
   subject_artifact_digest, bound_native_ids: [sorted],
-  protocol_version, attester_domain, attestation_signature?
+  protocol_version, attester_id, attester_domain,
+  issued_at, nonce
+}
+binding_attestation_digest =
+  H(DS("tagw.binding-attestation.v1") ||
+    JCS(binding_attestation_body))
+attestation_signature = {
+  key_id, algorithm: "Ed25519",
+  signed_payload_type: "application/vnd.tagw.binding-attestation.v1+json",
+  signature
+  // Ed25519 over PAE(payload_type,
+  //                  JCS(binding_attestation_body))
 }
 tagw.auth-basis/verifier-report = {
   schema, verifier_id, verifier_version, implementation_digest,
@@ -858,7 +885,7 @@ journal_head_statement_authentication = {
 | 34 | Key authorized for a different implementation digest | `not_applied` / `report_authentication_invalid` |
 | 35 | Key historically valid, now revoked | `not_applied` / `report_authentication_invalid`; `key_verdict.historical = valid`, `current = revoked` |
 | 36 | Caller supplies a verification time different from the recorded `evaluation_time` | `not_applied` / `correction_unverifiable`; replay must use the recorded `evaluation_time` |
-| 37 | `signature` basis reused after the trust configuration changed, so the basis scope no longer matches | `not_applied` / `basis_scope_mismatch` |
+| 37 | `signature` basis reused after the trust configuration changed, but the key is still authorized | Reuse permitted after revalidation; correction may apply |
 | 38 | Signature over `signed_digest` bytes instead of the defined PAE input | `not_applied` / `report_authentication_invalid` |
 | 39 | Basis scope matches, but the current trust entry no longer authorizes the key (revoked or absent) | `not_applied` / `report_authentication_invalid` |
 | 40 | Current authorization status of the key cannot be established | `not_applied` / `correction_unverifiable` |
@@ -882,6 +909,10 @@ journal_head_statement_authentication = {
 | 58 | Snapshot has no predecessor but its digest is not the pinned genesis | `not_applied` / `correction_unverifiable` (`trust_snapshot_rollback`) |
 | 59 | Trust snapshot head is below the pinned genesis or the previously recorded head | `not_applied` / `correction_unverifiable` (`trust_snapshot_rollback`) |
 | 60 | Journal-head statement has `as_of` later than its `issued_at` (future cutoff) | `not_applied` / `correction_unverifiable` |
+| 61 | Binding attestation signed, but the adapter id/revision is not in the attester authority entry | `not_applied` / `correction_unverifiable` |
+| 62 | Attester key was expired or not yet valid at the attestation `issued_at` | `not_applied` / `correction_unverifiable` |
+| 63 | Binding attestation signature computed over raw JCS body instead of the defined PAE input | `not_applied` / `correction_unverifiable` |
+| 64 | Attester key is currently revoked, though valid at `issued_at` | `not_applied` / `correction_unverifiable` |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -986,7 +1017,7 @@ Rules:
 - The corpus is versioned with the contract; a change to normative behavior requires a corpus version change.
 - The independent verifier MUST NOT import private helpers or internal modules of the reference gateway. If it does, it tests internal consistency, not conformance.
 - Expected values are generated from the normative definitions, not from the reference implementation's output alone; a mismatch is a finding against one of them.
-- The corpus lives in the repository (`docs/rfcs/conformance/` or `fixtures/conformance/`) before the RFC is declared ratifiable.
+- The corpus lives at `docs/rfcs/conformance/` (manifest + standalone runner + vectors). It must be executed by an independent implementation before the RFC is declared ratifiable.
 
 ## 13. Open questions
 
@@ -1009,7 +1040,7 @@ Rules:
 - [ ] The temporal verdict-to-outcome mapping in Section 8.2 is implemented for every listed case.
 - [ ] The clock contract and `clock_correction` authority are documented and tested, including the correction that cannot lower a trusted high-water.
 - [ ] Declared provenance is distinguished from verified provenance; no adapter reports a pin it did not check.
-- [ ] The versioned conformance corpus in Section 12.1 exists in the repository and is executable without reference-gateway internals. **This is a ratification blocker until it exists.**
+- [ ] The versioned conformance corpus in Section 12.1 exists in the repository (`docs/rfcs/conformance/`) and has been executed by an independent implementation without reference-gateway internals. **This is a ratification blocker until independent execution is recorded.**
 - [ ] Clock health is derived from the previous observation (not the high-water); `unverified_after_restart` yields `needs_review` with no policy override; Section 7.6 and Section 8.5 use the same `effective_high_water`; sequential corrections are tested, including a valid second correction that lowers the effective value after invalidating additional records.
 - [ ] A clock correction can cover a record only with verifiable defect evidence bound to that record; authority alone is insufficient; negative fixtures (healthy record, unrelated evidence, missing evidence, duplicate coverage) are tested; `correction_id` uses the complete canonical preimage excluding `correction_seq` and `created_at`.
 - [ ] Correction evidence has a normative trust and dependency model: witness trust is evaluated against the overlay as of `s - 1`, evidence dependencies are acyclic, evidence provenance is declared-versus-verified, and a fixture shows a witness invalidated by an earlier correction being rejected.
@@ -1063,3 +1094,5 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38โ
 - Rev 23 (review completeness proof F-21): revocation journal entry body and digest, genesis and head chaining defined; journal-head statement body, digest and PAE input defined; `revocation_source_authority` trust mapping added; completeness restricted to fully specified contiguous mode (Merkle range deferred as OQ-52); trust snapshot chain, rollback and equivocation rules added; eight further fixtures added.
 - Rev 24 (review F-22 and genesis bootstrap): snapshot `as_of` bound to the journal-head statement `as_of`, with head-statement issuance and key time rules and freshness measured from the shared as-of; trust-snapshot genesis is a pinned local digest with an explicit re-bootstrap procedure; three further fixtures added.
 - Rev 25 (review F-22 residual): journal-head statement `as_of` must not exceed its `issued_at`; a future cutoff is not a verified state; fixture 60 added.
+- Rev 26 (final closure review): `binding-attestation` has an exact canonical body, digest, PAE signature input, `adapter_attester_authority` resolution and time checks; `signature` basis scope is explicitly `signed_digest` only, with trust configuration revalidated per use (fixture 37 reconciled); four further fixtures added.
+- Rev 27 (conformance corpus): `tagw.conformance/1` committed under `docs/rfcs/conformance/` with a standalone runner (Node built-ins only; 37 checks over 5 vectors) covering fingerprint/event identity, canonical record digest, temporal mapping, policy precedence and profile validity. The corpus exposed and corrected an inconsistency in the RFC's ยง7.5.1 vector: the expected fingerprint had been computed with the policy artifact digest in place of the policy profile digest. Independent execution is still required before F-07 can be closed.
