@@ -9,6 +9,7 @@
       content="Verifiable, explainable agent-to-agent delegation decisions: accepted, rejected, or needs_review, with source-labelled evidence and a hash-chained audit trail."
     />
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   </head>
   <body>
     <a class="skip" href="#result">Skip to the result</a>
@@ -73,7 +74,7 @@
       </section>
 
       <section id="result" class="result" aria-labelledby="result-title" hidden>
-        <div class="verdict" id="verdict" data-decision="">
+        <div class="verdict" id="verdict" data-decision="" role="status" aria-live="polite" aria-label="Decision">
           <div class="verdict-main">
             <p class="verdict-label">Decision</p>
             <p class="verdict-word" id="verdict-word">—</p>
@@ -135,6 +136,16 @@
             <ul id="resolution-errors" class="reasons"></ul>
           </article>
 
+          <article class="card" id="conformance-card" hidden>
+            <h3>Conformance (downstream, not evidence)</h3>
+            <p class="card-hint">
+              CB-only context: it cannot produce <code>accepted</code> and does not enter the audit decision.
+            </p>
+            <p id="conformance-outcome" class="muted"></p>
+            <ul id="conformance-diffs" class="reasons"></ul>
+            <ul id="conformance-limitations" class="reasons"></ul>
+          </article>
+
           <article class="card card-wide">
             <h3>Reproducibility</h3>
             <p class="card-hint">
@@ -149,6 +160,11 @@
             </p>
             <p class="trust-note" id="trust-note"></p>
           </article>
+
+          <details class="card card-wide raw-json">
+            <summary>Raw decision JSON (for agents / debugging)</summary>
+            <pre id="raw-json" class="raw-pre"></pre>
+          </details>
         </div>
       </section>
 
@@ -219,6 +235,11 @@
     </main>
 
     <footer class="wrap foot">
+      <p class="legend">
+        <span class="kv-key">Status vocabulary</span>:
+        <code>ok</code> · <code>failed</code> · <code>insufficient</code> · <code>unavailable</code> ·
+        <code>error</code> · <code>not_requested</code> · <code>unknown</code>
+      </p>
       <p>
         Source:
         <a href="https://github.com/agent-federation/trust-aware-agent-gateway">trust-aware-agent-gateway</a>

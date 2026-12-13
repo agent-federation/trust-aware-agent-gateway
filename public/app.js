@@ -211,6 +211,7 @@ function renderDecision(decision, scenario) {
   const verdict = $("verdict");
   verdict.dataset.decision = decision.decision;
   $("verdict-word").textContent = DECISION_TEXT[decision.decision]?.word ?? decision.decision;
+  verdict.setAttribute("aria-label", `Decision: ${DECISION_TEXT[decision.decision]?.word ?? decision.decision}`);
   $("verdict-expected").textContent = scenario
     ? `Scenario: ${scenario.title}`
     : "Custom request";
@@ -236,12 +237,46 @@ function renderDecision(decision, scenario) {
   renderRules(decision.policy);
   renderList($("limitations"), decision.limitations, "No limitations recorded for this decision.");
   renderList($("resolution-errors"), decision.resolutionErrors, "None: every reference resolved.");
+
+  const confCard = $("conformance-card");
+  if (confCard) {
+    const c = decision.conformance;
+    if (c) {
+      confCard.hidden = false;
+      const out = $("conformance-outcome");
+      if (out) {
+        out.textContent = c.outcome === "compared"
+          ? `compared — conformant: ${String(c.conformant)}`
+          : `inconclusive — ${c.reason}`;
+      }
+      const diffNode = $("conformance-diffs");
+      if (diffNode) {
+        clear(diffNode);
+        const diffs = c.diffs ?? [];
+        if (diffs.length === 0) {
+          diffNode.append(el("li", null, "No deltas."));
+        } else {
+          for (const d of diffs) {
+            diffNode.append(el("li", null, `${d.kind ?? d.rule ?? JSON.stringify(d)}`));
+          }
+        }
+      }
+      renderList($("conformance-limitations"), c.limitations ?? [], "No limitations.");
+    } else {
+      confCard.hidden = true;
+    }
+  }
   renderReproducibility(decision);
+  const raw = $("raw-json");
+  if (raw) raw.textContent = JSON.stringify(decision, null, 2);
 
   result.classList.remove("flash");
   void result.offsetWidth;
   result.classList.add("flash");
   result.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (decision.decisionId) {
+    try { history.replaceState(null, "", `#decision=${encodeURIComponent(decision.decisionId)}`); } catch { /* ignore */ }
+  }
 }
 
 function setStatus(text, kind) {
@@ -470,6 +505,24 @@ async function main() {
   showPlaceholder();
   $("refresh-audit").addEventListener("click", () => void loadAudit());
   $("copy-decision").addEventListener("click", () => void copyDecisionId());
+
+  document.addEventListener("keydown", (event) => {
+    const target = event.target;
+    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+      return;
+    }
+    if (event.key === "1" || event.key === "2" || event.key === "3") {
+      const buttons = $("scenario-buttons").querySelectorAll("button");
+      const idx = Number(event.key) - 1;
+      if (buttons[idx]) { buttons[idx].click(); event.preventDefault(); }
+    } else if (event.key === "/") {
+      const input = $("live-query");
+      if (input) { input.focus(); event.preventDefault(); }
+    } else if (event.key === "Escape") {
+      const details = document.querySelector(".raw-json");
+      if (details && details.open) { details.open = false; }
+    }
+  });
   $("live-run").addEventListener("click", () => void loadLiveCandidates());
   $("live-query").addEventListener("keydown", (event) => {
     if (event.key === "Enter") void loadLiveCandidates();

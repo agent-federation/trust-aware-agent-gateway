@@ -1214,6 +1214,18 @@ export function createHandler(
           },
         });
       }
+      if (route === "/favicon.svg") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        return new Response(Bun.file(path.join(PUBLIC_DIR, "favicon.svg")), {
+          headers: {
+            "content-type": "image/svg+xml",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
       if (route === "/api/scenarios") {
         if (method !== "GET") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
