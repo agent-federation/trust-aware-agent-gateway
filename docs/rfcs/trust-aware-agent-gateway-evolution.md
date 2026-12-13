@@ -567,11 +567,12 @@ evidence_digest = "urn:hash:sha256:" +
 |---|---|---|---|
 | `artifact_integrity` | source, adapter | `artifact-digest-match` | `artifact-basis` |
 | `artifact_identity` | source, adapter | `pin-revision-match` | `pin-entry` |
-| `origin_authentication` | source | `local-signature`, `independent-verifier-report` | `signature`, `verifier-report` |
+| `origin_authentication` | source, adapter | `local-signature`, `independent-verifier-report` | `signature`, `verifier-report` |
 | `evidence_to_source` | binding | `binding-attestation`, `independent-verifier-report` | `binding-attestation`, `verifier-report` |
 | `evidence_to_adapter` | binding | `binding-attestation`, `independent-verifier-report` | `binding-attestation`, `verifier-report` |
 
   `status: "verified"` requires the method and basis type to match that row. `artifact-digest-match` can never set `origin_authentication = verified`. A second assertion for the same property is a conflict and fails closed.
+- **Adapter production attester.** `evidence_to_adapter = verified` requires all of: `artifact_identity` verified for the adapter, a verified production binding, and `origin_authentication` verified for the attester. The attester is authenticated by a local trust entry `{attester_id, adapter_ids[], adapter_revisions[], key_id, trust_config_digest, not_before, not_after, authorized_evidence_types[]}`; it is authorized to attest production only for those adapters, revisions and evidence types. An unsigned `binding-attestation` can never produce `verified` (it is at best `declared`). If the artifact is verified but the attester is not, the binding is `unavailable` or `declared` and cannot cover a healthy trusted record.
 - **Basis objects** are content-addressed; `basis_digest = "urn:hash:sha256:" + H(DS("tagw.auth-basis.v1") || JCS(basis_body))`:
 
 ```text
@@ -595,17 +596,63 @@ tagw.auth-basis/verifier-report = {
   schema, verifier_id, verifier_version, implementation_digest,
   input_evidence_digests: [sorted], claims_checked: [sorted],
   source_binding_result, adapter_binding_result, result,
-  correction_id, nonce, issued_at, report_authentication
+  correction_basis_digest, nonce, issued_at, report_authentication
 }
 ```
 
-  Resolution rules: the basis must be committed **before** the correction (`basis_seq < correction.seq`); it must bind the exact property, subject, evidence digest and correction id where applicable; a basis reused for a different assertion is rejected; a missing, malformed, substituted or unresolved basis makes the assertion `unavailable`. A verifier report cannot be the basis for its own authentication: `report_authentication` must use `local-signature` or `pin-revision-match` against the verifier implementation, and the report must bind exact input digests, the claim, `correction_id` and `nonce` so it cannot be replayed for another evidence object or correction.
+  Basis classes and reuse:
+
+| Basis type | Class | Reusable for |
+|---|---|---|
+| `artifact-basis` | `reusable_configuration` | any assertion on the same artifact digest |
+| `pin-entry` | `reusable_configuration` | any assertion on the same subject id and revision |
+| `signature` | `reusable_configuration` | any assertion over the same `signed_digest` |
+| `binding-attestation` | `evidence_specific` | only the evidence digest it binds |
+| `verifier-report` | `correction_specific` | only the correction basis digest and input set it binds |
+
+  A basis is reusable only when the full assertion tuple `(property, subject, evidence_digest, basis_scope)` matches. A correction-specific basis used in another correction is rejected as `basis_scope_mismatch`. Replaying the same correction is idempotent. The basis must be committed before the correction (`basis_seq < correction.seq`).
+
+  **Acyclic construction (normative order).**
+
+```text
+1. correction_basis_body = {
+     schema: "tagw.clock-correction-basis/1",
+     covered_records: [ { record_id, record_digest, defect_code }
+                        sorted by record_id ],
+     new_value, old_high_water, reason_code, reason_text_digest,
+     clock_authority, authorization_digest
+   }
+   correction_basis_digest =
+     H(DS("tagw.clock-correction-basis.v1") || JCS(correction_basis_body))
+
+2. Evidence objects are produced and verified. A verifier report MUST
+   reference correction_basis_digest (never correction_id) and MUST bind
+   input_evidence_digests (sorted, excluding itself) and nonce.
+
+3. evidence_digest values are computed.
+
+4. correction_body = {
+     schema: "tagw.clock-correction/1",
+     covered_records: [ { record_id, record_digest, defect_code,
+                          evidence_digests } ],
+     new_value, old_high_water, reason_code, reason_text_digest,
+     clock_authority, authorization_digest
+   }
+   correction_id =
+     H(DS("tagw.clock-correction.v1") || JCS(correction_body))
+
+5. The correction is committed.
+```
+
+  Forbidden references: no evidence object may contain `correction_id`, its own `evidence_digest`, or any value derived from the full correction body. The report's `input_evidence_digests` must equal the correction's evidence set minus the report itself; otherwise `correction_unverifiable`.
+
+  Verifier-report self-authentication: `report_authentication` must use `local-signature` or `pin-revision-match` against the verifier implementation; it can never use `independent-verifier-report`.
 - **Binding protocol.** `binding_claim(property, evidence, subject) = {schema, property, evidence_digest, subject_kind, subject_id, subject_revision, subject_artifact_digest, bound_native_ids: [sorted], protocol_version}`; `binding_digest = H(DS("tagw.binding-claim.v1") || JCS(binding_claim))`. Verification recomputes it from the evidence and the subject record and requires equality with the attested digest.
   - `evidence_to_source`: every `bound_native_id` must match a native identifier declared by the source record, and the evidence payload digest must match the source artifact's recorded content digest. The binding is `verified` only if the attestation is authenticated; otherwise it is at best `declared`.
   - `evidence_to_adapter`: the adapter artifact digest must equal the attested one, and the adapter must attest that it produced `evidence_digest`. A digest of adapter code proves identity of code, not that this code produced this observation; without a production attestation the binding is `declared`.
   - A binding that cannot be established is `unavailable` and cannot support covering a healthy trusted record.
 - **Fail-closed rules.** Missing fields, unsupported method, method/basis mismatch, failed authentication, or unresolved binding ⇒ the correction is **not applied** and `correction_unverifiable` is reported; the high-water is unchanged. Declared-only provenance is never promoted. A deployment policy cannot override failed or unavailable mandatory verification.
-- **Disposition and reason are separate.** `correction_disposition = applied | not_applied`; `reason_code` is one of `correction_invalid` (authentic available evidence that does not establish the defect predicate, or an overlay constraint failure), `correction_unverifiable` (evidence missing, unauthenticated, mismatched or unresolved), `duplicate_coverage`, `witness_not_trusted`, `witness_order_invalid`, `witness_not_available_at_correction`, `circular_evidence`. Only `applied` changes the overlay.
+- **Disposition and reason are separate.** `correction_disposition = applied | not_applied`; `reason_code` is one of `correction_invalid` (authentic available evidence that does not establish the defect predicate, or an overlay constraint failure), `correction_unverifiable` (evidence missing, unauthenticated, mismatched or unresolved), `duplicate_coverage`, `basis_scope_mismatch`, `witness_not_trusted`, `witness_order_invalid`, `witness_not_available_at_correction`, `circular_evidence`. Only `applied` changes the overlay.
 - **Bounded exception.** Declared-only authentication is permitted only for corrections covering records already carrying `clock_trusted: false`, is recorded explicitly in the DecisionRecord, and MUST NOT be used to invalidate a `clock_trusted: true` record with a healthy basis.
 - **Independent verifier duties.** Without gateway-private helpers, it verifies each property assertion separately, recomputes both binding claims, checks method/basis compatibility, validates basis resolution and ordering, checks the verifier report's own authentication and anti-replay binding, and establishes claim validity separately from authentication and integrity.
 - **Negative fixtures.**
@@ -624,6 +671,14 @@ tagw.auth-basis/verifier-report = {
 | 10 | `pin-revision-match` with `signature` basis | `not_applied` / `correction_unverifiable` |
 | 11 | Basis committed after the correction | `not_applied` / `correction_unverifiable` |
 | 12 | Verifier report authenticated by its own report method | `not_applied` / `circular_evidence` |
+| 13 | Report references `correction_basis_digest`; evidence set matches; acyclic | `applied` |
+| 14 | Report references `correction_id` | `not_applied` / `circular_evidence` |
+| 15 | Report input set differs from the correction's evidence set minus the report | `not_applied` / `correction_unverifiable` |
+| 16 | Unsigned `binding-attestation` used to claim `evidence_to_adapter = verified` | `not_applied` / `correction_unverifiable` (binding at best declared) |
+| 17 | Adapter artifact verified, attester `declared`, covered record healthy trusted | `not_applied` / `correction_unverifiable` |
+| 18 | Attester key expired, revoked or not authorized for this adapter/revision | `not_applied` / `correction_unverifiable` |
+| 19 | Same reusable `pin-entry` basis used by two corrections for the same subject/property | Both may apply; reuse is permitted |
+| 20 | `verifier-report` basis from correction C1 reused in correction C2 | `not_applied` / `basis_scope_mismatch` |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -757,8 +812,8 @@ Rules:
 - [ ] Correction evidence has a normative trust and dependency model: witness trust is evaluated against the overlay as of `s - 1`, evidence dependencies are acyclic, evidence provenance is declared-versus-verified, and a fixture shows a witness invalidated by an earlier correction being rejected.
 - [ ] Witness sequence positions are strictly `r.seq < w.seq < correction.seq`, with fixtures for future, earlier and equal/ambiguous positions.
 - [ ] Correction evidence provenance distinguishes integrity, source authenticity and claim validity; fail-closed rules and the bounded declared-only exception are tested.
-- [ ] Source and adapter authentication are independently represented, every `verified` state has a mandatory verifiable basis, supported methods are a closed normative set, evidence-to-source and evidence-to-adapter bindings are explicit, and the eight negative fixtures are present.
-- [ ] Each provenance property (`artifact_integrity`, `artifact_identity`, `origin_authentication`, `evidence_to_source`, `evidence_to_adapter`) has its own assertion; method/basis compatibility is enforced; all typed basis schemas and both binding-claim preimages are defined; verifier reports are authenticated without self-reference and bound against replay; `correction_disposition` is separate from `reason_code`; the twelve negative fixtures are present.
+- [ ] Source and adapter authentication are independently represented, every `verified` state has a mandatory verifiable basis, supported methods are a closed normative set, evidence-to-source and evidence-to-adapter bindings are explicit, and the negative fixture table in Section 8.5 is present.
+- [ ] Each provenance property (`artifact_integrity`, `artifact_identity`, `origin_authentication`, `evidence_to_source`, `evidence_to_adapter`) has its own assertion; method/basis compatibility is enforced; all typed basis schemas and both binding-claim preimages are defined; verifier reports are authenticated without self-reference and bound against replay; `correction_disposition` is separate from `reason_code`; the negative fixture table in Section 8.5 (including the acyclic-construction, attester-authentication and basis-reuse cases) is present.
 - [ ] Conflict policy is restricted to `needs_review`; rejection on conflict requires an explicit `no_conflict` rule.
 - [ ] Provenance records per-assertion basis, including adapter identity, and represents mixed verification states without a global flag.
 - [ ] Independent verifier scope agreed.
@@ -773,7 +828,9 @@ Rules:
 
 ## Appendix B — Deferred ledger profile
 
-The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38–F-54, and F-19's provider-dependent parts) remain valid for a possible later RFC; they are not v1 evidence. **F-37 is explicitly excluded from that deferral:** it remains a v1 ratification blocker and is specified in Section 8. F-36 retention policy is a policy statement only; recoverability remains open. All deferred material requires a separate RFC, threat model and maintainer authorization.
+The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38–F-54, and the archive-durability finding) remain valid for a possible later RFC; they are not v1 evidence. **F-37 is explicitly excluded from that deferral:** it remains a v1 ratification blocker and is specified in Section 8. F-36 retention policy is a policy statement only; recoverability remains open. All deferred material requires a separate RFC, threat model and maintainer authorization.
+
+**Reviewer-ID collision note.** Finding numbers are not globally unique across reviewers: `F-19` was used both for the ledger-profile archive-durability finding and for a provenance-verification task. Where ambiguity matters, ledger-profile findings are prefixed `L-` (for example `L-F19`). The revision history below names the reviewer context for each entry.
 
 ## Appendix C — Revision history
 
@@ -793,4 +850,5 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Rev 13 (review F-15): correction evidence trust and dependency model defined; witness trust is evaluated against the overlay before the correction; circular evidence is rejected; evidence schema and provenance checks specified; witness-invalidated fixture added.
 - Rev 14 (review F-16–F-17): witness sequence strictly between the covered record and the correction; provenance contract separates integrity, source authenticity and claim validity, with fail-closed rules and a bounded declared-only exception for already-untrusted records.
 - Rev 15 (review F-18): source and adapter authentication represented independently; closed v1 authentication method set; mandatory verification basis with typed basis objects; explicit evidence-to-source and evidence-to-adapter bindings; independent verifier duties and eight negative fixtures; `correction_unverifiable` distinguished from `correction_invalid`.
-- Rev 16 (review F-18 residual / F-19): per-property authentication assertions with method/basis compatibility; five typed basis schemas and resolution/ordering rules; formal binding-claim preimages and verification; verifier-report anti-circularity and anti-replay; disposition separated from reason code; twelve negative fixtures.
+- Rev 16 (review F-18 residual; the provenance task was also labelled F-19 by the reviewer): per-property authentication assertions with method/basis compatibility; five typed basis schemas and resolution/ordering rules; formal binding-claim preimages and verification; verifier-report anti-circularity and anti-replay; disposition separated from reason code; twelve negative fixtures.
+- Rev 17 (review P1-A/P1-B/P2): acyclic correction construction with `correction_basis_digest` and a normative computation order; adapter production-attester authentication contract; basis classes and reuse rules; fixture count references reconciled; reviewer-ID collision between the ledger archive finding and the provenance task documented with the `L-` prefix convention.
