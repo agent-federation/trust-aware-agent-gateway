@@ -41,7 +41,7 @@ import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { canonicalizeToString } from "./canonical.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { makeCheck } from "./evidence.js";
-import { readFileInsideRoot } from "./pathGuard.js";
+import { decodeUtf8Strict, readBytesInsideRoot } from "./pathGuard.js";
 import { evaluatePolicy, type PolicyEvaluation, type VerdictCeiling } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -524,12 +524,17 @@ async function evaluateAttestation(
   // broken inputs cannot collapse into the same decision identity.
   let rawDigest: string | null = null;
   try {
-    const raw = readFileInsideRoot(REPO_ROOT, bundlePath);
-    rawDigest = `sha256:${createHash("sha256").update(raw).digest("hex")}`;
+    // Bytes first (audit round 4): the digest must name the FILE. Reading a
+    // decoded string and hashing it would hash a re-encoding, and every invalid
+    // UTF-8 sequence collapses to U+FFFD — different documents, one digest.
+    const bytes = readBytesInsideRoot(REPO_ROOT, bundlePath);
+    rawDigest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    // Decoding is a separate, STRICT step: invalid UTF-8 is refused rather than
+    // silently repaired into text the signature was never made over.
     // parseBundleText, not JSON.parse + parseBundle: a duplicated key is erased
     // by JSON.parse before any validator can see it, and a document that means
     // two different things is not something to verify a signature against.
-    bundle = parseBundleText(raw, bundlePath);
+    bundle = parseBundleText(decodeUtf8Strict(bytes, bundlePath), bundlePath);
   } catch (error) {
     const detail =
       error instanceof SignedBundleError

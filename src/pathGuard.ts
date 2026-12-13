@@ -152,8 +152,81 @@ export function readFileInsideRoot(repoRoot: string, relativePath: string): stri
         "symlink-escape",
       );
     }
-    return readFileSync(fd, "utf8");
+    return decodeUtf8Strict(readFileSync(fd), relativePath);
   } finally {
     closeSync(fd);
+  }
+}
+
+/**
+ * Reads a repository-relative file as the EXACT BYTES on disk.
+ *
+ * Separate from {@link readFileInsideRoot} because a digest must name the file,
+ * not a re-encoding of it: decoding to a string and hashing the string means
+ * hashing `TextEncoder`'s output, which maps every invalid byte sequence to
+ * U+FFFD. Two different files then hash identically, and the digest stops
+ * identifying the document.
+ *
+ * Confinement and descriptor-identity checks are identical to
+ * {@link readFileInsideRoot} — this exists so callers that need bytes are not
+ * forced through a lossy representation.
+ */
+export function readBytesInsideRoot(repoRoot: string, relativePath: string): Uint8Array {
+  const resolved = resolveInsideRoot(repoRoot, relativePath);
+
+  let fd: number;
+  try {
+    fd = openSync(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    throw new PathGuardError(
+      `evidence path "${relativePath}" could not be opened (${code ?? "unknown"})`,
+      code === "ELOOP" ? "symlink-escape" : "unreadable",
+    );
+  }
+
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) {
+      throw new PathGuardError(`evidence path "${relativePath}" is not a regular file`, "not-a-regular-file");
+    }
+    const root = realpathSync(repoRoot);
+    const openedPath = realpathSync(resolved);
+    if (!isInside(root, openedPath)) {
+      throw new PathGuardError(
+        `evidence path "${relativePath}" resolves outside the repository root`,
+        "symlink-escape",
+      );
+    }
+    const resolvedStat = statSync(resolved);
+    if (opened.dev !== resolvedStat.dev || opened.ino !== resolvedStat.ino) {
+      throw new PathGuardError(
+        `evidence path "${relativePath}" changed between resolution and open (device/inode mismatch)`,
+        "symlink-escape",
+      );
+    }
+    return new Uint8Array(readFileSync(fd));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Decodes bytes as strict UTF-8, refusing invalid input.
+ *
+ * `Buffer#toString("utf8")` replaces every malformed sequence with U+FFFD and
+ * reports nothing, so two different byte sequences become one string. For a
+ * signed document that is silent data corruption: the bytes hashed and the text
+ * verified would no longer be the same document. `TextDecoder` with
+ * `fatal: true` throws instead.
+ *
+ * A leading BOM is refused too: it is valid UTF-8 but its presence changes the
+ * bytes, and a document that differs by a BOM is a different document.
+ */
+export function decodeUtf8Strict(bytes: Uint8Array, label: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    throw new PathGuardError(`${label} is not valid UTF-8`, "unreadable");
   }
 }

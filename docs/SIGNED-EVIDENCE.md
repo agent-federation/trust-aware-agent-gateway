@@ -66,6 +66,11 @@ lift. A key that is merely present is not a key that is entitled.
 - The evidence is **embedded**, not referenced. The document the pair
   (`evidenceFixturePath`, embedded evidence) must be identical — the evaluator
   reads the file, and the bundle must contain those same bytes.
+- A bundle file is read as **raw bytes** and hashed as such; text is produced by a
+  *separate, strict* UTF-8 decode. Decoding first and hashing the string would
+  hash a re-encoding, and every invalid byte sequence collapses to U+FFFD — two
+  different files, one digest, and the digest would stop identifying the
+  document. Invalid UTF-8 is refused rather than repaired.
 - Unknown fields, an unknown `formatVersion` or a wrong `purpose` are refused
   rather than ignored: a v2 bundle read by a v1 verifier must not be partially
   interpreted.

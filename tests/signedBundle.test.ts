@@ -9,13 +9,14 @@
 // is an evaluation `error`, never `failed`/`rejected`.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
 import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
 import { CanonicalizationError, canonicalizeToBytes, canonicalizeToString } from "../src/canonical.js";
 import { evaluateDelegation, verdictCeilingFor } from "../src/orchestrator.js";
+import { decodeUtf8Strict, readBytesInsideRoot } from "../src/pathGuard.js";
 import { evaluatePolicy } from "../src/policy.js";
 import {
   BUNDLE_FORMAT_VERSION,
@@ -1063,4 +1064,78 @@ describe("#23 F-03: the raw bundle identity survives a canonicalization failure"
     // The payload digest is unaffected: it is what the signature covers.
     expect(withRaw.payloadDigest).toBe(withoutRaw.payloadDigest);
   });
+});
+
+// ---- audit round 4: F-03 byte identity at the filesystem boundary ---------
+
+describe("#23 F-03: the digest names the FILE, not a re-encoding of it", () => {
+  test("readBytesInsideRoot returns the exact bytes on disk", () => {
+    const bytes = readBytesInsideRoot(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json");
+    const onDisk = readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"));
+    expect(Buffer.from(bytes).equals(onDisk)).toBe(true);
+  });
+
+  test("invalid UTF-8 is REFUSED, not silently repaired to U+FFFD", () => {
+    // Buffer#toString("utf8") maps every malformed sequence to U+FFFD and says
+    // nothing; two different byte sequences become the same string. For a signed
+    // document that means the bytes hashed and the text verified would describe
+    // different documents.
+    const first = Buffer.from([0x41, 0xff, 0x42]);
+    const second = Buffer.from([0x41, 0xfe, 0x42]);
+    // Precondition: they decode to the SAME string, which is the whole problem.
+    expect(first.toString("utf8")).toBe(second.toString("utf8"));
+    expect(() => decodeUtf8Strict(new Uint8Array(first), "a")).toThrow(/not valid UTF-8/);
+    expect(() => decodeUtf8Strict(new Uint8Array(second), "a")).toThrow(/not valid UTF-8/);
+    // Valid UTF-8 with a non-ASCII character still decodes.
+    expect(decodeUtf8Strict(new TextEncoder().encode("é"), "ok")).toBe("é");
+  });
+
+  integrationTest(
+    "a bundle file with invalid UTF-8 is refused and its raw digest is distinct",
+    async () => {
+      // The bundle is valid JSON up to the injected bytes, so a decoder that
+      // repairs instead of refusing WOULD parse it — that is why this matters.
+      const original = readFileSync(
+        path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"),
+      );
+      const index = original.indexOf('"description"');
+      const build = (byte: number): Buffer => {
+        const copy = Buffer.from(original);
+        // Twice, so the document stays balanced under any repair strategy.
+        return Buffer.concat([copy.subarray(0, index), Buffer.from([byte]), copy.subarray(index)]);
+      };
+      const fileA = path.join(REPO_ROOT, "fixtures/evidence/.badutf8-a.json");
+      const fileB = path.join(REPO_ROOT, "fixtures/evidence/.badutf8-b.json");
+      writeFileSync(fileA, build(0xff));
+      writeFileSync(fileB, build(0xfe));
+      temporaryPaths.push(fileA, fileB);
+
+      const resultA = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry("fixtures/evidence/.badutf8-a.json") }),
+      );
+      const resultB = await evaluateDelegation(
+        request(),
+        config({ targetRegistryPath: signedRegistry("fixtures/evidence/.badutf8-b.json") }),
+      );
+
+      expect(resultA.decision).toBe("needs_review");
+      expect(resultB.decision).toBe("needs_review");
+      // Both refused with an explicit invalid-UTF-8 reason, not a parse mystery.
+      const refusalA = resultA.checks.find((check) => check.source === "signed-evidence");
+      expect(refusalA?.diagnostics.join(" ")).toMatch(/not valid UTF-8/);
+      // And even at the refusal boundary the two files remain distinguishable,
+      // asserted on the DIGEST directly: a decision id could differ for unrelated
+      // reasons (a timestamp, a different diagnostic string).
+      expect(resultA.signedEvidence?.bundleDigest).toBeDefined();
+      expect(resultA.signedEvidence?.bundleDigest).not.toBe(resultB.signedEvidence?.bundleDigest);
+      // The digest names the raw bytes: it equals sha256 of the file on disk.
+      const onDiskA = readFileSync(fileA);
+      expect(resultA.signedEvidence?.bundleDigest).toBe(
+        `sha256:${createHash("sha256").update(onDiskA).digest("hex")}`,
+      );
+      expect(resultA.decisionId).not.toBe(resultB.decisionId);
+    },
+    180_000,
+  );
 });

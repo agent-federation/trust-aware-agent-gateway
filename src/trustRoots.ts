@@ -44,14 +44,16 @@ export type KeyEnvironment = "demo" | "production";
  * never act as a production trust anchor.
  *
  * HOW IT IS CHOSEN, AND ITS LIMITS
- * It is read from `GATEWAY_ENVIRONMENT` at startup, defaulting to `demo`. That
- * default fails SAFE for the demo (nothing breaks) but it is NOT a security
- * boundary by itself: an operator running the production build must set
- * `GATEWAY_ENVIRONMENT=production`, and a misconfigured production deployment
- * that leaves the variable unset would accept demo keys. There is no signed
- * deployment attestation tying the process to an environment — that is a
- * deployment-control problem, out of scope for this MVP and stated here rather
- * than implied.
+ * It is read from `GATEWAY_ENVIRONMENT`, which is REQUIRED: unset, empty and
+ * unknown values all fail. There is no default — an earlier revision defaulted
+ * to `demo`, which made the guarantee advisory rather than enforced.
+ *
+ * The image does not set it either: a deployment that omits the variable stops
+ * at startup instead of inheriting the least restrictive environment. What
+ * remains outside this mechanism is that the process cannot cryptographically
+ * prove which environment it runs in — an operator who explicitly sets `demo` on
+ * a production host gets demo trust roots and the gateway cannot tell. That is a
+ * deployment-control problem, stated here rather than implied.
  */
 export type DeploymentEnvironment = KeyEnvironment;
 
