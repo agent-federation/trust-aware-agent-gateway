@@ -421,6 +421,20 @@ error, not `rejected`, because a replaced document is not a finding about the
 target. (Runtime entries may pin too; their authenticity is #23's problem, not a
 pin's.)
 
+Runtime evidence may be attested by an **Ed25519 detached signature**
+(`attestation: "detached-signature"`, see [docs/SIGNED-EVIDENCE.md](docs/SIGNED-EVIDENCE.md)).
+A valid signature from a key that is *authorized* for the scope — and whose
+bundle describes *this* target — removes the `needs_review` ceiling; it does not
+make the evidence true and cannot produce `accepted` on its own. Signature
+verification, key authorization and target binding are reported as three
+separate outcomes. The public keys are code (`src/trustRoots.ts`), never registry
+data: a registry must not be able to certify itself. The gateway only verifies —
+it never holds a signing key.
+
+Known limitation, stated plainly: the key set is static for the build. No
+rotation, no revocation, no expiry. A compromised key is compromised until a
+release removes it.
+
 The governing invariant: **the origin of data is established by the controlled
 loading boundary, never by the data's own declaration** — registration is not
 trust, and declared evidence is not verified evidence. To that: **path

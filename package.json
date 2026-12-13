@@ -10,12 +10,12 @@
   },
   "description": "Trust-aware Agent Gateway: verifiable, explainable agent-to-agent delegation decisions (MVP Slice 1: contracts, registries, demo.strict policy, fixtures, policy tests).",
   "scripts": {
-    "test": "bun test",
+    "test": "GATEWAY_ENVIRONMENT=demo bun test",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "format": "biome format --write .",
     "format:check": "biome format .",
-    "demo": "bun scripts/demo.ts",
+    "demo": "GATEWAY_ENVIRONMENT=demo bun scripts/demo.ts",
     "demo:serve": "bun src/demoServer.ts",
     "start": "bun src/mcpServer.ts",
     "smoke:wellknown": "bun scripts/wellknown-smoke.ts"

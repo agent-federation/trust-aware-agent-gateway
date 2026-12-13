@@ -136,6 +136,14 @@ the proof runs: the registry is code, the evidence is a file, and only a digest
 ties the two. A mismatch is an `error` and withholds the proof — never
 `rejected`.
 
+Evidence may additionally be attested by a detached Ed25519 signature
+(#23): `src/signedBundle.ts` verifies the JCS-canonicalised payload
+(`src/canonical.ts`), `src/trustRoots.ts` holds the pinned public keys as code,
+and the orchestrator checks the bundle's target context before the proof runs.
+Verification, key authorization and target binding are separate outcomes; only
+all three together lift the runtime ceiling. Details and key-management
+limitations: `docs/SIGNED-EVIDENCE.md`.
+
 No entry field declares its own origin or trust. `src/pathGuard.ts` confines
 every `evidenceFixturePath` to the repository root (absolute/`..` refused before
 resolution, realpath re-checked afterwards, read through an `O_NOFOLLOW` handle

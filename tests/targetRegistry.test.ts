@@ -280,12 +280,37 @@ describe("#45: runtime loading is fail-closed with no fallback", () => {
 // ---- attestation modes (constraint 2: no claimed-but-unverified trust) ----
 
 describe("#45: runtime entries may only declare attestation none", () => {
-  test("a claimed cryptographic attestation is refused until #23", () => {
-    for (const mode of ["detached-signature", "credential"]) {
-      expect(() => parseTargetRegistry(registryWith([entry({ attestation: mode })])), mode).toThrow(
-        /not verifiable in this build/,
-      );
-    }
+  test("a detached-signature entry must name its bundle", () => {
+    // Issue #23 made "detached-signature" a supported mode, but only with the
+    // signature attached: the mode names a signature, so the entry must say
+    // where it is. Without the bundle the claim would be unevaluable.
+    expect(() => parseTargetRegistry(registryWith([entry({ attestation: "detached-signature" })]))).toThrow(
+      /signedBundlePath is required/,
+    );
+    // ...and with it, the entry loads: whether the signature actually verifies
+    // is decided at evaluation, not at load.
+    expect(
+      parseTargetRegistry(
+        registryWith([
+          entry({
+            attestation: "detached-signature",
+            signedBundlePath: "fixtures/evidence/demo.bundle.json",
+          }),
+        ]),
+      ).targets,
+    ).toHaveLength(1);
+  });
+
+  test("an unsigned entry may not name a bundle (ambiguous)", () => {
+    expect(() =>
+      parseTargetRegistry(registryWith([entry({ signedBundlePath: "fixtures/evidence/demo.bundle.json" })])),
+    ).toThrow(/only meaningful with attestation "detached-signature"/);
+  });
+
+  test("credential mode stays refused: no credential lifecycle exists here", () => {
+    expect(() => parseTargetRegistry(registryWith([entry({ attestation: "credential" })]))).toThrow(
+      /not verifiable in this build/,
+    );
   });
 
   test("an unknown mode is refused", () => {

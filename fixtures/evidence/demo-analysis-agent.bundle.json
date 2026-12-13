@@ -1,0 +1,84 @@
+{
+  "payload": {
+    "purpose": "tagw.evidence-bundle.v1",
+    "formatVersion": 1,
+    "targetRef": "target:demo.analysis-agent",
+    "participantId": "participant:demo.analysis-agent",
+    "identityVersionId": "idv:demo.analysis-agent@1",
+    "originVersionId": "idv:demo.analysis-agent@origin",
+    "evidence": {
+      "binding": {
+        "participantId": "participant:demo.analysis-agent",
+        "identityVersionId": "idv:demo.analysis-agent@1"
+      },
+      "originVersionId": "idv:demo.analysis-agent@origin",
+      "descriptors": [
+        {
+          "id": "idv:demo.analysis-agent@1",
+          "participant_id": "participant:demo.analysis-agent",
+          "version_label": "1.0.0",
+          "version_scheme": "SEMVER_2",
+          "declared_protocols": [
+            "mcp"
+          ],
+          "public_credentials": [
+            {
+              "credential_id": "cred:demo.signing",
+              "issuer_domain": "domain:demo.assessor",
+              "usage": [
+                "SIGNING"
+              ],
+              "algorithm_family": "ed25519",
+              "public_key_canonical": "pk-demo-analysis",
+              "not_before": 1700000000000
+            }
+          ],
+          "lineage": [
+            {
+              "parent_version_id": "idv:demo.analysis-agent@origin",
+              "relation": "CONTINUATION"
+            }
+          ],
+          "published_at": 1700000000000
+        },
+        {
+          "id": "idv:demo.analysis-agent@origin",
+          "participant_id": "participant:demo.analysis-agent",
+          "version_label": "0.1.0",
+          "version_scheme": "SEMVER_2",
+          "declared_protocols": [
+            "mcp"
+          ],
+          "public_credentials": [],
+          "lineage": [],
+          "published_at": 1690000000000
+        }
+      ],
+      "assessments": [
+        {
+          "assessment_id": "assess:demo.assessor:1",
+          "subject_version_id": "idv:demo.analysis-agent@1",
+          "parent_version_ids": [
+            "idv:demo.analysis-agent@origin"
+          ],
+          "declared_relation": "CONTINUATION",
+          "assessment_profile_ref": "profile:demo.strict",
+          "assessment_method_version": "method:demo:v0",
+          "verified_claims": [
+            "claim:target_binding",
+            "claim:lineage_continuity"
+          ],
+          "unverified_claims": [],
+          "evidence_refs": [
+            "evidence:demo:bundle-1"
+          ],
+          "assessed_by": "domain:demo.assessor",
+          "assessed_at": 1700000000000
+        }
+      ]
+    }
+  },
+  "keyId": "demo:evidence-key-2026-12",
+  "algorithm": "ed25519",
+  "signature": "oAEGVDjyscVBJV0VQS2OFrN6vqcL8y6aTPM_lRPk81m73zMMMHNn3U_ABI3UMK3_zpBw4MQ66E07ho0t2yIIBA"
+}

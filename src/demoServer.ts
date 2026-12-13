@@ -23,6 +23,7 @@ import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from 
 import { type AuditRecord, FileAuditLedger, verifyChain } from "./audit.js";
 import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
 import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs } from "./registry.js";
+import { deploymentEnvironment } from "./trustRoots.js";
 
 export const DEMO_SERVER_VERSION = "0.1.0";
 
@@ -212,6 +213,14 @@ export function demoEnvironmentProblems(env: Record<string, string | undefined>)
     problems.push(
       "GATEWAY_WELLKNOWN_LIVE=1 is set, but the hosted demo is network-free by design; unset it.",
     );
+  }
+  // Issue #23: the trust environment decides which trust roots are accepted, so
+  // an unset one must stop the server at startup rather than surface as a failed
+  // evaluation later. Checked here so the message names the missing setting.
+  try {
+    deploymentEnvironment(env.GATEWAY_ENVIRONMENT);
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
   }
   return problems;
 }
