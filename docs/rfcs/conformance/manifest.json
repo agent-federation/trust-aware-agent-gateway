@@ -13,6 +13,10 @@
     "vectors/profile-validity-001.json",
     "vectors/strict-json-001.json",
     "vectors/pae-001.json",
-    "vectors/binding-attestation-001.json"
+    "vectors/binding-attestation-001.json",
+    "vectors/evidenceref-001.json",
+    "vectors/decision-record-001.json",
+    "vectors/correction-witness-001.json",
+    "vectors/snapshot-auth-001.json"
   ]
 }

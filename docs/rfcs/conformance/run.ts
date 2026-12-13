@@ -187,6 +187,56 @@ function strictJson(text: string): void {
   if (index !== text.length) throw new Error("trailing-content");
 }
 
+// ------------------------------------------------------- structural validation
+
+function validateEvidenceRef(ref: any): string[] {
+  const errors: string[] = [];
+  for (const field of ["evidence_type", "version", "source", "digest", "provenance"])
+    if (ref[field] === undefined) errors.push(`missing:${field}`);
+  if (typeof ref.digest === "string" && !/^urn:hash:sha256:[0-9a-f]{64}$/.test(ref.digest))
+    errors.push("bad-digest");
+  const provenance = ref.provenance ?? {};
+  for (const role of ["source", "adapter"]) {
+    const entry = provenance[role];
+    if (entry === undefined) {
+      errors.push(`missing:provenance.${role}`);
+      continue;
+    }
+    if (!["declared", "verified_by_gateway", "verified_by_independent_verifier"].includes(entry.basis))
+      errors.push(`bad-basis:${role}`);
+    if (entry.verified === true && entry.basis === "declared")
+      errors.push(`verified-requires-verified-basis:${role}`);
+    if (entry.verified === false && entry.basis !== "declared")
+      errors.push(`declared-requires-declared-basis:${role}`);
+  }
+  return errors.sort();
+}
+
+const DECISION_RECORD_REQUIRED = [
+  "schema", "decision_fingerprint", "evaluation_event_id", "request", "evidence",
+  "inputs_manifest_digest", "trust_policy_digest", "temporal", "evaluator",
+  "outcome", "rule_outcomes", "reasons", "limitations", "conflicts", "authorization",
+];
+
+function validateDecisionRecord(record: any): string[] {
+  const errors: string[] = [];
+  for (const field of DECISION_RECORD_REQUIRED)
+    if (record[field] === undefined) errors.push(`missing:${field}`);
+  if (record.authorization?.is_authorization !== false) errors.push("authorization-must-be-false");
+  for (const field of ["decision_fingerprint", "evaluation_event_id"])
+    if (typeof record[field] === "string" && !/^urn:hash:sha256:[0-9a-f]{64}$/.test(record[field]))
+      errors.push(`bad-id:${field}`);
+  return errors.sort();
+}
+
+function witnessPredicate(c: any): { ok: boolean; reason?: string } {
+  if (c.w_seq <= c.r_seq) return { ok: false, reason: "witness_order_invalid" };
+  if (c.w_seq >= c.correction_seq) return { ok: false, reason: "witness_not_available_at_correction" };
+  if (c.w_covered_before_s) return { ok: false, reason: "witness_not_trusted" };
+  if (!(c.w_time + c.w_uncertainty < c.r_time)) return { ok: false, reason: "contradiction_not_established" };
+  return { ok: true };
+}
+
 // -------------------------------------------------------------- fingerprints
 
 interface FingerprintInput {
@@ -485,6 +535,52 @@ for (const relative of MANIFEST.vectors) {
         } else {
           actual = { status: "verified" };
         }
+        expect(`${vector.id}.${c.id}`, actual, c.expected);
+      }
+      break;
+    }
+    case "evidence-ref-cases": {
+      for (const c of vector.cases)
+        expect(`${vector.id}.${c.id}`, { errors: validateEvidenceRef(c.ref) }, c.expected);
+      break;
+    }
+    case "decision-record-cases": {
+      for (const c of vector.cases) {
+        const canonical = jcs(c.record);
+        expect(`${vector.id}.${c.id}.canonical_sha256`, `sha256:${sha256(canonical)}`, c.expected.canonical_sha256);
+        expect(`${vector.id}.${c.id}.validation`, { errors: validateDecisionRecord(c.record) }, c.expected.validation);
+      }
+      break;
+    }
+    case "correction-witness-cases": {
+      for (const c of vector.cases) expect(`${vector.id}.${c.id}`, witnessPredicate(c), c.expected);
+      break;
+    }
+    case "snapshot-auth-cases": {
+      for (const c of vector.cases) {
+        const canonical = jcs(c.body);
+        const computedDigest = digest("tagw.trust-config-snapshot.v1", c.body);
+        expect(`${vector.id}.${c.id}.expected_digest`, computedDigest, c.expected_digest);
+        let actual: string;
+        let signatureValid = false;
+        try {
+          signatureValid = verifySignature(
+            null,
+            pae(c.attestation.signed_payload_type, canonical),
+            createPublicKey({ key: Buffer.from(c.authority.public_key, "base64"), format: "der", type: "spki" }),
+            Buffer.from(c.attestation.signature, "base64"),
+          );
+        } catch {
+          signatureValid = false;
+        }
+        if (!signatureValid) actual = "invalid_signature";
+        else if (!c.authority.scopes.includes("trust-config")) actual = "unauthorized";
+        else if (!(c.authority.not_before <= c.body.issued_at && c.body.issued_at < c.authority.not_after)) actual = "key-invalid";
+        else if (c.authority.revoked_at !== undefined && c.authority.revoked_at <= c.evaluation_time) actual = "revoked";
+        else if (!c.on_chain) actual = "rollback";
+        else if (c.equivocation) actual = "equivocation";
+        else if (!(c.body.effective_from <= c.target_time && c.target_time < c.body.effective_until)) actual = "not-effective";
+        else actual = "authenticated";
         expect(`${vector.id}.${c.id}`, actual, c.expected);
       }
       break;

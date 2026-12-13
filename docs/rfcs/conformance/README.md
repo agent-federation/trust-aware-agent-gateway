@@ -43,15 +43,16 @@ Expected output ends with `PASS tagw.conformance/1`.
 Covered: strict JSON text validation, canonical primitives and digest vectors,
 fingerprint/event identity, temporal verdict-to-outcome mapping, policy outcome
 precedence, profile validity constraints, PAE framing with multibyte UTF-8
-lengths, and executable binding-attestation verification (valid signature,
+lengths, executable binding-attestation verification (valid signature,
 unauthorized adapter, wrong signature, mutated body, key invalid at issuance,
-current revocation).
+current revocation), EvidenceRef provenance-consistency validation, complete
+DecisionRecord field/serialization checks, correction-witness ordering, and
+trust-snapshot authentication with chain/rollback/equivocation cases.
 
-Not yet covered: full `EvidenceRef` normalization fixtures, complete
-DecisionRecord serialization vectors, human-review correction/witness
-fixtures, and snapshot-authentication vectors. These are required before the
-corpus can be called complete; their absence is why the RFC still treats the
-corpus as pending independent execution.
+Not yet covered: independent execution of the corpus by a separate
+implementation. The four categories above are present at a basic level, not
+exhaustively; the RFC still treats the corpus as pending independent
+execution.
 
 Building this corpus already exposed one inconsistency in the RFC's own
 fingerprint vector: the `policy_profile_digest` used for the expected

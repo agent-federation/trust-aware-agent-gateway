@@ -1,0 +1,103 @@
+{
+  "id": "correction-witness-001",
+  "kind": "correction-witness-cases",
+  "note": "Strict order r.seq < w.seq < correction.seq, overlay as-of s-1, and worst-case time contradiction.",
+  "cases": [
+    {
+      "id": "CW01",
+      "r_seq": 1,
+      "w_seq": 2,
+      "correction_seq": 3,
+      "w_covered_before_s": false,
+      "w_time": 100,
+      "w_uncertainty": 1,
+      "r_time": 102,
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "id": "CW02",
+      "r_seq": 2,
+      "w_seq": 2,
+      "correction_seq": 3,
+      "w_covered_before_s": false,
+      "w_time": 100,
+      "w_uncertainty": 1,
+      "r_time": 102,
+      "expected": {
+        "ok": false,
+        "reason": "witness_order_invalid"
+      }
+    },
+    {
+      "id": "CW03",
+      "r_seq": 1,
+      "w_seq": 4,
+      "correction_seq": 3,
+      "w_covered_before_s": false,
+      "w_time": 100,
+      "w_uncertainty": 1,
+      "r_time": 102,
+      "expected": {
+        "ok": false,
+        "reason": "witness_not_available_at_correction"
+      }
+    },
+    {
+      "id": "CW04",
+      "r_seq": 1,
+      "w_seq": 2,
+      "correction_seq": 3,
+      "w_covered_before_s": true,
+      "w_time": 100,
+      "w_uncertainty": 1,
+      "r_time": 102,
+      "expected": {
+        "ok": false,
+        "reason": "witness_not_trusted"
+      }
+    },
+    {
+      "id": "CW05",
+      "r_seq": 1,
+      "w_seq": 2,
+      "correction_seq": 3,
+      "w_covered_before_s": false,
+      "w_time": 101,
+      "w_uncertainty": 1,
+      "r_time": 102,
+      "expected": {
+        "ok": false,
+        "reason": "contradiction_not_established"
+      }
+    },
+    {
+      "id": "CW06",
+      "r_seq": 1,
+      "w_seq": 2,
+      "correction_seq": 3,
+      "w_covered_before_s": false,
+      "w_time": 100,
+      "w_uncertainty": 0,
+      "r_time": 101,
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "id": "CW07",
+      "r_seq": 5,
+      "w_seq": 4,
+      "correction_seq": 6,
+      "w_covered_before_s": false,
+      "w_time": 100,
+      "w_uncertainty": 1,
+      "r_time": 102,
+      "expected": {
+        "ok": false,
+        "reason": "witness_order_invalid"
+      }
+    }
+  ]
+}

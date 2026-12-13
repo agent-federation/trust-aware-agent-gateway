@@ -1,0 +1,181 @@
+{
+  "id": "evidenceref-001",
+  "kind": "evidence-ref-cases",
+  "note": "Provenance assertions are per role; a verified flag requires a verified basis and a declared flag requires the declared basis.",
+  "cases": [
+    {
+      "id": "ER01",
+      "ref": {
+        "evidence_type": "uia.continuity-assessment",
+        "version": "0.3",
+        "source": "uia-refimpl",
+        "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": {
+          "source": {
+            "declared": {
+              "artifact": "uia",
+              "revision": "ffe2e91"
+            },
+            "verified": true,
+            "basis": "verified_by_gateway"
+          },
+          "adapter": {
+            "declared": {
+              "id": "uia-adapter",
+              "revision": "0.1"
+            },
+            "verified": false,
+            "basis": "declared"
+          }
+        }
+      },
+      "expected": {
+        "errors": []
+      }
+    },
+    {
+      "id": "ER02",
+      "ref": {
+        "evidence_type": "uia.continuity-assessment",
+        "version": "0.3",
+        "source": "uia-refimpl",
+        "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": {
+          "source": {
+            "declared": {
+              "artifact": "uia",
+              "revision": "ffe2e91"
+            },
+            "verified": true,
+            "basis": "declared"
+          },
+          "adapter": {
+            "declared": {
+              "id": "uia-adapter",
+              "revision": "0.1"
+            },
+            "verified": false,
+            "basis": "declared"
+          }
+        }
+      },
+      "expected": {
+        "errors": [
+          "verified-requires-verified-basis:source"
+        ]
+      }
+    },
+    {
+      "id": "ER03",
+      "ref": {
+        "evidence_type": "uia.continuity-assessment",
+        "version": "0.3",
+        "source": "uia-refimpl",
+        "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": null
+      },
+      "expected": {
+        "errors": [
+          "missing:provenance.adapter",
+          "missing:provenance.source"
+        ]
+      }
+    },
+    {
+      "id": "ER04",
+      "ref": {
+        "evidence_type": "uia.continuity-assessment",
+        "version": "0.3",
+        "source": "uia-refimpl",
+        "digest": "sha256:abc",
+        "provenance": {
+          "source": {
+            "declared": {
+              "artifact": "uia",
+              "revision": "ffe2e91"
+            },
+            "verified": true,
+            "basis": "verified_by_gateway"
+          },
+          "adapter": {
+            "declared": {
+              "id": "uia-adapter",
+              "revision": "0.1"
+            },
+            "verified": false,
+            "basis": "declared"
+          }
+        }
+      },
+      "expected": {
+        "errors": [
+          "bad-digest"
+        ]
+      }
+    },
+    {
+      "id": "ER05",
+      "ref": {
+        "evidence_type": "uia.continuity-assessment",
+        "version": "0.3",
+        "source": "uia-refimpl",
+        "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": {
+          "source": {
+            "declared": {
+              "artifact": "uia",
+              "revision": "ffe2e91"
+            },
+            "verified": true,
+            "basis": "verified_by_gateway"
+          },
+          "adapter": {
+            "declared": {
+              "id": "uia-adapter",
+              "revision": "0.1"
+            },
+            "verified": true,
+            "basis": "declared"
+          }
+        }
+      },
+      "expected": {
+        "errors": [
+          "verified-requires-verified-basis:adapter"
+        ]
+      }
+    },
+    {
+      "id": "ER06",
+      "ref": {
+        "evidence_type": "uia.continuity-assessment",
+        "version": "0.3",
+        "source": "uia-refimpl",
+        "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": {
+          "source": {
+            "declared": {
+              "artifact": "uia",
+              "revision": "ffe2e91"
+            },
+            "verified": true,
+            "basis": "verified_by_gateway"
+          },
+          "adapter": {
+            "declared": {
+              "id": "uia-adapter",
+              "revision": "0.1"
+            },
+            "verified": false,
+            "basis": "verified_by_gateway"
+          }
+        }
+      },
+      "expected": {
+        "errors": [
+          "declared-requires-declared-basis:adapter"
+        ]
+      }
+    }
+  ]
+}
