@@ -12,7 +12,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
 import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
@@ -857,10 +857,11 @@ describe("#62 POST /api/trust-snapshot hot-reloads a signed snapshot", () => {
     expect(view.epoch).toBe(1);
   });
 
-  test("after a restart the persisted head refuses the older on-disk snapshot", async () => {
+  test("after a restart the accepted snapshot is recovered from the ledger, not re-delivered", async () => {
     const { handler, ledgerPath, options, second } = serverWithGenesis();
     expect((await handler(jsonRequest("/api/trust-snapshot", second()))).status).toBe(200);
-    // A new process with the SAME ledger but the old genesis file on disk.
+    // A new process with the SAME ledger but the old genesis file on disk. No
+    // operator POSTs anything: head and snapshot were persisted as one state.
     const restarted = createHandler(options);
     const view = (await (
       await restarted(new Request("http://localhost:8080/api/trust-snapshot"))
@@ -868,12 +869,51 @@ describe("#62 POST /api/trust-snapshot hot-reloads a signed snapshot", () => {
       status: string;
       code?: string;
       epoch: number;
+      digest: string;
+      source: string;
     };
-    expect(view.status).toBe("invalid");
-    expect(view.code).toBe("ERR_TRUST_SNAPSHOT_ROLLBACK");
-    // The rollback floor survived: re-presenting the accepted epoch is idempotent.
-    expect((await restarted(jsonRequest("/api/trust-snapshot", second()))).status).toBe(200);
+    expect(view).toMatchObject({
+      status: "active",
+      epoch: 2,
+      digest: trustSnapshotDigest(second()),
+    });
+    expect(view.source).toContain("audit-ledger");
+    // And an evaluation after the restart is bound to epoch 2 without any POST.
+    const decision = (await (await restarted(jsonRequest("/api/evaluate", EVALUATE_BODY))).json()) as {
+      decision: { trustSnapshot: { status: string; epoch: number } };
+    };
+    expect(decision.decision.trustSnapshot).toMatchObject({ status: "active", epoch: 2 });
     expect(readTrustSnapshotHeadFromLedger(ledgerPath).epoch).toBe(2);
+  });
+
+  test("the persisted head record carries the signed snapshot itself", async () => {
+    const { handler, ledgerPath, second } = serverWithGenesis();
+    expect((await handler(jsonRequest("/api/trust-snapshot", second()))).status).toBe(200);
+    const records = new FileAuditLedger(ledgerPath).listAll();
+    const headRecord = records.at(-1);
+    expect(headRecord?.ledgerVersion).toBe("audit:gateway:trust-snapshot:v1");
+    if (headRecord?.ledgerVersion !== "audit:gateway:trust-snapshot:v1") return;
+    // One record = one atomic append of head + document.
+    expect(headRecord.trustSnapshotEpoch).toBe(2);
+    expect(headRecord.trustSnapshotDocument).toEqual(second());
+    expect(verifyChain(records).valid).toBe(true);
+  });
+
+  test("a torn trailing record does not discard the recoverable head", async () => {
+    const { handler, ledgerPath, options, second } = serverWithGenesis();
+    expect((await handler(jsonRequest("/api/trust-snapshot", second()))).status).toBe(200);
+    // Simulate a crash in the middle of an append: a partial JSON line.
+    appendFileSync(ledgerPath, '{"ledgerVersion":"audit:gateway:trust-snapshot:v1","seq":2');
+    const read = readTrustSnapshotHeadFromLedger(ledgerPath);
+    expect(read.epoch).toBe(2);
+    expect(read.snapshot).toEqual(second());
+    expect(read.warning).toContain("unparsable");
+    // The server still recovers the accepted snapshot from the parseable prefix.
+    const restarted = createHandler(options);
+    const view = (await (
+      await restarted(new Request("http://localhost:8080/api/trust-snapshot"))
+    ).json()) as { status: string; epoch: number };
+    expect(view).toMatchObject({ status: "active", epoch: 2 });
   });
 
   test("a decision made under a snapshot records its digest and epoch", async () => {

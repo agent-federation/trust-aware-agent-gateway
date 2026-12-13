@@ -754,10 +754,25 @@ export function createHandler(
   // on a first run. Probe at the snapshot's own issued_at: this is a continuity
   // check, not a freshness one (freshness is judged per evaluation), and it must
   // not depend on whether the snapshot happens to be expired right now.
-  if (activeTrust.snapshot !== null) {
-    const chainProbe = resolveTrustSnapshot(activeTrust, activeTrust.snapshot.issued_at);
-    if (chainProbe.ok) {
-      activeTrust = { ...activeTrust, head: { epoch: chainProbe.epoch, digest: chainProbe.digest } };
+  const chainProbe =
+    activeTrust.snapshot === null ? null : resolveTrustSnapshot(activeTrust, activeTrust.snapshot.issued_at);
+  if (chainProbe?.ok === true) {
+    activeTrust = { ...activeTrust, head: { epoch: chainProbe.epoch, digest: chainProbe.digest } };
+  } else if (persistedHead.problem === null && persistedHead.snapshot !== null) {
+    // The on-disk document is older than (or missing relative to) the persisted
+    // head. The ledger stored the accepted snapshot WITH its head, so restart
+    // recovery does not require an operator to re-deliver it: head and snapshot
+    // are one logical state.
+    const epoch = persistedHead.epoch;
+    const recovered: TrustSnapshotRuntime = {
+      ...activeTrust,
+      snapshot: persistedHead.snapshot,
+      head: { epoch, digest: persistedHead.digest },
+      loadProblem: null,
+      source: `audit-ledger:trust-snapshot@epoch:${String(epoch)}`,
+    };
+    if (resolveTrustSnapshot(recovered, persistedHead.snapshot.issued_at).ok) {
+      activeTrust = recovered;
     }
   }
   const persistTrustSnapshot =
@@ -1064,6 +1079,9 @@ export function createHandler(
           epoch: verification.epoch,
           issuedAt: verification.issuedAt,
           expiresAt: verification.expiresAt,
+          // The signed document travels WITH its head in one ledger record: that
+          // is what makes restart recovery possible without an extra delivery.
+          snapshot,
           reason: "hot-reload",
         },
         ledgerPath,

@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { DelegationDecision } from "./orchestrator.js";
+import type { TrustConfigSnapshot } from "./trustSnapshot.js";
 
 export const AUDIT_LEDGER_VERSION = "audit:gateway:decisions:v1";
 /** Record kind for an accepted trust-config snapshot (Issue #62). */
@@ -76,6 +77,16 @@ export interface TrustSnapshotLedgerRecord extends ChainedRecord {
   readonly trustSnapshotEpoch: number;
   readonly trustSnapshotIssuedAt: string | null;
   readonly trustSnapshotExpiresAt: string | null;
+  /**
+   * The signed snapshot document itself, stored in the SAME record as its head.
+   *
+   * Head and snapshot must be one recoverable logical state: after a restart the
+   * gateway can continue from the last accepted snapshot without asking an
+   * operator to deliver it again. The document is signed, so recovering a
+   * tampered copy still fails verification. Absent for a record written without
+   * a document (legacy records, or a caller that only records the head).
+   */
+  readonly trustSnapshotDocument?: TrustConfigSnapshot;
   /** Where the head came from: the startup load or an accepted hot reload. */
   readonly reason: "startup" | "hot-reload";
 }
@@ -142,6 +153,8 @@ export interface TrustSnapshotHeadEntry {
   readonly epoch: number;
   readonly issuedAt: string | null;
   readonly expiresAt: string | null;
+  /** The signed document that produced this head, so a restart can recover it. */
+  readonly snapshot?: TrustConfigSnapshot;
   readonly reason: "startup" | "hot-reload";
 }
 
@@ -160,6 +173,7 @@ export function trustSnapshotToRecord(
     trustSnapshotEpoch: entry.epoch,
     trustSnapshotIssuedAt: entry.issuedAt,
     trustSnapshotExpiresAt: entry.expiresAt,
+    ...(entry.snapshot === undefined ? {} : { trustSnapshotDocument: entry.snapshot }),
     reason: entry.reason,
   };
   return { ...body, prevDigest, digest: digestOf(prevDigest, body) };
@@ -221,6 +235,34 @@ export class FileAuditLedger implements AuditLedger {
       .split("\n")
       .filter((line) => line.trim().length > 0)
       .map((line) => JSON.parse(line) as LedgerRecord);
+  }
+
+  /**
+   * Reads every record up to the first unparsable line.
+   *
+   * A crash during an append can leave a torn trailing record. Treating that as
+   * "the whole ledger is unreadable" would throw away rollback protection that
+   * is still valid in the prefix; the torn line is reported instead.
+   */
+  listPrefix(): {
+    readonly records: readonly LedgerRecord[];
+    readonly unparsableLine: number | null;
+  } {
+    if (!existsSync(this.path)) return { records: [], unparsableLine: null };
+    const lines = readFileSync(this.path, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0);
+    const records: LedgerRecord[] = [];
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line === undefined) continue;
+      try {
+        records.push(JSON.parse(line) as LedgerRecord);
+      } catch {
+        return { records, unparsableLine: index };
+      }
+    }
+    return { records, unparsableLine: null };
   }
 
   list(): readonly AuditRecord[] {
@@ -326,6 +368,12 @@ export interface TrustHeadRead {
   readonly epoch: number;
   readonly digest: string | null;
   /**
+   * The signed snapshot document recorded for the accepted head, when the
+   * ledger carries it. This is what lets a restart continue from the last
+   * accepted configuration instead of falling back to an older file.
+   */
+  readonly snapshot: TrustConfigSnapshot | null;
+  /**
    * Set when the ledger holds more than one digest for ANY epoch. The head is
    * then unusable: accepting a digest would be picking a side of an
    * equivocation. Callers must fail closed.
@@ -333,6 +381,13 @@ export interface TrustHeadRead {
   readonly problem: string | null;
   /** Set when the chain is broken; the head comes from the verified prefix. */
   readonly warning: string | null;
+}
+
+/** The snapshot document a record carries, if any (decision records carry none). */
+function snapshotDocumentOf(record: LedgerRecord): TrustConfigSnapshot | null {
+  return record.ledgerVersion === TRUST_SNAPSHOT_LEDGER_VERSION
+    ? (record.trustSnapshotDocument ?? null)
+    : null;
 }
 
 /**
@@ -349,6 +404,7 @@ export function trustSnapshotHeadOf(records: readonly LedgerRecord[]): TrustHead
   // epoch -> every digest ever recorded for it.
   const digestsByEpoch = new Map<number, Set<string>>();
   let head: { epoch: number; digest: string } | null = null;
+  let headSnapshot: TrustConfigSnapshot | null = null;
   for (const record of records) {
     const epoch = record.trustSnapshotEpoch;
     const digest = record.trustSnapshotDigest;
@@ -357,7 +413,12 @@ export function trustSnapshotHeadOf(records: readonly LedgerRecord[]): TrustHead
     const digests = digestsByEpoch.get(epoch) ?? new Set<string>();
     digests.add(digest);
     digestsByEpoch.set(epoch, digests);
-    if (head === null || epoch > head.epoch) head = { epoch, digest };
+    if (head === null || epoch > head.epoch) {
+      head = { epoch, digest };
+      headSnapshot = snapshotDocumentOf(record);
+    } else if (epoch === head.epoch && headSnapshot === null) {
+      headSnapshot = snapshotDocumentOf(record);
+    }
   }
   const conflicts = [...digestsByEpoch.entries()]
     .filter(([, digests]) => digests.size > 1)
@@ -371,7 +432,15 @@ export function trustSnapshotHeadOf(records: readonly LedgerRecord[]): TrustHead
             ? "; the accepted head itself is ambiguous"
             : " (historical epochs below the accepted head)"
         }; refusing to choose one`;
-  return { epoch: head?.epoch ?? 0, digest: head?.digest ?? null, problem, warning: null };
+  return {
+    epoch: head?.epoch ?? 0,
+    digest: head?.digest ?? null,
+    // An ambiguous head has no recoverable document: choosing one would be
+    // choosing a side.
+    snapshot: conflicts.includes(head?.epoch ?? -1) ? null : headSnapshot,
+    problem,
+    warning: null,
+  };
 }
 
 /**
@@ -390,22 +459,27 @@ export function trustSnapshotHeadOf(records: readonly LedgerRecord[]): TrustHead
  * does not have.
  */
 export function readTrustSnapshotHeadFromLedger(ledgerPath: string): TrustHeadRead {
-  let records: readonly LedgerRecord[];
+  let prefix: { records: readonly LedgerRecord[]; unparsableLine: number | null };
   try {
-    records = new FileAuditLedger(ledgerPath).listAll();
+    prefix = new FileAuditLedger(ledgerPath).listPrefix();
   } catch (error) {
     return {
       epoch: 0,
       digest: null,
+      snapshot: null,
       problem: null,
       warning: `the audit ledger could not be read (${error instanceof Error ? error.name : typeof error}); no persisted trust head is available`,
     };
   }
+  const records = prefix.records;
   const verdict = verifyChain(records);
-  if (verdict.valid) return trustSnapshotHeadOf(records);
-  const prefix = records.slice(0, verdict.firstBadSeq);
-  return {
-    ...trustSnapshotHeadOf(prefix),
-    warning: `the audit ledger chain is broken (${verdict.reason} at seq ${String(verdict.firstBadSeq)}); only the verified prefix is trusted for the trust head`,
-  };
+  const base = verdict.valid
+    ? trustSnapshotHeadOf(records)
+    : {
+        ...trustSnapshotHeadOf(records.slice(0, verdict.firstBadSeq)),
+        warning: `the audit ledger chain is broken (${verdict.reason} at seq ${String(verdict.firstBadSeq)}); only the verified prefix is trusted for the trust head`,
+      };
+  if (prefix.unparsableLine === null) return base;
+  const torn = `the audit ledger has an unparsable record at line ${String(prefix.unparsableLine)} (a torn append?); only the parseable prefix is trusted for the trust head`;
+  return { ...base, warning: base.warning === null ? torn : `${base.warning}; ${torn}` };
 }
