@@ -1090,6 +1090,35 @@ describe("#23 F-03: the digest names the FILE, not a re-encoding of it", () => {
     expect(decodeUtf8Strict(new TextEncoder().encode("é"), "ok")).toBe("é");
   });
 
+  test("a leading UTF-8 BOM is refused, not silently consumed", () => {
+    // TextDecoder with ignoreBOM:false CONSUMES a BOM rather than rejecting it,
+    // which would let a file that differs by three bytes decode to text a
+    // verifier never hashed.
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("{}")]);
+    expect(() => decodeUtf8Strict(withBom, "bundle")).toThrow(/UTF-8 BOM/);
+    expect(decodeUtf8Strict(new TextEncoder().encode("{}"), "bundle")).toBe("{}");
+  });
+
+  test("a bundle file carrying a BOM is refused end to end", async () => {
+    const original = readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"));
+    const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), original]);
+    const file = path.join(REPO_ROOT, "fixtures/evidence/.bom.json");
+    writeFileSync(file, withBom);
+    temporaryPaths.push(file);
+
+    const result = await evaluateDelegation(
+      request(),
+      config({ targetRegistryPath: signedRegistry("fixtures/evidence/.bom.json") }),
+    );
+    expect(result.decision).toBe("needs_review");
+    const refusal = result.checks.find((check) => check.source === "signed-evidence");
+    expect(refusal?.diagnostics.join(" ")).toMatch(/UTF-8 BOM/);
+    // The digest still names the file that was presented, BOM included.
+    expect(result.signedEvidence?.bundleDigest).toBe(
+      `sha256:${createHash("sha256").update(withBom).digest("hex")}`,
+    );
+  }, 120_000);
+
   integrationTest(
     "a bundle file with invalid UTF-8 is refused and its raw digest is distinct",
     async () => {

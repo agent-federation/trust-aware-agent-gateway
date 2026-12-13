@@ -220,10 +220,19 @@ export function readBytesInsideRoot(repoRoot: string, relativePath: string): Uin
  * verified would no longer be the same document. `TextDecoder` with
  * `fatal: true` throws instead.
  *
- * A leading BOM is refused too: it is valid UTF-8 but its presence changes the
- * bytes, and a document that differs by a BOM is a different document.
+ * A leading BOM is refused too. `TextDecoder` with `ignoreBOM: false` does NOT
+ * do that — it silently consumes the BOM — so the check is explicit here. The
+ * BOM is valid UTF-8, but its presence changes the bytes, and for a signed
+ * document a file that differs by three bytes is a different document; dropping
+ * them would let a verifier accept text it never hashed.
  */
 export function decodeUtf8Strict(bytes: Uint8Array, label: string): string {
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    throw new PathGuardError(
+      `${label} starts with a UTF-8 BOM, which is not part of the document`,
+      "unreadable",
+    );
+  }
   try {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
   } catch {
