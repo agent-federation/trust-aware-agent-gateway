@@ -601,7 +601,7 @@ tagw.auth-basis/verifier-report = {
 }
 ```
 
-- **Report authentication.** `pin-revision-match` may authenticate only the verifier *implementation identity/version*; it never authenticates report contents. The report itself requires a signature (or equivalent verifiable evidence) over the exact canonical body:
+- **Report authentication.** `pin-revision-match` may authenticate only the verifier *implementation identity/version*; it never authenticates report contents. The report itself requires a `local-signature` over the exact canonical body:
 
 ```text
 report_body_without_authentication = {
@@ -671,7 +671,9 @@ report_authentication = {
 
   Forbidden references: no evidence object may contain `correction_id`, its own `evidence_digest`, or any value derived from the full correction body. The report's `input_evidence_digests` must equal the correction's evidence set minus the report itself; otherwise `correction_unverifiable`.
 
-  Verifier-report self-authentication: `report_authentication` must use `local-signature` or `pin-revision-match` against the verifier implementation; it can never use `independent-verifier-report`.
+  Verifier-report authentication: `local-signature` is the **only** permitted method for `report_authentication`; it can never be `independent-verifier-report` or `pin-revision-match`. A verifier implementation pin is an additional identity check only and never authenticates report contents or substitutes for the report signature.
+
+  Key lifecycle and applicable time: the signature key is evaluated at two distinct times. (1) *Attestation time* (`issued_at`): the key must satisfy `not_before <= issued_at < not_after` and must not have been revoked with an effective time at or before `issued_at`; otherwise the report was never authentically issued and the reason is `report_authentication_invalid`. (2) *Verification time* (`policy_time` of the correction): a key revoked after attestation leaves the report historically authentic but not currently trusted; v1 applies the conservative rule that a currently revoked key makes the report unusable (`report_authentication_invalid`). If revocation status cannot be established at either time, the reason is `correction_unverifiable`, not invalid. Historical and current verdicts are recorded separately.
 - **Binding protocol.** `binding_claim(property, evidence, subject) = {schema, property, evidence_digest, subject_kind, subject_id, subject_revision, subject_artifact_digest, bound_native_ids: [sorted], protocol_version}`; `binding_digest = H(DS("tagw.binding-claim.v1") || JCS(binding_claim))`. Verification recomputes it from the evidence and the subject record and requires equality with the attested digest.
   - `evidence_to_source`: every `bound_native_id` must match a native identifier declared by the source record, and the evidence payload digest must match the source artifact's recorded content digest. The binding is `verified` only if the attestation is authenticated; otherwise it is at best `declared`.
   - `evidence_to_adapter`: the adapter artifact digest must equal the attested one, and the adapter must attest that it produced `evidence_digest`. A digest of adapter code proves identity of code, not that this code produced this observation; without a production attestation the binding is `declared`.
@@ -712,6 +714,9 @@ report_authentication = {
 | 26 | `pin-entry` reused after the subject revision changed | `not_applied` / `basis_scope_mismatch` |
 | 27 | `artifact-basis` reused for the same artifact across evidence, then for a different artifact | First allowed; second `basis_scope_mismatch` |
 | 28 | `signature` basis reused for the same `signed_digest`, then for a different one | First allowed; second `basis_scope_mismatch` |
+| 29 | Report signature valid, but the signing key is revoked before the applicable verification time | `not_applied` / `report_authentication_invalid` |
+| 30 | Report signature valid, but the key was outside its validity interval at `issued_at` | `not_applied` / `report_authentication_invalid` |
+| 31 | Report signature valid, but key validity or revocation status cannot be established | `not_applied` / `correction_unverifiable` |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -886,3 +891,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38â
 - Rev 16 (review F-18 residual; the provenance task was also labelled F-19 by the reviewer): per-property authentication assertions with method/basis compatibility; five typed basis schemas and resolution/ordering rules; formal binding-claim preimages and verification; verifier-report anti-circularity and anti-replay; disposition separated from reason code; twelve negative fixtures.
 - Rev 17 (review P1-A/P1-B/P2): acyclic correction construction with `correction_basis_digest` and a normative computation order; adapter production-attester authentication contract; basis classes and reuse rules; fixture count references reconciled; reviewer-ID collision between the ledger archive finding and the provenance task documented with the `L-` prefix convention.
 - Rev 18 (review report authentication and basis reuse): verifier report has an exact signed preimage (`report_body_without_authentication`), domain-separated digest and mandatory `local-signature`; `pin-revision-match` authenticates only the verifier implementation; basis reuse is defined by class-specific scope rather than a full tuple that included `evidence_digest`; eight further fixtures added.
+- Rev 19 (review report authentication residual): removed the obsolete `pin-revision-match` alternative for report authentication; `local-signature` is the only permitted method; key-validity and revocation applicable-time semantics defined with historical versus current verdicts; three key-lifecycle fixtures added.
