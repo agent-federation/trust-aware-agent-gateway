@@ -655,3 +655,126 @@ describe("#26 audit 3: no line inside a policy entry is silently skipped", () =>
     120_000,
   );
 });
+
+// ---- audit round 4 on #61: runtime and schema must agree on validity ------
+
+describe("#26 audit 4: a repeated list element is invalid in BOTH validators", () => {
+  /**
+   * The CB schema declares `uniqueItems: true` for all four lists, but the
+   * runtime parser pushed without checking and `sameSet` compared through a
+   * `Set` — which collapsed the duplicate. So the build rejected a document the
+   * cross-check happily verified. Two validators disagreeing about what a valid
+   * document IS defeats the point of having two.
+   */
+  const duplicateCases: [string, string, string][] = [
+    ["required_rules", "      - provenance\n", "      - provenance\n      - contract\n"],
+    ["status_vocabulary", "      - unknown\n", "      - unknown\n      - ok\n"],
+    [
+      "optional_evidence",
+      "      - discovery_observation\n",
+      "      - discovery_observation\n      - discovery_observation\n",
+    ],
+    ["dominance.unestablishable", "        - not_requested\n", "        - not_requested\n        - error\n"],
+  ];
+
+  for (const [field, anchor, repeated] of duplicateCases) {
+    test(`a repeated element in ${field} is refused`, () => {
+      const text = declaredText();
+      const patched = text.replace(anchor, repeated);
+      // Guard: the replacement must actually have changed the document, or the
+      // test would "pass" by exercising an untouched file.
+      expect(patched).not.toBe(text);
+      expect(() => parseDeclaredPolicy(patched, "demo.strict")).toThrow(/repeats/);
+    });
+  }
+
+  test("sameSet no longer hides a duplicate by collapsing it", () => {
+    // The comparison itself must be able to SEE the difference. If it deduped
+    // first, this pair would compare equal — which is exactly the hole.
+    const withDuplicate = compareDeclaredToEnforced(
+      {
+        profile: POLICY_PROFILE,
+        revision: POLICY_REVISION,
+        requiredRules: [...REQUIRED_CHECKS, "contract"],
+        statusVocabulary: [...EVIDENCE_STATUSES],
+        dominance: enforcedPolicy().dominance,
+        optionalEvidence: ["discovery_observation"],
+        ceiling: { allowed: true, mayRaise: false, mayReject: false },
+      },
+      enforcedPolicy(),
+    );
+    expect(withDuplicate.join(" ")).toContain("required_rules");
+  });
+
+  integrationTest(
+    "a duplicate in the real policy.yml caps the decision",
+    async () => {
+      const original = declaredText();
+      try {
+        writeFileSync(
+          POLICY_PATH,
+          original.replace("      - provenance\n", "      - provenance\n      - contract\n"),
+        );
+        const result = await evaluateDelegation(request(), config());
+        expect(result.policyContract?.status).toBe("unreadable");
+        expect(result.policyContract?.differences?.[0]).toContain("repeats");
+        expect(result.decision).toBe("needs_review");
+        expect(result.decision).not.toBe("rejected");
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
+});
+
+// ---- audit round 4 (extended): schema parity, not just list uniqueness ----
+
+describe("#26 audit 4b: the runtime reader accepts nothing the schema rejects", () => {
+  /**
+   * The duplicate-list finding was one instance of a larger question: do the two
+   * validators agree about what a valid document IS? Walking every constraint in
+   * `policy.schema.json` found two more disagreements.
+   */
+  const patched = (find: string, replaceWith: string): string => {
+    const text = declaredText();
+    const out = text.replace(find, replaceWith);
+    expect(out).not.toBe(text); // the fixture must actually have changed
+    return out;
+  };
+
+  test("an empty dominance value is refused (schema: minLength 1)", () => {
+    expect(() =>
+      parseDeclaredPolicy(patched("      violated: failed", '      violated: ""'), "demo.strict"),
+    ).toThrow(/dominance\.violated/);
+    expect(() =>
+      parseDeclaredPolicy(patched("      satisfied: ok", '      satisfied: ""'), "demo.strict"),
+    ).toThrow(/dominance\.satisfied/);
+  });
+
+  test("an empty list item is refused (schema: items.minLength 1)", () => {
+    expect(() => parseDeclaredPolicy(patched("      - unknown\n", '      - ""\n'), "demo.strict")).toThrow(
+      /not understandable/,
+    );
+  });
+
+  test("quoting is normalised, so both validators read the same string", () => {
+    // Without unquoting, `violated: ""` reached the runtime reader as the
+    // two-character literal `""` while the schema saw an empty string — two
+    // validators disagreeing about the SAME bytes, which is the failure this
+    // module exists to prevent.
+    const declared = parseDeclaredPolicy(
+      patched("      violated: failed", '      violated: "failed"'),
+      "demo.strict",
+    );
+    expect(declared.dominance.violated).toBe("failed");
+  });
+
+  test("but a QUOTED boolean stays a string, exactly as YAML reads it", () => {
+    // Unquoting must not be applied to booleans: `'false'` is the string "false",
+    // not the boolean, so it can never satisfy a `type: boolean` field.
+    expect(() =>
+      parseDeclaredPolicy(patched("      may_raise: false", "      may_raise: 'false'"), "demo.strict"),
+    ).toThrow(/exactly true or false/);
+  });
+});

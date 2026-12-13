@@ -107,8 +107,12 @@ type LineKind =
   | { readonly kind: "noise" }
   /** ends the current policy entry: a sibling entry or a new top-level key */
   | { readonly kind: "boundary" }
-  /** `key: value` */
-  | { readonly kind: "scalar"; readonly key: string; readonly value: string }
+  /**
+   * `key: value`. `quoted` records whether the raw value had surrounding quotes:
+   * YAML would read `'false'` as the STRING "false", which is not a boolean, so
+   * the ceiling check needs to know the difference between it and `false`.
+   */
+  | { readonly kind: "scalar"; readonly key: string; readonly value: string; readonly quoted?: boolean }
   /** `key:` opening a nested block */
   | { readonly kind: "block"; readonly key: string }
   /** `- item` inside a list */
@@ -136,7 +140,8 @@ function classifyLine(line: string, context: { readonly entryIndent: number | nu
   const entryPair = new RegExp(`^-\\s*(${KEY}):\\s*(.*)$`).exec(trimmed);
   if (entryPair !== null) {
     const [, key = "", rawValue = ""] = entryPair;
-    return { kind: "scalar", key, value: rawValue.trim() };
+    const value = rawValue.trim();
+    return { kind: "scalar", key, value: unquote(value), quoted: unquote(value) !== value };
   }
 
   const item = /^-\s+(.*)$/.exec(trimmed);
@@ -157,7 +162,30 @@ function classifyLine(line: string, context: { readonly entryIndent: number | nu
     return { kind: "scalar", key, value: rawValue.trim() };
   }
   const value = rawValue.trim();
-  return value === "" ? { kind: "block", key } : { kind: "scalar", key, value };
+  if (value === "") return { kind: "block", key };
+  const unquoted = unquote(value);
+  return { kind: "scalar", key, value: unquoted, quoted: unquoted !== value };
+}
+
+/**
+ * Removes a surrounding pair of quotes, as YAML would.
+ *
+ * Without this the runtime reader and the CB schema disagree about the SAME
+ * bytes: `violated: ""` is an empty string to the schema (`minLength: 1`, so
+ * invalid) and the two-character literal `""` to a reader that does not unquote.
+ * Two validators disagreeing about what a document says is the failure this whole
+ * module exists to prevent, so quoting is normalised here — and a value that is
+ * ONLY quotes becomes empty, which the required-value checks then refuse.
+ */
+function unquote(value: string): string {
+  if (value.length >= 2) {
+    const first = value[0];
+    const last = value[value.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return value.slice(1, -1);
+    }
+  }
+  return value;
 }
 
 /** Known keys, by location. Anything else is a problem wherever it appears. */
@@ -355,8 +383,12 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
       }
       seenNested.add(key);
       if (block === "ceiling") {
-        if (value !== "true" && value !== "false") {
-          fail(index, `"ceiling.${key}" must be exactly true or false, got ${JSON.stringify(value)}`);
+        const wasQuoted = kind.kind === "scalar" && kind.quoted === true;
+        if (wasQuoted || (value !== "true" && value !== "false")) {
+          fail(
+            index,
+            `"ceiling.${key}" must be exactly true or false, got ${JSON.stringify(kind.kind === "scalar" ? kind.value : value)}${wasQuoted ? " (quoted, which YAML reads as a string)" : ""}`,
+          );
           continue;
         }
         const parsed = value === "true";
@@ -436,12 +468,44 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
   const requiredRules = requiredList("required_rules");
   const statusVocabulary = requiredList("status_vocabulary");
   const optionalEvidence = lists.get("optional_evidence") ?? [];
+  // NOTE: an `=== ""` clause was written here and removed. A `dominance` value
+  // whose text is empty is caught while READING the block (`must have a value`),
+  // and a quoted-empty one is caught by the identifier fence below, so the extra
+  // clause was unreachable. See the same note about the empty list item.
   if (dominanceViolated === null) problems.push('missing "dominance.violated"');
   if (dominanceSatisfied === null) problems.push('missing "dominance.satisfied"');
   if (dominanceUnestablishable.length === 0) problems.push('missing or empty "dominance.unestablishable"');
   if (ceilingAllowed === null) problems.push('missing "ceiling.allowed"');
   if (ceilingMayRaise === null) problems.push('missing "ceiling.may_raise"');
   if (ceilingMayReject === null) problems.push('missing "ceiling.may_reject"');
+
+  // The schema says `uniqueItems: true` for every one of these lists. Two
+  // validators that disagree about what a valid document IS are worse than one:
+  // CB would fail the build while the runtime cross-check said `verified`.
+  // A duplicate is therefore a problem here too, not something to normalise.
+  for (const [field, values] of [
+    ["required_rules", requiredRules],
+    ["status_vocabulary", statusVocabulary],
+    ["optional_evidence", optionalEvidence],
+    ["dominance.unestablishable", dominanceUnestablishable],
+  ] as const) {
+    const seen = new Set<string>();
+    const repeated = values.filter((value) => {
+      if (seen.has(value)) return true;
+      seen.add(value);
+      return false;
+    });
+    if (repeated.length > 0) {
+      problems.push(
+        `${field} repeats ${[...new Set(repeated)].map((v) => JSON.stringify(v)).join(", ")}; the schema requires unique items`,
+      );
+    }
+  }
+
+  // NOTE: a dedicated "empty list item" check was written here and removed — the
+  // identifier fence below already rejects the empty string (`^[A-Za-z0-9_.:-]+$`
+  // does not match ""), so the extra check could never fire. Dead code that
+  // claims to guard something is worse than no code: it reads as coverage.
 
   // The audit round-1 fence: an identifier must not be able to read as two.
   for (const [field, values] of [
@@ -516,8 +580,13 @@ export function declaredPolicyDigest(declared: DeclaredPolicy): string {
  * as describing three real rules.
  */
 function sameSet(left: readonly string[], right: readonly string[]): boolean {
-  const a = [...new Set(left)].sort();
-  const b = [...new Set(right)].sort();
+  // NOT deduplicated. A `Set` would collapse a repeated element before
+  // comparing, which is how a list the schema rejects could compare equal to a
+  // valid one. Duplicates are refused at parse time instead (see `rejectDuplicates`),
+  // so by the time this runs the arrays are already sets; keeping them as arrays
+  // means a future caller cannot reintroduce the normalisation by accident.
+  const a = [...left].sort();
+  const b = [...right].sort();
   if (a.length !== b.length) return false;
   return a.every((value, index) => value === b[index]);
 }

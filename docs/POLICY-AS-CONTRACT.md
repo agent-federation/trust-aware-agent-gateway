@@ -137,6 +137,28 @@ set of shapes — noise, boundary, scalar, block, item, **unrecognised** — and
 `unrecognised` line inside a policy entry is a problem by construction. There is
 no branch left that can skip, because there is no branch.
 
+**Round 4** was not a parser bug but a DISAGREEMENT between the two validators:
+the schema declared `uniqueItems: true` for all four lists, the runtime parser
+pushed without checking, and `sameSet` compared through a `Set` — which collapsed
+the duplicate. A document the build rejects could therefore be `verified` at
+runtime.
+
+Walking the schema constraint by constraint afterwards found two more
+disagreements:
+
+- `dominance.violated: ""` — the schema reads an empty string (`minLength: 1`,
+  invalid); a reader that does not unquote saw the two-character literal `""` and
+  accepted it. Values are now unquoted, so both validators read the same bytes.
+  Booleans are exempt: `'false'` is the STRING "false" to YAML, not the boolean.
+- dead checks: two guards written here (an empty list item, an empty dominance
+  value) turned out to be unreachable, because the identifier fence and the
+  grammar already reject those inputs. They were removed with a note. A guard
+  that cannot fire reads as coverage and is worse than none.
+
+The lesson for the whole module: **two validators that disagree about what a
+valid document is are worse than one.** Any schema change has to be mirrored here
+deliberately — and a test asserts the parity for the constraints that exist today.
+
 The lesson: fixing "unknown keys are ignored" at one level does not fix it at the
 next one. A parser whose strictness is per-branch will have a branch that forgot;
 the only durable fix is a grammar with no soft path at all.
