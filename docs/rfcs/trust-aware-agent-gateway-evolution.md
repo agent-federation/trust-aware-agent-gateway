@@ -495,7 +495,35 @@ forward_jump_suspected      iff deviation_ms > max_forward_step_ms
 
   At restart there is no monotonic continuity, so a forward difference from the high-water cannot be distinguished from ordinary downtime. The status is then `unverified_after_restart`: time-sensitive required evidence is `UNKNOWN` and yields `needs_review`. There is no policy-level override in v1. A backward difference below `high_water - uncertainty_ms` is a rollback and is `UNKNOWN` as well.
 - An admissible forward step is at most `max_forward_step_ms`; a larger jump yields `UNKNOWN` and does not advance the high-water.
-- `clock_authority` is a configured principal, distinct from the evaluation requester, that may append a `clock_correction` record. A correction MUST contain: `correction_id`, `correction_seq`, the reason, evidence digests (unhealthy observations, bound violations), `covered_record_ids`, old and new high-water values, and the authorization reference.
+- `clock_authority` is a configured principal, distinct from the evaluation requester, that may append a `clock_correction` record. Its authorization is necessary but does **not** establish the underlying clock defect.
+- A record may be covered by a correction only when its clock basis is demonstrably defective:
+  - `clock_basis.health` at commit was not `healthy` and the defect class is one of `clock_rollback`, `clock_forward_jump`, `clock_source_disagreement`, `clock_unavailable`, `uncertainty_exceeded`; or
+  - `contradicted_by_trusted_time`: evidence proves that a record ordered later by `seq` has a trusted `evaluation_time` earlier than the covered record's time beyond the declared uncertainty, so the covered time is impossible under monotonic log order; or
+  - another proof-based criterion added by a future policy revision.
+  A record with `clock_trusted: true` and `health: healthy` can be covered only by a proof-based criterion such as `contradicted_by_trusted_time`, never by assertion or authority alone.
+- Each covered record entry binds `{record_id, record_digest, defect_code, evidence_digests}`. Every evidence digest must resolve to a verifiable object that binds the covered record digest and supports the defect criterion. An independent verifier recomputes the criterion. If any evidence is missing, unrelated or unverifiable, the correction is invalid, the effective high-water is unchanged, and `correction_unverifiable` is reported.
+
+Canonical correction identity:
+
+```text
+correction_body = {
+  schema: "tagw.clock-correction/1",
+  covered_records: [ { record_id, record_digest, defect_code,
+                       evidence_digests: [sorted lexicographically] }
+                     sorted by record_id ],
+  new_value,
+  old_high_water,
+  reason_code,
+  reason_text_digest,
+  clock_authority,
+  authorization_digest
+}
+correction_id = "urn:hash:sha256:" +
+  H(DS("tagw.clock-correction.v1") || JCS(correction_body))
+```
+
+`correction_seq` and `created_at` are assigned by the log and excluded from `correction_id`, so retries are deterministic.
+
 - Corrections are an **overlay**, never a mutation of history:
 
 ```text
@@ -509,11 +537,11 @@ effective_high_water = max(clock_epoch_base,
 
   - A correction can only invalidate records, never resurrect them: no operation sets `overlay_trusted` back to true.
   - A correction MUST NOT lower the effective value below the maximum `evaluation_time` of records that remain trusted and are not covered. It may lower the effective value only when no trusted record above `new_value` remains. A second correction that invalidates additional records may therefore lower the value further.
-  - `clock_epoch_base` is the **latest applied correction value**, not a running maximum: corrections are ordered by `correction_seq`, and each applied correction replaces the base. This is what permits a valid later correction to lower the effective high-water after further invalidation.
-  - `correction_id` is content-derived from the canonical correction body excluding `correction_seq` (covered record IDs sorted, `new_value`, evidence digest, authority reference). The log assigns `correction_seq`. Retrying the same `correction_id` is idempotent; two different bodies under one ID are a conflict and fail closed.
+  - `clock_epoch_base` is the **latest applied correction value**, not a running maximum: corrections are ordered by `correction_seq`, and each applied correction replaces the base.
+  - Repeated coverage: if a record is already covered, a later correction covering it MUST reference the prior `correction_id` and provide new evidence for a distinct defect interval; otherwise it is rejected as `duplicate_coverage`. Reapplying an identical correction is idempotent by `correction_id`.
   - Historical DecisionRecords keep their original `evaluation_time`, `clock_trusted` field and fingerprint. The overlay applies only to future evaluations; replay uses the original recorded values.
   - The overlay is recomputable from the committed log, so it is auditable and reproducible.
-  - Fixture: records at times 10:00 (trusted), 12:00 (trusted, faulty clock), 13:00 (trusted). Correction 1 covers 12:00 and sets base 10:30: effective = max(10:30, 13:00) = 13:00. Correction 2 covers 13:00 and sets base 10:45: effective = max(10:45, 10:00) = 10:45. The second correction validly lowers the value because all records above it are now invalidated.
+  - Fixture (sequential corrections with evidence): r1 10:00 trusted healthy; r2 12:00 committed with `clock_forward_jump` and evidence E1; r3 13:00 committed as healthy but contradicted by r4 10:20, which is trusted and ordered later, so 13:00 is impossible beyond uncertainty; evidence E2 binds r3 and r4. Correction 1 covers r2 with E1, base 10:30: effective = max(10:30, 13:00) = 13:00. Correction 2 covers r3 with E2, base 10:45: effective = max(10:45, 10:00) = 10:45. Negative fixtures: covering r1 by authority alone is rejected; covering r2 with evidence that does not bind r2 is rejected; a missing E1 makes the correction unverifiable; covering r2 again without new evidence is `duplicate_coverage`.
 - Replay of a historical decision uses the recorded values and does not apply later corrections to past records.
 - Not provided: protection against the host administrator or a compromised gateway account, an external trusted time authority, or a global time reference. The uncertainty and forward-step configuration are local trust inputs and may be misconfigured (residual).
 
@@ -622,6 +650,7 @@ Rules:
 - [ ] Declared provenance is distinguished from verified provenance; no adapter reports a pin it did not check.
 - [ ] The versioned conformance corpus in Section 12.1 exists in the repository and is executable without reference-gateway internals. **This is a ratification blocker until it exists.**
 - [ ] Clock health is derived from the previous observation (not the high-water); `unverified_after_restart` yields `needs_review` with no policy override; Section 7.6 and Section 8.5 use the same `effective_high_water`; sequential corrections are tested, including a valid second correction that lowers the effective value after invalidating additional records.
+- [ ] A clock correction can cover a record only with verifiable defect evidence bound to that record; authority alone is insufficient; negative fixtures (healthy record, unrelated evidence, missing evidence, duplicate coverage) are tested; `correction_id` uses the complete canonical preimage excluding `correction_seq` and `created_at`.
 - [ ] Conflict policy is restricted to `needs_review`; rejection on conflict requires an explicit `no_conflict` rule.
 - [ ] Provenance records per-assertion basis, including adapter identity, and represents mixed verification states without a global flag.
 - [ ] Independent verifier scope agreed.
@@ -652,3 +681,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Rev 9 (PR review F-01–F-07): closed enums and validity constraints for conflict and freshness policy; normative temporal verdict-to-outcome table; clock contract with correction authority and limits; declared-versus-verified evidence provenance; audit-only review snapshot separation reaffirmed; versioned conformance corpus requirements.
 - Rev 10 (second-round review F-08–F-11): conflict policy restricted to `needs_review` (rejection on conflict requires an explicit `no_conflict` rule); clock health measured against the previous observation with restart semantics; clock-correction overlay defined; provenance schema made per-assertion consistent, including adapter identity.
 - Rev 11 (review F-12–F-13): restart clock status fixed to `UNKNOWN -> needs_review` with no policy override; Section 7.6 now uses the same `effective_high_water` as Section 8.5; `clock_epoch_base` is the latest applied correction value, with ordering, idempotency and a sequential-correction fixture.
+- Rev 12 (review F-14): a clock correction may cover a record only with verifiable defect evidence bound to that record; authority alone is insufficient; complete `correction_id` preimage and repeated-coverage rules defined; negative fixtures added.
