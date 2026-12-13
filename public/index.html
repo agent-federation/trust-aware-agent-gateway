@@ -149,6 +149,11 @@
             </p>
             <p class="trust-note" id="trust-note"></p>
           </article>
+
+          <details class="card card-wide raw-json">
+            <summary>Raw decision JSON (for agents / debugging)</summary>
+            <pre id="raw-json" class="raw-pre"></pre>
+          </details>
         </div>
       </section>
 
@@ -219,6 +224,11 @@
     </main>
 
     <footer class="wrap foot">
+      <p class="legend">
+        <span class="kv-key">Status vocabulary</span>:
+        <code>ok</code> · <code>failed</code> · <code>insufficient</code> · <code>unavailable</code> ·
+        <code>error</code> · <code>not_requested</code> · <code>unknown</code>
+      </p>
       <p>
         Source:
         <a href="https://github.com/agent-federation/trust-aware-agent-gateway">trust-aware-agent-gateway</a>

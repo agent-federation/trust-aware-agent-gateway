@@ -237,6 +237,8 @@ function renderDecision(decision, scenario) {
   renderList($("limitations"), decision.limitations, "No limitations recorded for this decision.");
   renderList($("resolution-errors"), decision.resolutionErrors, "None: every reference resolved.");
   renderReproducibility(decision);
+  const raw = $("raw-json");
+  if (raw) raw.textContent = JSON.stringify(decision, null, 2);
 
   result.classList.remove("flash");
   void result.offsetWidth;
