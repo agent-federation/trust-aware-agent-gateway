@@ -516,6 +516,9 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
       // Issue #23: no signed evidence in this fixture — `null` is a value.
       signedEvidence: null,
       assessorVerdicts: null,
+      // Issue #62: no trust snapshot in this unit fixture; the orchestrator
+      // always supplies one.
+      trustSnapshot: null,
     };
     const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
     const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });

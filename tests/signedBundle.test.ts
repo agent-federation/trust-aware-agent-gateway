@@ -34,8 +34,8 @@ import {
   deploymentEnvironment,
   findTrustedKey,
   KEY_AUTHORIZATION_POLICY_VERSION,
-  TRUSTED_KEYS,
 } from "../src/trustRoots.js";
+import { DEMO_TRUST_KEYS } from "./trustFixture.js";
 
 /**
  * Asserts that parsing refuses `value`, and that the reason is among `problems`.
@@ -307,31 +307,38 @@ describe("#23: RFC 8785 canonicalisation", () => {
 // ---- verification vs authorization (separate outcomes) --------------------
 
 describe("#23: signature verification and key authorization are separate", () => {
-  test("the pinned trust root is non-empty and every key is usable", () => {
-    expect(TRUSTED_KEYS.length).toBeGreaterThan(0);
-    for (const key of TRUSTED_KEYS) {
+  test("the snapshot trust root is non-empty and every key is usable", () => {
+    expect(DEMO_TRUST_KEYS.length).toBeGreaterThan(0);
+    for (const key of DEMO_TRUST_KEYS) {
       expect(key.keyId.length).toBeGreaterThan(0);
       expect(key.scopes.length).toBeGreaterThan(0);
     }
-    expect(findTrustedKey(DEMO_KEY_ID).kind).toBe("found");
-    expect(findTrustedKey("nope").kind).toBe("unknown");
+    expect(findTrustedKey(DEMO_KEY_ID, DEMO_TRUST_KEYS).kind).toBe("found");
+    expect(findTrustedKey("nope", DEMO_TRUST_KEYS).kind).toBe("unknown");
   });
 
   test("a key that exists but lacks the scope is NOT-AUTHORIZED, not unknown", () => {
     // The distinction matters: unknown means "we do not know this key";
     // not-authorized means "we know it, it may not do this".
-    const outcome = authorizeKey(DEMO_KEY_ID, "assessor-verdict");
+    const outcome = authorizeKey(DEMO_KEY_ID, "assessor-verdict", "demo", DEMO_TRUST_KEYS);
     expect(outcome.kind).toBe("not-authorized");
     if (outcome.kind === "not-authorized") expect(outcome.reason).toContain("not authorized for scope");
   });
 
   test("an unknown key is reported as unknown-key", () => {
-    expect(authorizeKey("somebody:else", "target-evidence").kind).toBe("unknown-key");
+    expect(authorizeKey("somebody:else", "target-evidence", "demo", DEMO_TRUST_KEYS).kind).toBe(
+      "unknown-key",
+    );
   });
 
   test("valid signature + authorized key => eligible", () => {
     const bundle = signBundle(payloadFor(), DEMO_KEY_ID, testKeyPair().privateSeed);
-    const verification = verifyBundle(parseBundle(JSON.parse(JSON.stringify(bundle))));
+    const verification = verifyBundle(
+      parseBundle(JSON.parse(JSON.stringify(bundle))),
+      "demo",
+      undefined,
+      DEMO_TRUST_KEYS,
+    );
     // Signed with a throwaway key, so the signature must NOT verify against the
     // pinned demo key — proving the check uses the trust root, not the bundle.
     expect(verification.signature.status).toBe("invalid");
@@ -340,7 +347,12 @@ describe("#23: signature verification and key authorization are separate", () =>
 
   test("a bad signature is INVALID while the key stays authorized (outcomes reported apart)", () => {
     const bundle = signBundle(payloadFor(), DEMO_KEY_ID, testKeyPair().privateSeed);
-    const verification = verifyBundle(parseBundle(JSON.parse(JSON.stringify(bundle))));
+    const verification = verifyBundle(
+      parseBundle(JSON.parse(JSON.stringify(bundle))),
+      "demo",
+      undefined,
+      DEMO_TRUST_KEYS,
+    );
     expect(verification.signature.status).toBe("invalid");
     expect(verification.authorization.kind).toBe("authorized");
     expect(verification.eligible).toBe(false);
@@ -348,7 +360,12 @@ describe("#23: signature verification and key authorization are separate", () =>
 
   test("an unknown keyId makes the signature unverifiable, and authorization unknown", () => {
     const bundle = signBundle(payloadFor(), "made:up", testKeyPair().privateSeed);
-    const verification = verifyBundle(parseBundle(JSON.parse(JSON.stringify(bundle))));
+    const verification = verifyBundle(
+      parseBundle(JSON.parse(JSON.stringify(bundle))),
+      "demo",
+      undefined,
+      DEMO_TRUST_KEYS,
+    );
     expect(verification.authorization.kind).toBe("unknown-key");
     expect(verification.signature.status).toBe("invalid");
     const signature = verification.signature;
@@ -772,8 +789,8 @@ describe("#23: the ceiling rule is lifted by facts, not by a declared mode", () 
 
 describe("#23 F-02: a demo key is not a production trust anchor", () => {
   test("the demo key is authorized in demo and refused in production", () => {
-    expect(authorizeKey(DEMO_KEY_ID, "target-evidence", "demo").kind).toBe("authorized");
-    const prod = authorizeKey(DEMO_KEY_ID, "target-evidence", "production");
+    expect(authorizeKey(DEMO_KEY_ID, "target-evidence", "demo", DEMO_TRUST_KEYS).kind).toBe("authorized");
+    const prod = authorizeKey(DEMO_KEY_ID, "target-evidence", "production", DEMO_TRUST_KEYS);
     expect(prod.kind).toBe("not-authorized");
     if (prod.kind === "not-authorized") {
       expect(prod.reason).toContain('"demo" environment');
@@ -825,8 +842,8 @@ describe("#23 F-02: a demo key is not a production trust anchor", () => {
         readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
       ),
     );
-    const inDemo = verifyBundle(bundle, "demo");
-    const inProduction = verifyBundle(bundle, "production");
+    const inDemo = verifyBundle(bundle, "demo", undefined, DEMO_TRUST_KEYS);
+    const inProduction = verifyBundle(bundle, "production", undefined, DEMO_TRUST_KEYS);
 
     // The SIGNATURE is identical in both — the bytes are the same bytes.
     expect(inDemo.signature.status).toBe("valid");
@@ -1057,8 +1074,8 @@ describe("#23 F-03: the raw bundle identity survives a canonicalization failure"
         readFileSync(path.join(REPO_ROOT, "fixtures/evidence/demo-analysis-agent.bundle.json"), "utf8"),
       ),
     );
-    const withoutRaw = verifyBundle(bundle, "demo");
-    const withRaw = verifyBundle(bundle, "demo", "sha256:rawbytes");
+    const withoutRaw = verifyBundle(bundle, "demo", undefined, DEMO_TRUST_KEYS);
+    const withRaw = verifyBundle(bundle, "demo", "sha256:rawbytes", DEMO_TRUST_KEYS);
     expect(withRaw.bundleDigest).toBe("sha256:rawbytes");
     expect(withoutRaw.bundleDigest).not.toBe("sha256:rawbytes");
     // The payload digest is unaffected: it is what the signature covers.

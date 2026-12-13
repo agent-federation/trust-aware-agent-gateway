@@ -57,8 +57,9 @@ verification failure is a limitation, never a finding about the target. Two
 assessors that disagree are both reported and the gateway resolves neither — see
 `docs/SIGNED-EVIDENCE.md`.
 
-What this still is **not**: a trust *system*. There are two pinned demo keys, no
-rotation or revocation, and no policy that makes one assessor outrank another.
+What this still is **not**: a trust *system*. There are two demo assessor keys
+(delivered by the signed trust snapshot, so rotation and revocation are now
+possible, Issue #62), and no policy that makes one assessor outrank another.
 
 ### 6b. Runtime task/target registries — **Phase 1 and 2 implemented (Issues #45, #23)**
 The built-in registry is code and the runtime registry is file-loaded through a
@@ -67,26 +68,43 @@ evidence was declared, not verified.
 
 Phase 2 landed with #23: a runtime entry may now declare
 `attestation: "detached-signature"`, and the ceiling is lifted only when the
-bundle's signature verifies against a key in the pinned trust root, that key is
-authorized for the scope, and the bundle describes this very target
-(`src/signedBundle.ts`, `src/trustRoots.ts`). A failure keeps the cap and is an
-`error`, never a `rejected`. See `docs/SIGNED-EVIDENCE.md`.
+bundle's signature verifies against a key in the active trust-config snapshot,
+that key is authorized for the scope, and the bundle describes this very target
+(`src/signedBundle.ts`, `src/trustSnapshot.ts`). A failure keeps the cap and is
+an `error`, never a `rejected`. See `docs/SIGNED-EVIDENCE.md`.
 
 ### 7. Signed evidence bundles — **implemented for target evidence (Issue #23)**
 Target evidence can be attested by a detached Ed25519 signature over an RFC 8785
 (JCS) canonical payload; verification, key authorization and target binding are
 three separate outcomes, and only all three together remove the runtime verdict
-ceiling. Keys are pinned in code, never supplied by a registry.
+ceiling. Keys are delivered by a signed trust snapshot (authority pinned in
+code), never supplied by a registry.
 
 What is **not** done, and should not be read into it:
 
 - a signature says "these bytes were signed by this key". It does not make
   evidence true, and it does not by itself produce `accepted`;
 - assessor verdicts are not yet signable — that is the remaining half of #6;
-- the key set is static: no rotation, revocation, expiry or multi-signature
-  (`docs/SIGNED-EVIDENCE.md` states this and the operational consequence);
+- multi-signature is not supported, and the snapshot authority itself is static
+  for the build: rotating it still requires a release (`docs/SIGNED-EVIDENCE.md`
+  states this and the operational consequence);
 - Wellknown's keyed task receipts (`POST /receipts/verify`) need network access
   and remain unused; the core demo is network-free by design.
+
+### 7b. Trust-config snapshots — **MVP implemented (Issue #62)**
+
+Operational keys are no longer compiled in. `src/trustRoots.ts` pins only the
+snapshot authority; a JCS-canonicalised, DSSE-PAE-signed snapshot carries the
+keys, their scopes and validity windows plus a revocation list. Verification is
+offline against the evaluation instant, hash-chained and epoch-monotonic, and
+any failure yields no keys and a structured `ERR_TRUST_SNAPSHOT_*` code instead
+of a fallback. The snapshot digest is part of `decisionId`, and the accepted
+head is persisted in the audit ledger so rollback protection survives restarts.
+`POST /api/trust-snapshot` hot-reloads a verified snapshot.
+
+Deferred to the full RFC #29 design: a contiguous revocation journal with a
+signed head statement, clock-correction witness overlays, and historical
+key-validity replay at past instants.
 
 ### 8. `demo.strict.local_acceptance` profile — **implemented (Issue #24)**
 UIA §9 Local Acceptance semantics (accepting domain, context scope, grounding

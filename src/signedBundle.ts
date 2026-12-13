@@ -288,7 +288,7 @@ function readJsonString(text: string, start: number): { value: string; next: num
  * Values are skipped structurally: a string is consumed as a string wherever it
  * appears, so repeated string VALUES in an array are never mistaken for keys.
  */
-function assertNoDuplicateKeys(text: string, at: string): void {
+export function assertNoDuplicateJsonKeys(text: string, at: string): void {
   type Frame =
     | { kind: "object"; keys: Set<string>; expectKey: boolean }
     // An array never has keys; keeping it as its own frame is what stops a
@@ -350,7 +350,7 @@ export function parseBundleText(text: string, at = "bundle"): SignedBundle {
       error instanceof Error ? error.message : String(error),
     ]);
   }
-  assertNoDuplicateKeys(text, at);
+  assertNoDuplicateJsonKeys(text, at);
   return parseBundleValue(value);
 }
 
@@ -433,11 +433,15 @@ function parseBundleValue(value: unknown): SignedBundle {
  *   document that was presented — including when canonicalisation fails and no
  *   stable re-serialisation exists. Omitting it falls back to hashing a
  *   canonical re-serialisation, which is only correct for well-formed input.
+ * @param keys the ACTIVE operational key set (Issue #62). Defaults to empty: no
+ *   key is trusted unless the caller supplies the verified trust snapshot's
+ *   keys, so a missing snapshot cannot fall back to an older trust root.
  */
 export function verifyBundle(
   bundle: SignedBundle,
   environment: DeploymentEnvironment = deploymentEnvironment(),
   rawDigest?: string,
+  keys: readonly TrustedKey[] = [],
 ): BundleVerification {
   let bytes: Uint8Array;
   try {
@@ -453,7 +457,7 @@ export function verifyBundle(
       // spelling (escape forms, key order, whitespace) are two documents.
       bundleDigest: rawDigest ?? sha256Hex(JSON.stringify(bundle)),
       signature: { status: "invalid", reason: `payload is not canonicalisable: ${reason}` },
-      authorization: authorizeKey(bundle.keyId, "target-evidence", environment),
+      authorization: authorizeKey(bundle.keyId, "target-evidence", environment, keys),
       key: null,
       policyVersion: KEY_AUTHORIZATION_POLICY_VERSION,
       environment,
@@ -471,7 +475,7 @@ export function verifyBundle(
         signature: bundle.signature,
       }),
     );
-  const authorization = authorizeKey(bundle.keyId, "target-evidence", environment);
+  const authorization = authorizeKey(bundle.keyId, "target-evidence", environment, keys);
   const key = authorization.kind === "unknown-key" ? null : authorization.key;
 
   const signature = verifySignature(bundle, bytes, key);

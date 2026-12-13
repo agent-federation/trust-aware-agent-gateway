@@ -24,7 +24,13 @@ import path from "node:path";
 // is a demo concern, not part of the evaluation path.
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from "./assessors.js";
-import { type AuditRecord, FileAuditLedger, verifyChain } from "./audit.js";
+import {
+  FileAuditLedger,
+  type LedgerRecord,
+  readTrustSnapshotHeadFromLedger,
+  type TrustSnapshotHeadEntry,
+  verifyChain,
+} from "./audit.js";
 import {
   LIVE_DISCOVERY_FLAG,
   LIVE_LIMITATIONS,
@@ -34,7 +40,15 @@ import {
 import { createGatewayServer as createMcpGatewayServer } from "./mcpServer.js";
 import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
 import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs } from "./registry.js";
-import { deploymentEnvironment } from "./trustRoots.js";
+import { deploymentEnvironment, type SnapshotAuthorityKey } from "./trustRoots.js";
+import {
+  DEFAULT_TRUST_SNAPSHOT_PATH,
+  loadTrustSnapshotRuntime,
+  parseTrustSnapshotText,
+  resolveTrustSnapshot,
+  TrustSnapshotError,
+  type TrustSnapshotRuntime,
+} from "./trustSnapshot.js";
 
 export const DEMO_SERVER_VERSION = "0.1.0";
 
@@ -43,6 +57,15 @@ export const DEMO_NOW = 1_700_000_000_000;
 
 /** Upper bound for one POST /api/evaluate body. Far above any bounded request. */
 export const MAX_REQUEST_BYTES = 16 * 1024;
+/**
+ * Upper bound for one POST /api/trust-snapshot body.
+ *
+ * The snapshot is a small signed JSON document (a handful of public keys), so
+ * this is generous; it exists because the endpoint is unauthenticated at the
+ * transport level and must not be a memory amplifier. The signature is what
+ * authorizes the content, not the size.
+ */
+export const MAX_TRUST_SNAPSHOT_BYTES = 64 * 1024;
 /** Upper bound for invocations in one request; the UI sends one. */
 export const MAX_INVOCATIONS = 8;
 export const MAX_INVOCATION_ID_LENGTH = 64;
@@ -186,6 +209,33 @@ export interface DemoServerOptions {
   /** Maximum evaluations running at once; requests over it get 429. */
   readonly maxConcurrentEvaluations?: number;
   readonly checkoutCacheDir?: string;
+  /** Repo-relative path of the trust-config snapshot. Default: fixtures/trust-snapshot.json. */
+  readonly trustSnapshotPath?: string;
+  /**
+   * TEST SEAM: an authority set whose private halves a test controls, so a
+   * hot-reload can be exercised end to end. Production omits it and the pinned
+   * authorities in src/trustRoots.ts are the only ones accepted.
+   */
+  readonly trustSnapshotAuthorityKeys?: readonly SnapshotAuthorityKey[];
+  /** Deployment pin of the exact genesis digest (default: sha256:genesis). */
+  readonly trustSnapshotGenesisDigest?: string;
+}
+
+/**
+ * What an evaluation is handed. Deliberately not the HTTP request: no header,
+ * no path, no ledger handle reaches the evaluator.
+ */
+export interface DemoEvaluationConfig {
+  readonly now: number;
+  readonly cbRepoRoot: string;
+  readonly uiaRoot: string;
+  /**
+   * Issue #62: the trust configuration active when this evaluation was
+   * ADMITTED. Captured before the evaluation starts, so a hot reload that lands
+   * while a long evaluation runs cannot change the snapshot under it: every
+   * decision stays bound to the snapshot that was active during evaluation.
+   */
+  readonly trustSnapshotRuntime: TrustSnapshotRuntime;
 }
 
 /**
@@ -430,9 +480,11 @@ export interface AuditView {
 /** The ledger as the page shows it: verdict first, then the most recent records. */
 export function readAuditView(ledgerPath: string, tail: number): AuditView {
   const ledger = new FileAuditLedger(ledgerPath);
-  let records: readonly AuditRecord[];
+  let records: readonly LedgerRecord[];
   try {
-    records = ledger.list();
+    // Every record kind, not only decisions: the chain covers both, and
+    // verifying decisions alone would report VERIFIED on a gap.
+    records = ledger.listAll();
   } catch (error) {
     return {
       path: ledgerPath,
@@ -479,7 +531,7 @@ export interface DemoServerDeps {
    */
   readonly evaluate?: (
     request: DelegationRequest,
-    config: { now: number; cbRepoRoot: string; uiaRoot: string },
+    config: DemoEvaluationConfig,
   ) => Promise<DelegationDecision>;
   /**
    * Persists one decision the server is about to return. Injectable so tests can
@@ -487,6 +539,11 @@ export interface DemoServerDeps {
    * decisions. Defaults to appending through a FileAuditLedger.
    */
   readonly persist?: (decision: DelegationDecision, ledgerPath: string) => void;
+  /**
+   * Persists an accepted trust-snapshot head (Issue #62). The head is durable
+   * BEFORE the in-memory swap, so a crash cannot lose the rollback floor.
+   */
+  readonly persistTrustSnapshot?: (entry: TrustSnapshotHeadEntry, ledgerPath: string) => void;
   readonly auditView?: (ledgerPath: string, tail: number) => AuditView;
 }
 
@@ -602,9 +659,12 @@ function parseTail(url: URL): number | null {
 }
 
 /** Reads the body with a hard byte cap; never buffers more than the cap allows. */
-async function readBoundedBody(request: Request): Promise<{ ok: true; text: string } | { ok: false }> {
+async function readBoundedBody(
+  request: Request,
+  cap: number = MAX_REQUEST_BYTES,
+): Promise<{ ok: true; text: string } | { ok: false }> {
   const declared = request.headers.get("content-length");
-  if (declared !== null && Number(declared) > MAX_REQUEST_BYTES) {
+  if (declared !== null && Number(declared) > cap) {
     return { ok: false };
   }
   const body = request.body;
@@ -620,7 +680,7 @@ async function readBoundedBody(request: Request): Promise<{ ok: true; text: stri
       if (done) break;
       if (value === undefined) continue;
       total += value.byteLength;
-      if (total > MAX_REQUEST_BYTES) {
+      if (total > cap) {
         await reader.cancel();
         return { ok: false };
       }
@@ -660,6 +720,51 @@ export function createHandler(
       new FileAuditLedger(target).append(decision);
     });
   const logger = deps.logger ?? defaultLogger;
+  const evaluationNow = options.now ?? DEMO_NOW;
+  const trustSource = options.trustSnapshotPath ?? DEFAULT_TRUST_SNAPSHOT_PATH;
+
+  // Issue #62: the rollback floor comes from the append-only ledger, so a
+  // restart does not reset it. An equivocation (two digests at one epoch) is
+  // never resolved by picking a side: the head becomes unusable and every
+  // snapshot is refused until an operator resolves the ledger.
+  const persistedHead = readTrustSnapshotHeadFromLedger(ledgerPath);
+  if (persistedHead.warning !== null) {
+    safeLog(logger, { route: "startup", outcome: "trust_head_warning", detail: persistedHead.warning });
+  }
+  if (persistedHead.problem !== null) {
+    safeLog(logger, { route: "startup", outcome: "trust_head_conflict", detail: persistedHead.problem });
+  }
+  let activeTrust: TrustSnapshotRuntime = loadTrustSnapshotRuntime(
+    REPO_ROOT,
+    trustSource,
+    persistedHead.problem === null
+      ? { epoch: persistedHead.epoch, digest: persistedHead.digest }
+      : { epoch: Number.MAX_SAFE_INTEGER, digest: null },
+    {
+      ...(options.trustSnapshotAuthorityKeys === undefined
+        ? {}
+        : { authorityKeys: options.trustSnapshotAuthorityKeys }),
+      ...(options.trustSnapshotGenesisDigest === undefined
+        ? {}
+        : { genesisDigest: options.trustSnapshotGenesisDigest }),
+    },
+  );
+  // The chain TIP is the loaded snapshot's epoch when it verifies against the
+  // persisted head; the persisted head is the rollback FLOOR and may be lower
+  // on a first run. Probe at the snapshot's own issued_at: this is a continuity
+  // check, not a freshness one (freshness is judged per evaluation), and it must
+  // not depend on whether the snapshot happens to be expired right now.
+  if (activeTrust.snapshot !== null) {
+    const chainProbe = resolveTrustSnapshot(activeTrust, activeTrust.snapshot.issued_at);
+    if (chainProbe.ok) {
+      activeTrust = { ...activeTrust, head: { epoch: chainProbe.epoch, digest: chainProbe.digest } };
+    }
+  }
+  const persistTrustSnapshot =
+    deps.persistTrustSnapshot ??
+    ((entry: TrustSnapshotHeadEntry, target: string): void => {
+      new FileAuditLedger(target).appendTrustSnapshot(entry);
+    });
 
   // Admission control. A slot represents an evaluation that is actually
   // consuming resources (a CB child process, a temp workspace, the UIA call),
@@ -684,10 +789,14 @@ export function createHandler(
       return null;
     }
     inFlight += 1;
+    // Captured at admission: a hot reload that lands while this evaluation is
+    // running must not change the snapshot it was evaluated under.
+    const trustAtAdmission = activeTrust;
     const evaluation = evaluate(request, {
-      now: options.now ?? DEMO_NOW,
+      now: evaluationNow,
       cbRepoRoot: options.cbRepoRoot,
       uiaRoot: options.uiaRoot,
+      trustSnapshotRuntime: trustAtAdmission,
     });
     // The slot is released here, attached to the evaluation — not to the HTTP
     // request. `finally` on this chain runs even when nobody is waiting any
@@ -863,6 +972,136 @@ export function createHandler(
       );
     }
     return toResponse({ status: 200, body: bodyJson, headers: JSON_HEADERS });
+  }
+
+  /** The active trust configuration as an operator (or the page) can read it. */
+  function trustSnapshotView(): Record<string, unknown> {
+    const verification = resolveTrustSnapshot(activeTrust, new Date(evaluationNow).toISOString());
+    const base = { source: activeTrust.source, head: activeTrust.head };
+    return verification.ok
+      ? {
+          ...base,
+          status: "active",
+          epoch: verification.epoch,
+          digest: verification.digest,
+          issuedAt: verification.issuedAt,
+          expiresAt: verification.expiresAt,
+          authorityKeyId: verification.authorityKeyId,
+          activeKeyIds: verification.keys.map((key) => key.keyId),
+          revokedKeyIds: verification.revokedKeyIds,
+        }
+      : {
+          ...base,
+          status: "invalid",
+          code: verification.code,
+          detail: verification.detail,
+          epoch: verification.epoch,
+          documentDigest: verification.documentDigest,
+          problems: verification.problems,
+        };
+  }
+
+  /**
+   * Issue #62: accepts a new signed snapshot.
+   *
+   * There is no authentication at the transport level on purpose: the Ed25519
+   * signature by a pinned snapshot authority IS the authorization, and the
+   * monotonic epoch against the persisted head is the anti-rollback check. The
+   * body is bounded, strictly parsed (unknown fields and duplicate keys are
+   * refused) and verified before anything is swapped.
+   */
+  async function handleTrustSnapshot(request: Request, requestId: string): Promise<Response> {
+    const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (mediaType !== "application/json") {
+      return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
+    }
+    const body = await readBoundedBody(request, MAX_TRUST_SNAPSHOT_BYTES);
+    if (!body.ok) {
+      return toResponse(
+        failure(
+          413,
+          "request_too_large",
+          `Trust snapshot body exceeds ${String(MAX_TRUST_SNAPSHOT_BYTES)} bytes.`,
+        ),
+      );
+    }
+    let snapshot: ReturnType<typeof parseTrustSnapshotText>;
+    try {
+      snapshot = parseTrustSnapshotText(body.text, "trust snapshot");
+    } catch (error) {
+      return toResponse(
+        failure(400, "ERR_TRUST_SNAPSHOT_INVALID", error instanceof Error ? error.message : String(error), {
+          problems: error instanceof TrustSnapshotError ? error.problems : [],
+        }),
+      );
+    }
+
+    const candidate: TrustSnapshotRuntime = { ...activeTrust, snapshot, loadProblem: null };
+    const verification = resolveTrustSnapshot(candidate, new Date(evaluationNow).toISOString());
+    if (!verification.ok) {
+      safeLog(logger, {
+        requestId,
+        route: "/api/trust-snapshot",
+        outcome: "refused",
+        code: verification.code,
+        epoch: verification.epoch,
+      });
+      // A rollback or a stale snapshot is a conflict with current state (409);
+      // a malformed/unauthorized one is a bad request (400). Both change nothing.
+      const status = verification.code === "ERR_TRUST_SNAPSHOT_INVALID" ? 400 : 409;
+      return toResponse(
+        failure(status, verification.code, verification.detail, { problems: verification.problems }),
+      );
+    }
+
+    // Durable head BEFORE the swap. A crash after this line replays the head on
+    // restart (the old snapshot is then refused as a rollback); a crash before
+    // it loses nothing.
+    try {
+      persistTrustSnapshot(
+        {
+          digest: verification.digest,
+          epoch: verification.epoch,
+          issuedAt: verification.issuedAt,
+          expiresAt: verification.expiresAt,
+          reason: "hot-reload",
+        },
+        ledgerPath,
+      );
+    } catch (error) {
+      safeLog(logger, {
+        requestId,
+        route: "/api/trust-snapshot",
+        outcome: "persistence_failed",
+        exception: exceptionDetail(error),
+      });
+      return toResponse(
+        failure(503, "trust_snapshot_persistence_failed", publicReason(error), {
+          note: "The snapshot was valid but its head could not be recorded, so it was not activated.",
+        }),
+      );
+    }
+
+    activeTrust = { ...candidate, head: { epoch: verification.epoch, digest: verification.digest } };
+    safeLog(logger, {
+      requestId,
+      route: "/api/trust-snapshot",
+      outcome: "accepted",
+      epoch: verification.epoch,
+      digest: verification.digest,
+      authorityKeyId: verification.authorityKeyId,
+      activeKeys: verification.keys.length,
+    });
+    return toResponse(
+      json(200, {
+        accepted: true,
+        epoch: verification.epoch,
+        digest: verification.digest,
+        authorityKeyId: verification.authorityKeyId,
+        activeKeyIds: verification.keys.map((key) => key.keyId),
+        revokedKeyIds: verification.revokedKeyIds,
+      }),
+    );
   }
 
   function trustBasisView(): Record<string, unknown> {
@@ -1056,6 +1295,17 @@ export function createHandler(
           return toResponse(failure(405, "method_not_allowed", "POST only."));
         }
         return await handleEvaluate(request, requestId);
+      }
+      // Issue #62: the trust-configuration surface. GET is a read-only view of
+      // the active snapshot; POST is the signed hot reload.
+      if (route === "/api/trust-snapshot") {
+        if (method === "GET") {
+          return toResponse(json(200, trustSnapshotView()));
+        }
+        if (method !== "POST") {
+          return toResponse(failure(405, "method_not_allowed", "GET or POST only."));
+        }
+        return await handleTrustSnapshot(request, requestId);
       }
       if (route === "/api/audit" || route === "/api/audit/") {
         if (method !== "GET") {
