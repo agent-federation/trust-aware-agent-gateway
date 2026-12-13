@@ -203,7 +203,8 @@ DecisionRecord = {
              policy_profile: { id, revision, digest } },
   evidence: [{ evidence_type, digest, source_revision, issuer?, native_id? }],
   inputs_manifest_digest,
-  trust_policy_digest, review_snapshot_digest?,
+  trust_policy_digest,
+  review_snapshot_digest?,   // audit metadata only; not a fingerprint input
   temporal: { evaluation_time, clock_basis,
               per_item_claims_used, freshness_policy_digest,
               revocation_as_of[] },
@@ -211,7 +212,6 @@ DecisionRecord = {
                cb_revision, uia_revision, runtime_version },
   outcome, rule_outcomes: [{ rule, status, basis, reason_code }],
   reasons, limitations, conflicts,
-  commit_status,
   supersedes?,
   authorization: { is_authorization: false, note }
 }
@@ -222,16 +222,15 @@ DecisionRecord = {
 ```text
 decision_fingerprint =
   H(DS("tagw.decision-fingerprint.v1") || JCS({
-    schema,
+    schema: "tagw.decision-fingerprint/1",
     request_digest,
     evidence_digests: [sorted urn:hash:sha256 values],
     inputs_manifest_digest,
     trust_policy_digest,
-    review_snapshot_digest,        // null when absent
-    temporal_inputs_digest,        // evaluation_time, clock_basis, revocation_as_of
+    temporal_inputs_digest,
     policy_profile_digest,
     outcome,
-    rule_outcome_digests: [sorted by rule id]
+    rule_outcome_digests: [one per rule, ordered by rule id]
   }))
 ```
 
@@ -245,8 +244,99 @@ evaluation_event_id =
 ```
 
 - `decision_fingerprint` excludes evaluator build identity and wall-clock event time. `evaluation_event_id` includes them.
+- `review_snapshot_digest` is **audit metadata**, not part of the semantic fingerprint, because human review is display/audit-only in v1 (Section 10). If a later profile makes acceptance decision-bearing, that profile must add its snapshot to the semantic inputs explicitly.
 - `decision_fingerprint` is **not** the current implementation's `decisionId`, which hashes request + checks + decision + `evaluatedAt` and is truncated. Whether `decisionId` is replaced or kept as a separate display identifier is an implementation decision; the RFC requires the fingerprint above.
 - Both use full cryptographic digests, RFC 8785 JCS and domain separation.
+
+### 7.5.1 Canonical primitives and component digests
+
+- `H(x)` = SHA-256 over bytes `x`, rendered lowercase hex.
+- `DS(tag)` = UTF-8 bytes of `tag` followed by `0x00`.
+- `digest(tag, value)` = `"urn:hash:sha256:" + H(DS(tag) + JCS(value))`.
+- `JCS(value)` = RFC 8785 canonical JSON over I-JSON. In v1: object keys sorted by Unicode code point; no insignificant whitespace; integers only (no floats); strings NFC with no unpaired surrogates; timestamps are RFC 3339 UTC strings; booleans and `null` as JSON literals.
+- Absent values are represented as `null`; keys are never omitted from a canonical object whose schema declares them.
+- Arrays are sorted only where the definition says so; otherwise their order is significant.
+
+Component definitions:
+
+```text
+request_digest = digest("tagw.request.v1", {
+  task_ref, target_ref, invocations, policy_profile,
+  include_wellknown_observation: <boolean or null>
+})
+  // invocations preserve caller order; each is
+  // { id, payload_kind, relations: { target_task } }
+
+inputs_manifest_digest = digest("tagw.inputs-manifest.v1",
+  [ {kind, id, digest} sorted by (kind, id) ])
+
+temporal_inputs_digest = digest("tagw.temporal-inputs.v1", {
+  evaluation_time,
+  clock_basis: { source, uncertainty_ms, health },
+  revocation_as_of: [ {source_id, as_of, head_digest, availability}
+                      sorted by source_id ]
+})
+
+rule_outcome_digest(rule) = digest("tagw.rule-outcome.v1",
+  { rule, status, basis, reason_code })
+```
+
+`evidence_digests` are the `EvidenceRef.digest` values sorted lexicographically as strings. `rule_outcome_digests` is the digest per rule, in ascending order of `rule` id.
+
+**Fixture vector (checkable).** Input:
+
+```json
+{
+  "request": {
+    "task_ref": "task:demo.analysis",
+    "target_ref": "target:demo.analysis-agent",
+    "invocations": [{ "id": "INVOKE-001", "payload_kind": "dataset-ref",
+                      "relations": { "target_task": "TASK-ANALYSIS" } }],
+    "policy_profile": "demo.strict",
+    "include_wellknown_observation": null
+  },
+  "evidence_digests": [
+    "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+    "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451"
+  ],
+  "manifest_entries": [
+    { "kind": "policy", "id": "demo.strict", "digest": "urn:hash:sha256:af08a1c640d06273855d5effed69325f201e944f8be52a8f8a41db2f194c5fa8" },
+    { "kind": "request", "id": "tagw.request.v1", "digest": "<request_digest below>" },
+    { "kind": "trust", "id": "domain-a/demo", "digest": "urn:hash:sha256:770ce2a0fba9c36e056cbe3e2d9eca09520b4345c3690a8a8a2b68199d45e478" }
+  ],
+  "temporal": {
+    "evaluation_time": "2026-12-12T22:00:00Z",
+    "clock_basis": { "source": "host-utc", "uncertainty_ms": 50, "health": "healthy" },
+    "revocation_as_of": [{ "source_id": "review-store", "as_of": "2026-12-12T21:59:00Z",
+                           "head_digest": "urn:hash:sha256:577f785dc4e741e5b1ad74928e855d0f81124305ad674338706cbb06919059b5",
+                           "availability": "available" }]
+  },
+  "trust_policy_digest": "urn:hash:sha256:770ce2a0fba9c36e056cbe3e2d9eca09520b4345c3690a8a8a2b68199d45e478",
+  "policy_profile_digest": "urn:hash:sha256:af08a1c640d06273855d5effed69325f201e944f8be52a8f8a41db2f194c5fa8",
+  "outcome": "accepted",
+  "rule_outcomes": [
+    { "rule": "contract", "status": "ok", "basis": "upstream_proof", "reason_code": "CB_BUILD_OK" },
+    { "rule": "identity", "status": "ok", "basis": "upstream_proof", "reason_code": "EXACT_VERSION_MATCH" },
+    { "rule": "provenance", "status": "ok", "basis": "upstream_proof", "reason_code": "REQUIRED_CLAIMS_VERIFIED" }
+  ],
+  "event": { "event_time": "2026-12-12T22:00:01Z",
+             "evaluator_instance_id": "gateway-1",
+             "nonce": "00000000-0000-4000-8000-000000000001" }
+}
+```
+
+Expected values (an implementation MUST reproduce these for the input above):
+
+| Value | Expected |
+|---|---|
+| `request_digest` | `urn:hash:sha256:393e85428284ac3d051aa739048ef5e4455d04ce5145bde8fbfc5455b09c06f0` |
+| `inputs_manifest_digest` | `urn:hash:sha256:2b0a2f4fbc4d38a6a6bd63c33d2737b7f0f6e647cb847cac1116aec440ace619` |
+| `temporal_inputs_digest` | `urn:hash:sha256:369a2a11a923b9426504ff7533e3dbca17011495d8d903af6c92e59e332193bd` |
+| `rule_outcome_digests` (by rule id) | `urn:hash:sha256:98adfd2732f081cbc04b2c33638c340b13e120262efda60569c61f53860d49ec` (contract), `urn:hash:sha256:3af6e9bc08d3cad3d7dab7e35f8f6017c6dee4066b6a825185bca7acf89ef652` (identity), `urn:hash:sha256:7306169651a9d7d6c34cc7dc392f4402744f39c38104363a1ce848127d4fa746` (provenance) |
+| `decision_fingerprint` | `urn:hash:sha256:b1a2893db4d5b1520edd1b2f178ffb9105be37d0fc8bd03796c901428b373654` |
+| `evaluation_event_id` | `urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83` |
+
+The vector is generated from the definitions above; it is a cross-implementation check, not an independent trust anchor.
 
 ### 7.6 Local decision log
 
@@ -289,7 +379,7 @@ Temporal semantics is a **ratification blocker**. Its limits are part of the con
 
 ### 8.1 Definitions
 
-- `evaluation_time` (policy time): the trusted instant used by one evaluation, supplied by the declared clock contract and frozen in the record. Never caller-selected. Replay uses the recorded value and is labelled historical.
+- `evaluation_time` (policy time): the local policy instant used by one evaluation, with a declared clock basis and uncertainty interval. It is supplied by the clock contract and frozen in the record; it is not an independently trusted timestamp. Never caller-selected. Replay uses the recorded value and is labelled historical.
 - `clock_basis`: source, authority, precision, uncertainty interval `[t_lo, t_hi]`, health status and rollback detection.
 - Native temporal claims (`asserted_at`, `signed_at`, `observed_at`, `published_at`, `assessed_at`, `not_before`, `not_after`, `expires_at` when present) are claims, not facts.
 - `ingested_at`: local receipt time; never substitutes for native time.
@@ -304,7 +394,11 @@ For each evidence item: `ALLOW | DENY | UNKNOWN`.
 - `DENY` only if a predicate is definitely false.
 - `UNKNOWN` otherwise (missing field, uncertain interval, unavailable source, disagreement).
 
-Conjunction: overall `ALLOW` iff all required items allow; `DENY` if any denies; otherwise `UNKNOWN`. `UNKNOWN` never maps to accepted. A temporal `DENY` is not positive evidence; policy decides whether it is `insufficient` (`needs_review`) or a demonstrable rejection.
+Conjunction: overall `ALLOW` iff all required items allow; `DENY` if any denies; otherwise `UNKNOWN`.
+
+- `UNKNOWN` never maps to accepted. It arises from uncertainty, missing data, or unavailable/unverifiable revocation information, and yields `needs_review`.
+- `DENY` means a required temporal predicate was evaluated and is demonstrably false. It is a required-rule violation and MUST yield `rejected`; profile configuration cannot soften it to `needs_review`.
+- The distinction between a proven false predicate and an unestablishable one is fixed by this RFC, not by the profile.
 
 ### 8.3 Conservative comparisons
 
@@ -353,6 +447,29 @@ Tooling failure maps to `error`, never fabricated `failed`. Missing evidence is 
 
 These rules are profile-independent. A profile may add stricter requirements, but it cannot weaken the accept, precedence or fail-closed constraints listed in Section 7.4.
 
+### 9.1 Native result to normalized status mapping
+
+`failed` means the relevant predicate was evaluated and found false. It is never a tooling or availability failure.
+
+| Source | Native result | Normalized status |
+|---|---|---|
+| CB | build result `exitCode == 0` and `blockedBy == null` | `ok` |
+| CB | completed build result with `exitCode != 0` or `blockedBy != null` (real diagnostics) | `failed` |
+| CB | CLI error document, timeout, spawn failure, unparseable output | `error` |
+| UIA identity | required descriptor record rejected at the UIA boundary | `failed` |
+| UIA identity | participant/version binding mismatch | `failed` |
+| UIA identity | no valid record for the expected version | `unavailable` |
+| UIA provenance | required claims unverified, no applicable trusted assessment, no traversal path | `insufficient` |
+| UIA provenance | cycle breaks the required proof | `failed` |
+| UIA provenance | mechanism failure | `error` |
+| Wellknown | observation not requested | `not_requested` |
+| Wellknown | fresh observation (supplementary only) | `ok` |
+| Wellknown | stale observation | `unknown` |
+| Wellknown | malformed fixture | `error` |
+| Wellknown | rate-limited or unreachable | `unavailable` |
+
+Predicate evaluation over the normalized status is exact: `status_ok` is true iff `status == "ok"`; `status_failed` iff `status == "failed"`; `status_in [..]` is membership. `authenticated_by_trusted_issuer`, `claim_verified`, `fresh_within` and `no_conflict` are evaluated over evidence metadata, not over the status string. An adapter MUST NOT map a tooling failure to `failed`, and MUST NOT map missing evidence to `ok`.
+
 ## 10. Human review in v1
 
 Human review is **display/audit only** in v1 (MDR-1.4). Operator verdicts may be recorded and shown, but they are not positive decision evidence, do not satisfy required rules, and carry no anchor or lifecycle guarantee.
@@ -389,6 +506,9 @@ Any decision-bearing acceptance is a later, separately authorized profile with i
 - [ ] Ownership boundaries per Issue #49 accepted.
 - [ ] No v1 text claims ledger, recovery or execution guarantees.
 - [ ] Every normative rule maps to a deterministic test.
+- [ ] The component digest fixture vector in Section 7.5.1 is reproduced by an independent implementation.
+- [ ] The native-to-normalized status mapping in Section 9.1 is implemented and tested.
+- [ ] `review_snapshot_digest` is excluded from the semantic fingerprint.
 - [ ] Independent verifier scope agreed.
 - [ ] Implementation authorization remains a separate maintainer decision.
 
@@ -413,3 +533,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38â
 - Rev 6 (commit ordering, retry identity, retention high-water): comment 7658172040.
 - Rev 7 (retry scope is internal recovery only): comment 7658210626.
 - Documentation requirement (at-least-once client semantics): comment 7658238393.
+- Rev 8 (auditor F-01â€“F-05): component digest definitions and fixture vector; temporal DENY fixed to `rejected`; native status mapping; review snapshot excluded from the semantic fingerprint; `evaluation_time` described as local policy time, not an independently trusted timestamp.
