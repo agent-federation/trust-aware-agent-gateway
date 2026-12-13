@@ -22,7 +22,10 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import YAML from "yaml";
+import type { z } from "zod";
 import { canonicalizeToString } from "./canonical.js";
+import { collectDefinitions, jsonSchemaToZod } from "./jsonSchema.js";
 
 /** The declared policy document the gateway ships and checks. */
 export const POLICY_FIXTURE = "fixtures/policies/demo-strict";
@@ -102,417 +105,151 @@ export type PolicyContractOutcome =
  * reviewed, and the point here is that the file can only say what it is allowed
  * to say.
  */
-type LineKind =
-  /** blank or `#` comment */
-  | { readonly kind: "noise" }
-  /** ends the current policy entry: a sibling entry or a new top-level key */
-  | { readonly kind: "boundary" }
-  /**
-   * `key: value`. `quoted` records whether the raw value had surrounding quotes:
-   * YAML would read `'false'` as the STRING "false", which is not a boolean, so
-   * the ceiling check needs to know the difference between it and `false`.
-   */
-  | { readonly kind: "scalar"; readonly key: string; readonly value: string; readonly quoted?: boolean }
-  /** `key:` opening a nested block */
-  | { readonly kind: "block"; readonly key: string }
-  /** `- item` inside a list */
-  | { readonly kind: "item"; readonly value: string }
-  /** nothing the grammar allows */
-  | { readonly kind: "unrecognised"; readonly why: string };
+/**
+ * The document's grammar, owned by the SCHEMA — not by this file.
+ *
+ * Issue #63: this module used to carry a hand-written YAML subset parser. Four
+ * audit rounds on #61 found six defects in it, every one a disagreement with the
+ * Contract Builder schema about what a valid document is. They were patched one
+ * by one, which is the wrong remedy for a class: the checks worked by vigilance,
+ * and vigilance is what failed four times.
+ *
+ * The pinned Contract Builder already parses this file with `yaml` 2.x and
+ * validates it against `policy.schema.json`. The gateway now does the same thing
+ * with the same two tools, so a disagreement is not something to catch — it is
+ * something that cannot happen.
+ */
 
-const KEY = "[A-Za-z_][A-Za-z0-9_-]*";
+/** Where the gateway finds the schema: the CB profile's own file, not a copy. */
+export const POLICY_SCHEMA_PATH = "fixtures/policies/demo-strict/profile/schemas/policy.schema.json";
+export const POLICY_DOCUMENT_SCHEMA_PATH =
+  "fixtures/policies/demo-strict/profile/schemas/policy-document.schema.json";
 
-function classifyLine(line: string, context: { readonly entryIndent: number | null }): LineKind {
-  if (line.trim() === "") return { kind: "noise" };
-  const trimmed = line.trim();
-  if (trimmed.startsWith("#")) return { kind: "noise" };
-  const indent = line.length - line.trimStart().length;
+export interface PolicyDocumentSource {
+  /** Raw bytes of the policy document. */
+  readonly document: string;
+  /** Raw text of the schema documents (`policy-document`, `policy-profile`). */
+  readonly schemas: readonly string[];
+}
 
-  if (indent === 0 && !/^policies:/.test(trimmed)) return { kind: "boundary" };
-  if (context.entryIndent !== null && indent === context.entryIndent && /^-\s/.test(trimmed)) {
-    // A sibling entry inside the list is a boundary only for the entry being read.
-    return { kind: "boundary" };
+/** Raised when the document or the schema cannot be used at all. */
+export class PolicyDocumentError extends Error {
+  constructor(
+    message: string,
+    public readonly problems: readonly string[] = [],
+  ) {
+    super(message);
+    this.name = "PolicyDocumentError";
   }
-
-  // Order matters: `- profile: demo.strict` starts an ENTRY and carries a value,
-  // while `- contract` is a plain list item. Trying the pair first keeps the two
-  // apart; trying the item first made every entry look like an anonymous item.
-  const entryPair = new RegExp(`^-\\s*(${KEY}):\\s*(.*)$`).exec(trimmed);
-  if (entryPair !== null) {
-    const [, key = "", rawValue = ""] = entryPair;
-    const value = rawValue.trim();
-    return { kind: "scalar", key, value: unquote(value), quoted: unquote(value) !== value };
-  }
-
-  const item = /^-\s+(.*)$/.exec(trimmed);
-  if (item !== null) return { kind: "item", value: (item[1] ?? "").trim() };
-
-  const pair = new RegExp(`^(-?)\\s*(${KEY}):\\s*(.*)$`).exec(trimmed);
-  if (pair === null) {
-    // The audit's case: a line that is neither a pair, nor a list item, nor a
-    // comment. Previously each branch `continue`d; now it is a problem.
-    return {
-      kind: "unrecognised",
-      why: `line is not a "key: value" pair, a list item, a comment or an entry boundary: ${JSON.stringify(trimmed)}`,
-    };
-  }
-  const [, dash = "", key = "", rawValue = ""] = pair;
-  if (dash === "-") {
-    // `- key: value` starts an entry; the caller decides whether that is legal.
-    return { kind: "scalar", key, value: rawValue.trim() };
-  }
-  const value = rawValue.trim();
-  if (value === "") return { kind: "block", key };
-  const unquoted = unquote(value);
-  return { kind: "scalar", key, value: unquoted, quoted: unquoted !== value };
 }
 
 /**
- * Removes a surrounding pair of quotes, as YAML would.
+ * Parses YAML with the same library Contract Builder uses.
  *
- * Without this the runtime reader and the CB schema disagree about the SAME
- * bytes: `violated: ""` is an empty string to the schema (`minLength: 1`, so
- * invalid) and the two-character literal `""` to a reader that does not unquote.
- * Two validators disagreeing about what a document says is the failure this whole
- * module exists to prevent, so quoting is normalised here — and a value that is
- * ONLY quotes becomes empty, which the required-value checks then refuse.
+ * Aliases are refused (`maxAliasCount: 0`): they let a small document expand into
+ * a huge one, and this file has no legitimate use for them. A multi-document
+ * stream is refused too — "which document is the policy?" must have one answer.
  */
-function unquote(value: string): string {
-  if (value.length >= 2) {
-    const first = value[0];
-    const last = value[value.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return value.slice(1, -1);
+function parseYamlDocument(text: string, label: string): unknown {
+  let parsed: unknown;
+  try {
+    // `uniqueKeys: true` refuses a document that defines the same key twice —
+    // YAML would silently keep the last one, and "which value did the author
+    // mean?" must not have two answers.
+    const docs = YAML.parseAllDocuments(text, { uniqueKeys: true });
+    if (docs.length !== 1) {
+      throw new PolicyDocumentError(`${label} must contain exactly one YAML document, found ${docs.length}`);
     }
+    const only = docs[0];
+    if (only === undefined) throw new PolicyDocumentError(`${label} is empty`);
+    if (only.errors.length > 0) {
+      throw new PolicyDocumentError(
+        `${label} is not valid YAML: ${only.errors.map((error) => error.message).join("; ")}`,
+      );
+    }
+    // Aliases are refused while converting to JS: they let a small document
+    // expand into a huge one, and this file has no legitimate use for them.
+    parsed = only.toJS({ maxAliasCount: 0 });
+  } catch (error) {
+    if (error instanceof PolicyDocumentError) throw error;
+    throw new PolicyDocumentError(
+      `${label} is not valid YAML: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
-  return value;
+  return parsed;
 }
 
-/** Known keys, by location. Anything else is a problem wherever it appears. */
-const ENTRY_SCALARS = new Set(["profile", "revision"]);
-const ENTRY_LISTS = new Set(["required_rules", "status_vocabulary", "optional_evidence"]);
-const ENTRY_BLOCKS = new Set(["dominance", "ceiling"]);
-const CEILING_KEYS = new Set(["allowed", "may_raise", "may_reject"]);
-const DOMINANCE_SCALARS = new Set(["violated", "satisfied"]);
-
-/** An identifier that cannot read as two values when joined by a separator. */
-const PLAIN_IDENTIFIER = /^[A-Za-z0-9_.:-]+$/;
-
-export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPolicy {
-  const lines = text.split("\n");
-  const problems: string[] = [];
-
-  // ---- 1. locate the list and the entry to read --------------------------
-  const listStart = lines.findIndex((line) => /^policies:\s*$/.test(line));
-  if (listStart === -1) throw new Error("policy document has no `policies:` list");
-
-  // An entry begins with a list marker, whether or not it carries a `key: value`
-  // on the same line (`- profile: demo.strict`). Both forms are list markers.
-  const isEntryMarker = (line: string): boolean => /^\s*-\s/.test(line);
-  const entryStarts: number[] = [];
-  let listIndent: number | null = null;
-  for (let index = listStart + 1; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (line === undefined) break;
-    const kind = classifyLine(line, { entryIndent: null });
-    if (kind.kind === "boundary") break;
-    if (kind.kind === "noise" || kind.kind === "unrecognised") continue;
-    if (!isEntryMarker(line)) continue;
-    const indent = line.length - line.trimStart().length;
-    if (listIndent === null) listIndent = indent;
-    if (indent === listIndent) entryStarts.push(index);
-  }
-  if (entryStarts.length === 0) throw new Error("`policies:` declares no entry");
-
-  const entryIndentOf = (lineIndex: number): number => {
-    const line = lines[lineIndex] ?? "";
-    return line.length - line.trimStart().length;
-  };
-
-  /** The `profile:` of the entry beginning at `lineIndex`, or null. */
-  const profileOf = (lineIndex: number): string | null => {
-    const first = lines[lineIndex] ?? "";
-    const inline = /^-\s*profile:\s*(\S+)\s*$/.exec(first.trim());
-    if (inline !== null) return inline[1] ?? null;
-    for (let index = lineIndex + 1; index < lines.length; index += 1) {
-      const line = lines[index];
-      if (line === undefined) break;
-      const indent = line.length - line.trimStart().length;
-      if (indent <= entryIndentOf(lineIndex)) break;
-      const match = /^profile:\s*(\S+)\s*$/.exec(line.trim());
-      if (match !== null) return match[1] ?? null;
+/** Compiles the schema files the repository ships into one zod schema. */
+export function compilePolicySchema(schemas: readonly string[]): z.ZodTypeAny {
+  const nodes: Record<string, unknown>[] = [];
+  for (const text of schemas) {
+    const parsed = parseYamlDocument(text, "policy schema");
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new PolicyDocumentError("a policy schema document must be a mapping");
     }
-    return null;
-  };
+    nodes.push(parsed as Record<string, unknown>);
+  }
+  // `$ref` resolves across every schema file: the profile schema is referenced by
+  // the document schema, which is how CB wires them together.
+  const defs = new Map<string, Record<string, unknown>>();
+  for (const node of nodes) for (const [id, def] of collectDefinitions(node)) defs.set(id, def);
+  const root = nodes.find((node) => node.$id === "policy:document") ?? nodes[0];
+  if (root === undefined) throw new PolicyDocumentError("no policy schema was supplied");
+  try {
+    return jsonSchemaToZod(root, defs);
+  } catch (error) {
+    throw new PolicyDocumentError(
+      `the policy schema cannot be compiled: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
 
-  // A profile ID must identify ONE declaration. Two entries under one id means
-  // the document answers "what is this policy?" twice.
-  const declaredIds = entryStarts.map((lineIndex) => profileOf(lineIndex));
-  const duplicated = declaredIds.filter((id, index) => id !== null && declaredIds.indexOf(id) !== index);
+/**
+ * Reads one declared profile out of a validated policy document.
+ *
+ * The document is `{ policies: [...] }`; the profile is selected by id. A
+ * missing id is an error rather than a fallback to the first entry — checking the
+ * wrong profile would verify the wrong policy.
+ */
+export function declaredPolicyFrom(value: unknown, profile?: string): DeclaredPolicy {
+  const root = value as { policies?: unknown } | null;
+  const policies = Array.isArray(root?.policies) ? (root.policies as Record<string, unknown>[]) : [];
+  if (policies.length === 0) {
+    throw new PolicyDocumentError("the policy document declares no profile");
+  }
+
+  const ids = policies.map((entry) => entry.profile);
+  const duplicated = ids.filter((id, index) => typeof id === "string" && ids.indexOf(id) !== index);
   if (duplicated.length > 0) {
-    throw new Error(
+    throw new PolicyDocumentError(
       `the policy document declares the same profile more than once: ${[...new Set(duplicated)].join(", ")}`,
     );
   }
 
-  const chosen =
-    profile === undefined
-      ? entryStarts[0]
-      : entryStarts.find((lineIndex) => profileOf(lineIndex) === profile);
+  const chosen = profile === undefined ? policies[0] : policies.find((entry) => entry.profile === profile);
   if (chosen === undefined) {
-    const available = declaredIds.filter(Boolean).join(", ");
-    throw new Error(`the policy document does not declare profile "${profile}" (declares: ${available})`);
-  }
-  const entryIndent = entryIndentOf(chosen);
-
-  // ---- 2. read the entry, classifying every line exactly once ------------
-  const scalars = new Map<string, string>();
-  const lists = new Map<string, string[]>();
-  let block: "dominance" | "ceiling" | null = null;
-  let listKey: string | null = null;
-  let inUnestablishable = false;
-  const seenTop = new Set<string>();
-  const seenNested = new Set<string>();
-  let ceilingAllowed: boolean | null = null;
-  let ceilingMayRaise: boolean | null = null;
-  let ceilingMayReject: boolean | null = null;
-  let dominanceViolated: string | null = null;
-  let dominanceSatisfied: string | null = null;
-  const dominanceUnestablishable: string[] = [];
-
-  const fail = (line: number, why: string): void => {
-    problems.push(`line ${line + 1}: ${why}`);
-  };
-
-  for (let index = chosen; index < lines.length; index += 1) {
-    const raw = lines[index] ?? "";
-    if (index === chosen) {
-      // The entry marker line. `- profile: demo.strict` carries the first field;
-      // a bare `-` carries nothing. Stripping the marker is what makes the rest
-      // of an entry read like ordinary `key: value` lines.
-      const afterMarker = /^-\s*(.*)$/.exec(raw.trim())?.[1]?.trim() ?? "";
-      if (afterMarker !== "") {
-        // `classifyLine` treats a column-0 `key:` as a document-level boundary.
-        // What is left after stripping the marker IS a field, so it is
-        // classified by the field grammar directly — not by the line grammar,
-        // which would call it a boundary and drop the whole entry's `profile`.
-        const fieldPair = new RegExp(`^(${KEY}):\\s*(.*)$`).exec(afterMarker);
-        const first =
-          fieldPair === null
-            ? ({ kind: "unrecognised", why: afterMarker } as const)
-            : {
-                kind: "scalar" as const,
-                key: fieldPair[1] ?? "",
-                value: (fieldPair[2] ?? "").trim(),
-              };
-        if (first.kind === "scalar") {
-          seenTop.add(first.key);
-          if (!ENTRY_SCALARS.has(first.key)) {
-            problems.push(`unknown field "${first.key}" on the entry line`);
-          } else {
-            scalars.set(first.key, first.value);
-          }
-        } else {
-          problems.push(`the entry line is not a "key: value" pair: ${JSON.stringify(raw.trim())}`);
-        }
-      }
-      continue;
-    }
-    const kind = classifyLine(raw, { entryIndent });
-
-    if (kind.kind === "noise") continue;
-    if (kind.kind === "boundary" && index !== chosen) break;
-    if (kind.kind === "unrecognised") {
-      // THE RULE THIS PARSER EXISTS FOR: inside a policy entry, a line that is
-      // not part of the grammar makes the document unreadable. No silent skip.
-      fail(index, kind.why);
-      continue;
-    }
-    if (kind.kind === "item") {
-      if (inUnestablishable) {
-        dominanceUnestablishable.push(kind.value);
-        continue;
-      }
-      if (listKey === null) {
-        fail(index, `list item ${JSON.stringify(kind.value)} appears outside a list`);
-        continue;
-      }
-      lists.get(listKey)?.push(kind.value);
-      continue;
-    }
-
-    // Entry fields sit at `entryIndent + 2`; a field of a nested block sits one
-    // level deeper (`entryIndent + 4`). Comparing against `> entryIndent + 2`
-    // made every ordinary field look nested, which reported each one as an
-    // "unknown field" with an empty key.
-    const indent = raw.length - raw.trimStart().length;
-    const nested = block !== null && indent > entryIndent + 2;
-
-    if (nested) {
-      // ---- nested block reading: dominance / ceiling -------------------
-      if (kind.kind === "block") {
-        // A key with no value inside a block cannot be a nested object here:
-        // `ceiling` holds only booleans and `dominance` only scalars/a list.
-        if (block === "ceiling") {
-          fail(index, `"ceiling.${kind.key}" must be exactly true or false, got no value`);
-          continue;
-        }
-        if (block === "dominance" && kind.key === "unestablishable") {
-          if (seenNested.has(kind.key)) {
-            fail(index, `"dominance.unestablishable" is declared more than once`);
-            continue;
-          }
-          seenNested.add(kind.key);
-          inUnestablishable = true;
-          continue;
-        }
-        fail(index, `unknown nested block "${String(block)}.${kind.key}"`);
-        continue;
-      }
-      // `scalar` (an `item` would have been handled above)
-      const key = kind.kind === "scalar" ? kind.key : "";
-      const value = kind.kind === "scalar" ? kind.value : "";
-      const allowedKeys = block === "ceiling" ? CEILING_KEYS : DOMINANCE_SCALARS;
-      if (!allowedKeys.has(key)) {
-        fail(index, `unknown field "${String(block)}.${key}"`);
-        continue;
-      }
-      if (seenNested.has(key)) {
-        fail(index, `"${String(block)}.${key}" is declared more than once`);
-        continue;
-      }
-      seenNested.add(key);
-      if (block === "ceiling") {
-        const wasQuoted = kind.kind === "scalar" && kind.quoted === true;
-        if (wasQuoted || (value !== "true" && value !== "false")) {
-          fail(
-            index,
-            `"ceiling.${key}" must be exactly true or false, got ${JSON.stringify(kind.kind === "scalar" ? kind.value : value)}${wasQuoted ? " (quoted, which YAML reads as a string)" : ""}`,
-          );
-          continue;
-        }
-        const parsed = value === "true";
-        if (key === "allowed") ceilingAllowed = parsed;
-        if (key === "may_raise") ceilingMayRaise = parsed;
-        if (key === "may_reject") ceilingMayReject = parsed;
-      } else {
-        if (value === "") {
-          fail(index, `"dominance.${key}" must have a value`);
-          continue;
-        }
-        if (key === "violated") dominanceViolated = value;
-        if (key === "satisfied") dominanceSatisfied = value;
-      }
-      continue;
-    }
-
-    // ---- top-level field of the entry ----------------------------------
-    block = null;
-    listKey = null;
-    inUnestablishable = false;
-
-    const key = kind.kind === "scalar" || kind.kind === "block" ? kind.key : "";
-    if (seenTop.has(key)) {
-      fail(index, `"${key}" is declared more than once; a repeated key makes the document ambiguous`);
-      continue;
-    }
-    seenTop.add(key);
-
-    if (kind.kind === "block") {
-      // A key with no value opens either a LIST (`required_rules:`) or a nested
-      // OBJECT (`ceiling:`). They are told apart by what follows, not by the key
-      // name — listing every list key here is how one got forgotten.
-      if (ENTRY_LISTS.has(key)) {
-        listKey = key;
-        lists.set(key, []);
-        continue;
-      }
-      if (!ENTRY_BLOCKS.has(key)) {
-        fail(index, `unknown block "${key}"`);
-        continue;
-      }
-      block = key === "ceiling" ? "ceiling" : "dominance";
-      continue;
-    }
-    // `scalar`
-    if (ENTRY_LISTS.has(key)) {
-      fail(index, `"${key}" must be a list, not a scalar`);
-      continue;
-    }
-    if (!ENTRY_SCALARS.has(key)) {
-      fail(index, `unknown field "${key}"`);
-      continue;
-    }
-    // Only a `scalar` carries a value; reaching here as anything else is a
-    // grammar bug, which must not silently store an empty string.
-    if (kind.kind !== "scalar") {
-      fail(index, `unexpected construct for "${key}"`);
-      continue;
-    }
-    scalars.set(key, kind.value);
+    throw new PolicyDocumentError(
+      `the policy document does not declare profile "${profile}" (declares: ${ids.join(", ")})`,
+    );
   }
 
-  // ---- 3. required values ------------------------------------------------
-  const required = (key: string): string => {
-    const value = scalars.get(key);
-    if (value === undefined || value === "") problems.push(`missing "${key}"`);
-    return value ?? "";
+  const dominance = chosen.dominance as Record<string, unknown>;
+  const ceiling = chosen.ceiling as Record<string, unknown>;
+  const list = (key: string): readonly string[] => {
+    const value = chosen[key];
+    return Array.isArray(value) ? (value as string[]) : [];
   };
-  const requiredList = (key: string): string[] => {
-    const value = lists.get(key);
-    if (value === undefined || value.length === 0) problems.push(`missing or empty "${key}"`);
-    return value ?? [];
-  };
-  const declaredProfile = required("profile");
-  const revision = required("revision");
-  const requiredRules = requiredList("required_rules");
-  const statusVocabulary = requiredList("status_vocabulary");
-  const optionalEvidence = lists.get("optional_evidence") ?? [];
-  // NOTE: an `=== ""` clause was written here and removed. A `dominance` value
-  // whose text is empty is caught while READING the block (`must have a value`),
-  // and a quoted-empty one is caught by the identifier fence below, so the extra
-  // clause was unreachable. See the same note about the empty list item.
-  if (dominanceViolated === null) problems.push('missing "dominance.violated"');
-  if (dominanceSatisfied === null) problems.push('missing "dominance.satisfied"');
-  if (dominanceUnestablishable.length === 0) problems.push('missing or empty "dominance.unestablishable"');
-  if (ceilingAllowed === null) problems.push('missing "ceiling.allowed"');
-  if (ceilingMayRaise === null) problems.push('missing "ceiling.may_raise"');
-  if (ceilingMayReject === null) problems.push('missing "ceiling.may_reject"');
 
-  // The schema says `uniqueItems: true` for every one of these lists. Two
-  // validators that disagree about what a valid document IS are worse than one:
-  // CB would fail the build while the runtime cross-check said `verified`.
-  // A duplicate is therefore a problem here too, not something to normalise.
+  // The audit round-1 fence, still needed: an identifier must not be able to read
+  // as two when a separator is used to join it. The schema constrains length and
+  // uniqueness; it cannot know that `contract,identity,provenance` is a trick.
+  const PLAIN_IDENTIFIER = /^[A-Za-z0-9_.:-]+$/;
+  const problems: string[] = [];
   for (const [field, values] of [
-    ["required_rules", requiredRules],
-    ["status_vocabulary", statusVocabulary],
-    ["optional_evidence", optionalEvidence],
-    ["dominance.unestablishable", dominanceUnestablishable],
-  ] as const) {
-    const seen = new Set<string>();
-    const repeated = values.filter((value) => {
-      if (seen.has(value)) return true;
-      seen.add(value);
-      return false;
-    });
-    if (repeated.length > 0) {
-      problems.push(
-        `${field} repeats ${[...new Set(repeated)].map((v) => JSON.stringify(v)).join(", ")}; the schema requires unique items`,
-      );
-    }
-  }
-
-  // NOTE: a dedicated "empty list item" check was written here and removed — the
-  // identifier fence below already rejects the empty string (`^[A-Za-z0-9_.:-]+$`
-  // does not match ""), so the extra check could never fire. Dead code that
-  // claims to guard something is worse than no code: it reads as coverage.
-
-  // The audit round-1 fence: an identifier must not be able to read as two.
-  for (const [field, values] of [
-    ["required_rules", requiredRules],
-    ["status_vocabulary", statusVocabulary],
-    ["optional_evidence", optionalEvidence],
-    ["dominance.unestablishable", dominanceUnestablishable],
+    ["required_rules", list("required_rules")],
+    ["status_vocabulary", list("status_vocabulary")],
+    ["optional_evidence", list("optional_evidence")],
+    ["dominance.unestablishable", dominance.unestablishable as string[]],
   ] as const) {
     const bad = values.filter((value) => !PLAIN_IDENTIFIER.test(value));
     if (bad.length > 0) {
@@ -521,28 +258,57 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
       );
     }
   }
-
   if (problems.length > 0) {
-    throw new Error(`policy document is not understandable: ${problems.join("; ")}`);
+    throw new PolicyDocumentError(
+      `the policy document is not understandable: ${problems.join("; ")}`,
+      problems,
+    );
   }
 
   return {
-    profile: declaredProfile,
-    revision,
-    requiredRules,
-    statusVocabulary,
+    profile: chosen.profile as string,
+    revision: chosen.revision as string,
+    requiredRules: list("required_rules"),
+    statusVocabulary: list("status_vocabulary"),
     dominance: {
-      violated: dominanceViolated as string,
-      unestablishable: dominanceUnestablishable,
-      satisfied: dominanceSatisfied as string,
+      violated: dominance.violated as string,
+      unestablishable: dominance.unestablishable as readonly string[],
+      satisfied: dominance.satisfied as string,
     },
-    optionalEvidence,
+    optionalEvidence: list("optional_evidence"),
     ceiling: {
-      allowed: ceilingAllowed as boolean,
-      mayRaise: ceilingMayRaise as boolean,
-      mayReject: ceilingMayReject as boolean,
+      allowed: ceiling.allowed as boolean,
+      mayRaise: ceiling.may_raise as boolean,
+      mayReject: ceiling.may_reject as boolean,
     },
   };
+}
+
+/**
+ * Parses and validates a policy document against the repository's schema.
+ *
+ * @param source the document text and the schema files.
+ * @param profile the profile to read; defaults to the first declared one.
+ */
+export function parseDeclaredPolicySource(source: PolicyDocumentSource, profile?: string): DeclaredPolicy {
+  const schema = compilePolicySchema(source.schemas);
+  const document = parseYamlDocument(source.document, "policy document");
+
+  const result = schema.safeParse(document);
+  if (!result.success) {
+    const problems = result.error.issues.map((issue) => {
+      const at = issue.path.length === 0 ? "(document)" : issue.path.join(".");
+      return `${at}: ${issue.message}`;
+    });
+    // The problems go into `message` as well as `problems`: a caller printing the
+    // error must see WHICH field is wrong, or the failure is useless to whoever
+    // has to fix the document.
+    throw new PolicyDocumentError(
+      `the policy document does not satisfy its schema: ${problems.join("; ")}`,
+      problems,
+    );
+  }
+  return declaredPolicyFrom(result.data, profile);
 }
 
 /** Canonical digest of a declaration: what changes when the policy text changes. */
@@ -656,6 +422,24 @@ export function compareDeclaredToEnforced(declared: DeclaredPolicy, enforced: En
  * because the caller has to turn it into an `error` check and a capped verdict,
  * not a crash.
  */
+/**
+ * Reads the document and its schema from the repository.
+ *
+ * The schema is read from the CB PROFILE's directory rather than embedded here:
+ * the gateway must consume the file the build validates against, or the two can
+ * drift apart without anyone noticing.
+ */
+export function loadPolicySource(
+  repoRoot: string,
+  read?: (relative: string) => string,
+): PolicyDocumentSource {
+  const readFile = read ?? ((relative: string) => readFileSync(path.join(repoRoot, relative), "utf8"));
+  return {
+    document: readFile(path.posix.join(POLICY_FIXTURE, POLICY_DOCUMENT)),
+    schemas: [readFile(POLICY_DOCUMENT_SCHEMA_PATH), readFile(POLICY_SCHEMA_PATH)],
+  };
+}
+
 export function checkPolicyContract(
   repoRoot: string,
   enforced: EnforcedPolicy,
@@ -664,16 +448,20 @@ export function checkPolicyContract(
    * file; a test supplies a broken read to prove the fail-closed path without
    * depending on file permissions.
    */
-  options: { readonly read?: () => string } = {},
+  options: {
+    /** Reads a repository-relative file; a test supplies a broken one. */
+    readonly read?: (relative: string) => string;
+    /** Supplies the whole source; takes precedence over `read`. */
+    readonly source?: () => PolicyDocumentSource;
+  } = {},
 ): PolicyContractOutcome {
   let declared: DeclaredPolicy;
   try {
-    const text =
-      options.read?.() ?? readFileSync(path.join(repoRoot, POLICY_FIXTURE, POLICY_DOCUMENT), "utf8");
+    const source = options.source?.() ?? loadPolicySource(repoRoot, options.read);
     // Look up the profile being evaluated, not simply the first in the file:
     // the document declares several, and checking the wrong one would verify
     // the wrong policy.
-    declared = parseDeclaredPolicy(text, enforced.profile);
+    declared = parseDeclaredPolicySource(source, enforced.profile);
   } catch (error) {
     return {
       kind: "unreadable",

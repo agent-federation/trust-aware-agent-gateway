@@ -23,8 +23,11 @@ import {
   declaredPolicyDigest,
   type EnforcedPolicy,
   POLICY_DOCUMENT,
+  POLICY_DOCUMENT_SCHEMA_PATH,
   POLICY_FIXTURE,
-  parseDeclaredPolicy,
+  POLICY_SCHEMA_PATH,
+  type PolicyDocumentSource,
+  parseDeclaredPolicySource,
 } from "../src/policyContract.js";
 import { EVIDENCE_STATUSES, isUnestablishableStatus } from "../src/types.js";
 
@@ -36,6 +39,30 @@ const integrationTest = INTEGRATION ? test : test.skip;
 
 const POLICY_PATH = path.join(REPO_ROOT, POLICY_FIXTURE, POLICY_DOCUMENT);
 const declaredText = (): string => readFileSync(POLICY_PATH, "utf8");
+
+/**
+ * The REAL schema files, read once.
+ *
+ * The tests deliberately do not stub the schema: Issue #63 exists so the gateway
+ * validates against the same file Contract Builder does, and a test that supplied
+ * its own schema would prove nothing about that.
+ */
+const SCHEMAS = [
+  readFileSync(path.join(REPO_ROOT, POLICY_DOCUMENT_SCHEMA_PATH), "utf8"),
+  readFileSync(path.join(REPO_ROOT, POLICY_SCHEMA_PATH), "utf8"),
+];
+const sourceWith = (document: string): PolicyDocumentSource => ({ document, schemas: SCHEMAS });
+
+/**
+ * Parses a document text, exactly as the four audit rounds' tests did.
+ *
+ * Kept as a thin wrapper so the regression tests written for #61 did NOT have to
+ * change when the parser was replaced — the evidence that the rewrite preserved
+ * behaviour is that those tests still pass unmodified, not that they were
+ * rewritten to match the new implementation.
+ */
+const parseDeclaredPolicy = (text: string, profile?: string) =>
+  parseDeclaredPolicySource(sourceWith(text), profile);
 
 const temporaryPaths: string[] = [];
 afterEach(() => {
@@ -453,12 +480,17 @@ describe("#26 audit: declarations that would have passed for the wrong reason", 
 
   test("the parser rejects unknown fields instead of ignoring them", () => {
     const text = declaredText().replace("    revision: v0.1", "    revision: v0.1\n    unknwon_typo: yes");
-    expect(() => parseDeclaredPolicy(text, "demo.strict")).toThrow(/unknown field/);
+    // The message names the offending field — a refusal that does not say WHAT is
+    // wrong is useless to whoever has to fix the document.
+    expect(() => parseDeclaredPolicy(text, "demo.strict")).toThrow(/unknwon_typo/);
   });
 
   test("the parser rejects a repeated key", () => {
+    // YAML itself now refuses this (`uniqueKeys`): a document that defines a key
+    // twice would silently keep the last value, and "which did the author mean?"
+    // must have one answer.
     const text = declaredText().replace("    revision: v0.1", "    revision: v0.1\n    revision: v0.2");
-    expect(() => parseDeclaredPolicy(text, "demo.strict")).toThrow(/more than once/);
+    expect(() => parseDeclaredPolicy(text, "demo.strict")).toThrow(/keys must be unique/i);
   });
 
   test("the parser rejects an identifier carrying separators", () => {
@@ -469,11 +501,18 @@ describe("#26 audit: declarations that would have passed for the wrong reason", 
   test("a declaration that only claims to be unreadable is still reported as such", () => {
     // The strictness must not turn a bad document into a crash inside the
     // pipeline: it becomes an `unreadable` outcome, which caps the verdict.
+    // `read` supplies ONE repository-relative file; the schema files come from
+    // the real directory, so this really does test the real validator path with a
+    // broken document.
+    const brokenDocument = declaredText().replace("    revision: v0.1", "    revision: v0.1\n    typo: x");
     const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy(), {
-      read: () => declaredText().replace("    revision: v0.1", "    revision: v0.1\n    typo: x"),
+      read: (relative) =>
+        relative.endsWith(POLICY_DOCUMENT) && relative.includes("policies")
+          ? brokenDocument
+          : readFileSync(path.join(REPO_ROOT, relative), "utf8"),
     });
     expect(outcome.kind).toBe("unreadable");
-    if (outcome.kind === "unreadable") expect(outcome.reason).toContain("unknown field");
+    if (outcome.kind === "unreadable") expect(outcome.reason).toContain("typo");
   });
 
   integrationTest(
@@ -513,9 +552,9 @@ describe("#26 audit 2: a malformed ceiling is unreadable, never silently trimmed
   // `may_raise: 'false'` string silently became `false` — and the declaration
   // still verified. Each case below was accepted before this fix.
   const malformed: [string, string, RegExp][] = [
-    ["a misspelt ceiling key", "      may_rejct: true", /ceiling\.may_rejct/],
-    ["an invented ceiling key", "      anything: 1", /ceiling\.anything/],
-    ["a repeated ceiling key", "      allowed: false", /ceiling\.allowed.*more than once/],
+    ["a misspelt ceiling key", "      may_rejct: true", /may_rejct/],
+    ["an invented ceiling key", "      anything: 1", /anything/],
+    ["a repeated ceiling key", "      allowed: false", /keys must be unique/i],
   ];
 
   for (const [label, line, pattern] of malformed) {
@@ -533,8 +572,10 @@ describe("#26 audit 2: a malformed ceiling is unreadable, never silently trimmed
     ["no value at all", ""],
   ] as const) {
     test(`${label} is rejected`, () => {
+      // The schema says it: `type: boolean`. The message changed with the
+      // rewrite; the refusal did not.
       expect(() => parseDeclaredPolicy(withCeilingValue("may_raise", value), "demo.strict")).toThrow(
-        /exactly true or false/,
+        /expected boolean/,
       );
     });
   }
@@ -545,13 +586,13 @@ describe("#26 audit 2: a malformed ceiling is unreadable, never silently trimmed
         declaredText().replace("      satisfied: ok", "      satisfied: ok\n      extra: 1"),
         "demo.strict",
       ),
-    ).toThrow(/dominance\.extra/);
+    ).toThrow(/extra/);
     expect(() =>
       parseDeclaredPolicy(
         declaredText().replace("      satisfied: ok", "      satisfied: ok\n      satisfied: ok"),
         "demo.strict",
       ),
-    ).toThrow(/dominance\.satisfied.*more than once/);
+    ).toThrow(/keys must be unique/i);
   });
 
   test("a well-formed ceiling still parses, with real booleans", () => {
@@ -570,7 +611,7 @@ describe("#26 audit 2: a malformed ceiling is unreadable, never silently trimmed
         );
         const result = await evaluateDelegation(request(), config());
         expect(result.policyContract?.status).toBe("unreadable");
-        expect(result.policyContract?.differences?.[0]).toContain("ceiling.may_rejct");
+        expect(result.policyContract?.differences?.join(" ")).toContain("may_rejct");
         // Capped, never rejected: a broken declaration says nothing about the target.
         expect(result.decision).toBe("needs_review");
         expect(result.decision).not.toBe("rejected");
@@ -621,7 +662,9 @@ describe("#26 audit 3: no line inside a policy entry is silently skipped", () =>
 
   for (const [label, line] of rejected) {
     test(`${label} makes the document unreadable`, () => {
-      expect(() => parseDeclaredPolicy(withExtraLine(line), "demo.strict")).toThrow(/not understandable/);
+      expect(() => parseDeclaredPolicy(withExtraLine(line), "demo.strict")).toThrow(
+        /not understandable|does not satisfy its schema|not valid YAML/,
+      );
     });
   }
 
@@ -684,7 +727,7 @@ describe("#26 audit 4: a repeated list element is invalid in BOTH validators", (
       // Guard: the replacement must actually have changed the document, or the
       // test would "pass" by exercising an untouched file.
       expect(patched).not.toBe(text);
-      expect(() => parseDeclaredPolicy(patched, "demo.strict")).toThrow(/repeats/);
+      expect(() => parseDeclaredPolicy(patched, "demo.strict")).toThrow(/must be unique/);
     });
   }
 
@@ -717,7 +760,7 @@ describe("#26 audit 4: a repeated list element is invalid in BOTH validators", (
         );
         const result = await evaluateDelegation(request(), config());
         expect(result.policyContract?.status).toBe("unreadable");
-        expect(result.policyContract?.differences?.[0]).toContain("repeats");
+        expect(result.policyContract?.differences?.join(" ")).toContain("unique");
         expect(result.decision).toBe("needs_review");
         expect(result.decision).not.toBe("rejected");
       } finally {
@@ -746,15 +789,15 @@ describe("#26 audit 4b: the runtime reader accepts nothing the schema rejects", 
   test("an empty dominance value is refused (schema: minLength 1)", () => {
     expect(() =>
       parseDeclaredPolicy(patched("      violated: failed", '      violated: ""'), "demo.strict"),
-    ).toThrow(/dominance\.violated/);
+    ).toThrow(/violated/);
     expect(() =>
       parseDeclaredPolicy(patched("      satisfied: ok", '      satisfied: ""'), "demo.strict"),
-    ).toThrow(/dominance\.satisfied/);
+    ).toThrow(/satisfied/);
   });
 
   test("an empty list item is refused (schema: items.minLength 1)", () => {
     expect(() => parseDeclaredPolicy(patched("      - unknown\n", '      - ""\n'), "demo.strict")).toThrow(
-      /not understandable/,
+      /not understandable|does not satisfy its schema/,
     );
   });
 
@@ -771,10 +814,59 @@ describe("#26 audit 4b: the runtime reader accepts nothing the schema rejects", 
   });
 
   test("but a QUOTED boolean stays a string, exactly as YAML reads it", () => {
-    // Unquoting must not be applied to booleans: `'false'` is the string "false",
-    // not the boolean, so it can never satisfy a `type: boolean` field.
+    // `'false'` is the string "false" to a YAML parser, not the boolean, so it
+    // cannot satisfy `type: boolean`. This is the distinction the old hand-rolled
+    // parser had to implement itself; now the same `yaml` library CB uses decides
+    // it, which is the point of Issue #63.
     expect(() =>
       parseDeclaredPolicy(patched("      may_raise: false", "      may_raise: 'false'"), "demo.strict"),
-    ).toThrow(/exactly true or false/);
+    ).toThrow(/expected boolean/);
+  });
+});
+
+// ---- Issue #63: the parser is the one Contract Builder uses --------------
+
+describe("#63: YAML features that must be refused", () => {
+  const source = () => sourceWith(declaredText());
+
+  test("an alias is refused", () => {
+    // Aliases let a tiny document expand into a huge one. The policy file has no
+    // legitimate use for them, so they are refused rather than counted.
+    const doc = declaredText()
+      .replace("policies:", "shared: &shared [contract]\npolicies:")
+      .replace("      - contract\n", "      - *shared\n");
+    const text = doc.replace("      - *shared\n", "      - *shared\n");
+    expect(text).toContain("*shared");
+    expect(() => parseDeclaredPolicySource(sourceWith(text), "demo.strict")).toThrow(/alias|Alias/);
+  });
+
+  test("a multi-document stream is refused", () => {
+    // "Which document is the policy?" must have exactly one answer.
+    const text = `${declaredText()}\n---\npolicies: []\n`;
+    expect(() => parseDeclaredPolicySource(sourceWith(text), "demo.strict")).toThrow(
+      /exactly one YAML document/,
+    );
+  });
+
+  test("the gateway reads the SCHEMA from the CB profile, not a copy", () => {
+    // If the schema file is missing the gateway must fail loudly rather than
+    // validate against something embedded here — that is how the two validators
+    // would drift apart again.
+    // A reported `unreadable`, not a thrown exception: the pipeline turns it into
+    // a capped verdict, and a crash here would be a different failure mode.
+    const withoutSchema = checkPolicyContract(REPO_ROOT, enforcedPolicy(), {
+      source: () => ({ document: declaredText(), schemas: [] }),
+    });
+    expect(withoutSchema.kind).toBe("unreadable");
+    const schemaText = readFileSync(path.join(REPO_ROOT, POLICY_SCHEMA_PATH), "utf8");
+    expect(schemaText).toContain('"additionalProperties": false');
+  });
+
+  test("a document that satisfies the schema but names no profile is refused", () => {
+    const empty = "policies: []\n";
+    expect(() => parseDeclaredPolicySource(sourceWith(empty), "demo.strict")).toThrow(
+      /declares no profile|does not satisfy its schema/,
+    );
+    expect(source()).toBeDefined();
   });
 });

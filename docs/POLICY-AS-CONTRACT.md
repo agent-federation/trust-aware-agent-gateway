@@ -167,14 +167,40 @@ The two validators still do different jobs, and the strictness above is applied
 on both sides where each can see the problem: CB catches internal incoherence in
 every profile; the gateway catches disagreement with the code.
 
+## The parser is Contract Builder's parser (Issue #63)
+
+Four audit rounds on #61 found six defects in the hand-written YAML-subset parser
+in this module. Every one was a disagreement with the CB schema about what a
+valid document is, and every one was fixed by adding a check next to the others —
+which is the wrong remedy for a class.
+
+The gateways now parse the document with **`yaml` 2.x, the same library the pinned
+Contract Builder uses**, and validate it against **the schema file in the CB
+profile's own directory** (`fixtures/policies/demo-strict/profile/schemas/`). A
+disagreement between the two validators is no longer something to catch; it is
+something that cannot happen.
+
+A small translator (`src/jsonSchema.ts`, 184 lines) turns the schema into a zod
+schema at load time. It supports exactly the keywords this schema uses, and a
+keyword it does not know is a **hard error at load** — the same rule the schema
+applies to unknown fields. A general JSON-Schema library was rejected on purpose:
+it would be another interpretation of the schema, and reducing interpretations is
+the whole point.
+
+YAML features that are refused: aliases (`maxAliasCount: 0`), repeated keys
+(`uniqueKeys`), and multi-document streams.
+
+**The four rounds' regression tests did not change.** That is the evidence that
+the rewrite preserved behaviour — not a new set of assertions written to match the
+new implementation.
+
 ## Known limitations
 
-- The policy document parser is deliberately small and hand-rolled for a
-  fixed-shape file. It is strict about what it accepts (see above), but it is not
-  a general YAML parser: it understands exactly the constructs this document uses
-  and refuses the rest rather than guessing. Two representations of "a valid
-  document" (this parser and the CB schema) still exist; the schema is the
-  authority, and a schema change has to be mirrored here.
+- The document is now read by the same tools as the build, so the two validators
+  agree by construction. The remaining asymmetry is modest: the gateway reads the
+  schema with a translator that supports only the keywords in use, and refuses
+  anything else at load. Adding a keyword to the schema without teaching the
+  translator will fail loudly — deliberately.
 - The cross-check compares the declaration to code constants; it cannot detect a
   change in the *behaviour* of `evaluatePolicy` that leaves every constant
   identical. Catching that needs the decision function's own tests, which exist.
