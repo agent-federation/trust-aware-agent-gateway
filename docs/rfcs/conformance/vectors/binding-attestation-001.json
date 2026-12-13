@@ -24,7 +24,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -41,11 +40,20 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "verified"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     },
     {
@@ -67,7 +75,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -84,12 +91,21 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "adapter-not-authorized"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     },
     {
@@ -111,7 +127,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "xNMhsaZOYWIUN/yseGsVEZVMWAxR/29p8GxpI80/gPLjPP94CSfkqhcV76LIGeQ9JTVcp8MMSNurROg4dXHFCQ==",
       "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -128,12 +143,21 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "signature"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "xNMhsaZOYWIUN/yseGsVEZVMWAxR/29p8GxpI80/gPLjPP94CSfkqhcV76LIGeQ9JTVcp8MMSNurROg4dXHFCQ=="
       }
     },
     {
@@ -155,7 +179,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000003"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:c290cddb9c514029f3bd9d1ebf39c613b75766b686efc110be9ad1054ae5699e",
       "expected_digest": "urn:hash:sha256:c290cddb9c514029f3bd9d1ebf39c613b75766b686efc110be9ad1054ae5699e",
       "authority": {
@@ -172,12 +195,21 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "signature"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     },
     {
@@ -199,7 +231,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -216,12 +247,21 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2026-12-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "key-invalid-at-issuance"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     },
     {
@@ -243,7 +283,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -260,12 +299,21 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-21T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "key-revoked"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     },
     {
@@ -287,7 +335,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -304,12 +351,21 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "digest-mismatch"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     },
     {
@@ -331,7 +387,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -348,12 +403,21 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "adapter-revision-not-authorized"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     },
     {
@@ -375,7 +439,6 @@
         "issued_at": "2026-12-12T22:00:00Z",
         "nonce": "00000000-0000-4000-8000-000000000002"
       },
-      "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg==",
       "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
       "authority": {
@@ -392,12 +455,229 @@
         ],
         "not_before": "2026-12-01T00:00:00Z",
         "not_after": "2027-01-01T00:00:00Z",
-        "revoked_at": "2026-12-20T00:00:00Z"
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
       },
       "evaluation_time": "2026-12-13T00:00:00Z",
       "expected": {
         "status": "unverifiable",
         "reason": "evidence-type-not-authorized"
+      },
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
+      }
+    },
+    {
+      "id": "BA10",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "adapter_revisions": [
+          "0.1.0"
+        ],
+        "authorized_evidence_types": [
+          "clock-defect"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+      },
+      "expected": {
+        "status": "unverifiable",
+        "reason": "key-id-mismatch"
+      },
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "evidence_type": "clock-defect",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "attestation_signature": {
+        "key_id": "unknown-key",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
+      }
+    },
+    {
+      "id": "BA11",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "adapter_revisions": [
+          "0.1.0"
+        ],
+        "authorized_evidence_types": [
+          "clock-defect"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEA2DGiNI4SVELPIjt9G7lg7RcO96zDZdTmx/U2zjN7weI="
+      },
+      "expected": {
+        "status": "unverifiable",
+        "reason": "signature"
+      },
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "evidence_type": "clock-defect",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
+      }
+    },
+    {
+      "id": "BA12",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "adapter_revisions": [
+          "0.1.0"
+        ],
+        "authorized_evidence_types": [
+          "clock-defect"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+      },
+      "expected": {
+        "status": "unverifiable",
+        "reason": "algorithm-unsupported"
+      },
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "evidence_type": "clock-defect",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "RS256",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
+      }
+    },
+    {
+      "id": "BA13",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "adapter_revisions": [
+          "0.1.0"
+        ],
+        "authorized_evidence_types": [
+          "clock-defect"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "key_id": "attester-key-1",
+        "algorithm": "RS256",
+        "public_key_der": "MCowBQYDK2VwAyEAIy4hDoquz7Zx6lJ86pVWZWU/TfmvV65LkTi/gOPAwGI="
+      },
+      "expected": {
+        "status": "unverifiable",
+        "reason": "algorithm-mismatch"
+      },
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "evidence_type": "clock-defect",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "claimed_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "expected_digest": "urn:hash:sha256:09179ba4d59c2e53d10f851b1ce191ad9d62214d24783b7173050a20fe481b2d",
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "attestation_signature": {
+        "key_id": "attester-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.binding-attestation.v1+json",
+        "signature": "CKruARka2PDa2tK/jDxiOQBQ393g2qsxhlMo0vUSlRss7V80ffAjPuPl2gawEPVnkpdRdmbMiaxUh4D12jXxDg=="
       }
     }
   ]

@@ -439,40 +439,52 @@ for (const relative of MANIFEST.vectors) {
       break;
     }
     case "binding-attestation-cases": {
-      const publicKey = createPublicKey({
-        key: Buffer.from(vector.publicKeyDer, "base64"),
-        format: "der",
-        type: "spki",
-      });
       for (const c of vector.cases) {
         const canonical = jcs(c.body);
         const computedDigest = digest("tagw.binding-attestation.v1", c.body);
         expect(`${vector.id}.${c.id}.expected_digest`, computedDigest, c.expected_digest);
-        let actual: { status: string; reason?: string };
-        const signatureValid = verifySignature(
-          null,
-          pae(vector.payloadType, canonical),
-          publicKey,
-          Buffer.from(c.signature, "base64"),
-        );
         const authority = c.authority;
+        const attestation = c.attestation_signature;
         const issuedAt = c.body.issued_at;
         const evaluationTime = c.evaluation_time;
-        if (c.claimed_digest !== computedDigest) actual = { status: "unverifiable", reason: "digest-mismatch" };
-        else if (!signatureValid) actual = { status: "unverifiable", reason: "signature" };
-        else if (c.body.attester_id !== authority.attester_id || c.body.attester_domain !== authority.domain)
+        let actual: { status: string; reason?: string };
+        if (c.claimed_digest !== computedDigest) {
+          actual = { status: "unverifiable", reason: "digest-mismatch" };
+        } else if (attestation.algorithm !== "Ed25519") {
+          actual = { status: "unverifiable", reason: "algorithm-unsupported" };
+        } else if (attestation.key_id !== authority.key_id) {
+          actual = { status: "unverifiable", reason: "key-id-mismatch" };
+        } else if (authority.algorithm !== attestation.algorithm) {
+          actual = { status: "unverifiable", reason: "algorithm-mismatch" };
+        } else if (
+          attestation.signed_payload_type !== vector.payloadType ||
+          !verifySignature(
+            null,
+            pae(vector.payloadType, canonical),
+            createPublicKey({
+              key: Buffer.from(authority.public_key_der, "base64"),
+              format: "der",
+              type: "spki",
+            }),
+            Buffer.from(attestation.signature, "base64"),
+          )
+        ) {
+          actual = { status: "unverifiable", reason: "signature" };
+        } else if (c.body.attester_id !== authority.attester_id || c.body.attester_domain !== authority.domain) {
           actual = { status: "unverifiable", reason: "attester-identity" };
-        else if (!authority.adapter_ids.includes(c.body.subject_id))
+        } else if (!authority.adapter_ids.includes(c.body.subject_id)) {
           actual = { status: "unverifiable", reason: "adapter-not-authorized" };
-        else if (!authority.adapter_revisions.includes(c.body.subject_revision))
+        } else if (!authority.adapter_revisions.includes(c.body.subject_revision)) {
           actual = { status: "unverifiable", reason: "adapter-revision-not-authorized" };
-        else if (!authority.authorized_evidence_types.includes(c.body.evidence_type))
+        } else if (!authority.authorized_evidence_types.includes(c.body.evidence_type)) {
           actual = { status: "unverifiable", reason: "evidence-type-not-authorized" };
-        else if (!(authority.not_before <= issuedAt && issuedAt < authority.not_after))
+        } else if (!(authority.not_before <= issuedAt && issuedAt < authority.not_after)) {
           actual = { status: "unverifiable", reason: "key-invalid-at-issuance" };
-        else if (authority.revoked_at !== undefined && authority.revoked_at <= evaluationTime)
+        } else if (authority.revoked_at !== undefined && authority.revoked_at <= evaluationTime) {
           actual = { status: "unverifiable", reason: "key-revoked" };
-        else actual = { status: "verified" };
+        } else {
+          actual = { status: "verified" };
+        }
         expect(`${vector.id}.${c.id}`, actual, c.expected);
       }
       break;
