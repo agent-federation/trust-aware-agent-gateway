@@ -69,6 +69,28 @@ function wrap(text, width, size = 24) {
   return out;
 }
 
+// Diagram primitives: boxes, labels and arrows for the architecture / flow
+// slides. Everything is drawn with the same deterministic clock as the text,
+// so a frame is still a pure function of t.
+function defs() {
+  const d = el("defs", {});
+  const m = el("marker", { id: "arrowhead", markerWidth: 8, markerHeight: 8, refX: 6, refY: 3, orient: "auto" });
+  m.appendChild(el("path", { d: "M0,0 L6,3 L0,6 Z", fill: INK }));
+  d.appendChild(m);
+  svg.appendChild(d);
+}
+function box(x, y, w, h, opts = {}) {
+  const { fill = "#f6f8f7", stroke = "#d5dcd8", opacity = 1, rx = 10 } = opts;
+  svg.appendChild(el("rect", { x, y, width: w, height: h, rx, fill, stroke, opacity }));
+}
+function txt(x, y, s, opts = {}) {
+  const { size = 18, color = INK, bold = false, opacity = 1 } = opts;
+  svg.appendChild(el("text", { x, y, "font-size": size, fill: color, opacity, "font-weight": bold ? "bold" : "normal" }, s));
+}
+function arrow(x1, y1, x2, y2, opacity, color = INK, width = 3) {
+  svg.appendChild(el("line", { x1, y1, x2, y2, stroke: color, "stroke-width": width, "marker-end": "url(#arrowhead)", opacity }));
+}
+
 const slides = {
   "s1-title": (t) => {
     svg.appendChild(el("rect", { x: 0, y: 0, width: 1280, height: 720, fill: "#fff" }));
@@ -91,27 +113,44 @@ const slides = {
   },
 
   "s2-domains": (t) => {
+    defs();
     title({ t }, "Three separate evidence domains");
-    const cards = [
-      { x: 70, label: "Contract Builder", text: "Real build/check of the declared task-contract project. Structured diagnostics. Pinned engine.", color: INK, from: 0.6 },
-      { x: 470, label: "UIA", text: "Identity-version binding, lineage graph, the required proof. Real library, in-process. Pinned.", color: INK, from: 3.5 },
-      { x: 870, label: "Wellknown", text: "Optional discovery / observation context. Supplementary only — never an authority.", color: MUTED, from: 6.5 },
+    // Request
+    const a0 = at(t, 0.4, 0.6);
+    box(60, 160, 280, 150, { opacity: a0 });
+    txt(80, 196, "Delegation request", { size: 21, bold: true, opacity: a0 });
+    txt(80, 228, "taskRef · targetRef", { size: 16, opacity: a0 });
+    txt(80, 252, "invocations", { size: 16, opacity: a0 });
+    txt(80, 276, "policy: demo.strict", { size: 16, opacity: a0 });
+    arrow(345, 235, 400, 235, at(t, 1.0, 0.5));
+    // Three domains, each an adapter with a named source
+    const domains = [
+      ["Contract Builder", "declared contract build/check", "contract-builder-cli", 120, 1.4, INK],
+      ["UIA", "identity binding · lineage · proof", "uia-refimpl", 280, 3.0, INK],
+      ["Wellknown", "optional observation context", "wellknown (supplementary)", 440, 4.6, MUTED],
     ];
-    for (const c of cards) {
-      const a = at(t, c.from, 0.7);
-      svg.appendChild(el("rect", { x: c.x, y: 140, width: 340, height: 240, rx: 10, fill: "#f6f8f7", stroke: "#d5dcd8", opacity: a }));
-      svg.appendChild(el("text", { x: c.x + 22, y: 185, "font-size": 26, "font-weight": "bold", fill: c.color, opacity: a }, c.label));
-      let y = 225;
-      for (const line of wrap(c.text, 300, 19)) {
-        svg.appendChild(el("text", { x: c.x + 22, y, "font-size": 19, fill: c.color, opacity: a }, line));
-        y += 28;
-      }
+    for (const [name, what, source, y, from, color] of domains) {
+      const a = at(t, from, 0.6);
+      box(405, y, 410, 120, { opacity: a });
+      txt(425, y + 36, name, { size: 22, bold: true, opacity: a, color });
+      txt(425, y + 68, what, { size: 16, opacity: a, color });
+      txt(425, y + 96, source, { size: 14, opacity: a, color: MUTED });
+      arrow(818, y + 60, 865, 335, a);
     }
-    const p = at(t, 9.5, 0.8);
-    svg.appendChild(el("text", { x: 70, y: 445, "font-size": 22, fill: INK, opacity: p }, "An explicit frozen policy combines them:"));
-    svg.appendChild(el("text", { x: 70, y: 485, "font-size": 26, "font-weight": "bold", fill: ACCENT, opacity: at(t, 10.3, 0.8) }, "accepted · rejected · needs_review — with source-labelled evidence"));
-    svg.appendChild(el("text", { x: 70, y: 560, "font-size": 24, fill: NO, opacity: at(t, 12.5, 0.8) }, "The gateway never invokes the target agent."));
-    svg.appendChild(el("text", { x: 70, y: 596, "font-size": 24, fill: NO, opacity: at(t, 13.2, 0.8) }, "It never issues authority, and it never collapses evidence into a trust score."));
+    // Frozen policy
+    const ap = at(t, 7.0, 0.7);
+    box(870, 270, 350, 130, { opacity: ap });
+    txt(890, 306, "Frozen policy", { size: 24, bold: true, opacity: ap });
+    txt(890, 340, "demo.strict v0.1", { size: 19, opacity: ap });
+    txt(890, 370, "the only authority", { size: 16, opacity: ap, color: MUTED });
+    const ao = at(t, 9.0, 0.7);
+    txt(870, 442, "accepted · rejected · needs_review", { size: 18, bold: true, color: ACCENT, opacity: ao });
+    txt(870, 474, "with source-labelled evidence", { size: 16, color: MUTED, opacity: ao });
+    const aa = at(t, 11.0, 0.7);
+    txt(870, 540, "decisionId + audit ledger", { size: 16, color: MUTED, opacity: aa });
+    // Boundary claims
+    txt(60, 630, "The gateway never invokes the target agent.", { size: 22, color: NO, opacity: at(t, 13, 0.8) });
+    txt(60, 668, "It never issues authority, and it never collapses evidence into a trust score.", { size: 22, color: NO, opacity: at(t, 14, 0.8) });
   },
 
   "s3-decisions": (t) => {
@@ -135,23 +174,57 @@ const slides = {
   },
 
   "s4-trust": (t) => {
+    defs();
     title({ t }, "Trust boundaries: registration is not trust", NO);
-    const rows = [
-      ["Runtime target registry", "External data. Its entries are capped at needs_review by the policy.", MUTED, 0.6],
-      ["Signed evidence can lift the ceiling", "Only when the signature verifies AND the key is authorized AND the bundle names this target.", ACCENT, 3.6],
-      ["A signature is not truth", "The policy still evaluates every rule: a valid signature over insufficient evidence stays needs_review.", NO, 7.2],
-      ["Keys are code, never data", "src/trustRoots.ts. Static for this build: no rotation, no revocation, no expiry.", INK, 10.8],
-      ["The MCP surface", "evaluate_delegation + read-only discover_agents, over stdio and POST /mcp (streamable HTTP).", INK, 14.4],
+    // Left: a registry is data, so its verdict is capped
+    const a1 = at(t, 0.5, 0.6);
+    box(60, 150, 430, 120, { opacity: a1 });
+    txt(80, 186, "Runtime target registry", { size: 22, bold: true, opacity: a1 });
+    txt(80, 218, "external data · separate path", { size: 16, opacity: a1 });
+    txt(80, 244, "cannot declare its own origin", { size: 16, color: MUTED, opacity: a1 });
+    const a2 = at(t, 1.6, 0.6);
+    arrow(275, 272, 275, 315, a2, NO);
+    box(60, 320, 430, 60, { fill: "#fdf1f1", stroke: "#e3bcbc", opacity: a2 });
+    txt(80, 357, "capped at needs_review", { size: 20, bold: true, color: NO, opacity: a2 });
+    txt(60, 410, "The ceiling is applied by the policy,", { size: 16, color: MUTED, opacity: a2 });
+    txt(60, 434, "not by an adapter or a profile.", { size: 16, color: MUTED, opacity: a2 });
+    // Right: signed evidence, three separate facts
+    const a3 = at(t, 2.6, 0.6);
+    box(670, 150, 550, 105, { opacity: a3 });
+    txt(690, 186, "Signed evidence bundle", { size: 22, bold: true, opacity: a3 });
+    txt(690, 216, "detached Ed25519 · JCS payload", { size: 16, opacity: a3 });
+    txt(690, 242, "purpose-separated", { size: 16, color: MUTED, opacity: a3 });
+    const gates = [
+      ["✓ signature verifies", 3.8],
+      ["✓ bundle names this target", 5.2],
+      ["✓ key authorized for this scope", 6.6],
     ];
-    let y = 165;
-    for (const [head, text, color, from] of rows) {
+    let gy = 290;
+    for (const [label, from] of gates) {
       const a = at(t, from, 0.6);
-      svg.appendChild(el("rect", { x: 70, y: y - 32, width: 1140, height: 76, rx: 8, fill: "#f6f8f7", stroke: "#d5dcd8", opacity: a }));
-      svg.appendChild(el("text", { x: 92, y: y, "font-size": 23, "font-weight": "bold", fill: color, opacity: a }, head));
-      svg.appendChild(el("text", { x: 92, y: y + 28, "font-size": 19, fill: MUTED, opacity: a }, text));
-      y += 92;
+      box(670, gy, 550, 48, { opacity: a });
+      txt(690, gy + 31, label, { size: 19, bold: true, color: ACCENT, opacity: a });
+      gy += 62;
     }
-    svg.appendChild(el("text", { x: 70, y: 640, "font-size": 22, fill: ACCENT, opacity: at(t, 18.5, 0.8) }, "A ceiling only lowers a verdict — it can never turn needs_review into accepted."));
+    const al = at(t, 8.0, 0.8);
+    txt(690, 505, "all three → ceiling lifted", { size: 20, bold: true, color: ACCENT, opacity: al });
+    txt(690, 533, "any one missing → the cap stays", { size: 16, color: MUTED, opacity: al });
+    // Trust root is code: it pins the key, it is not registry data
+    const a4 = at(t, 9.4, 0.6);
+    box(670, 565, 550, 95, { opacity: a4 });
+    txt(690, 597, "Trust root = code", { size: 20, bold: true, opacity: a4 });
+    txt(690, 624, "src/trustRoots.ts · static key set", { size: 15, color: MUTED, opacity: a4 });
+    txt(690, 646, "no rotation, no revocation, no expiry", { size: 15, color: MUTED, opacity: a4 });
+    arrow(945, 560, 945, 467, a4, INK, 2);
+    // Left-bottom notes: what a signature does and does not establish
+    const an = at(t, 11.0, 0.8);
+    txt(60, 500, "A signature is not truth:", { size: 20, bold: true, color: ACCENT, opacity: an });
+    txt(60, 530, "the policy still evaluates every rule.", { size: 17, color: MUTED, opacity: an });
+    txt(60, 562, "A valid signature over insufficient", { size: 17, color: MUTED, opacity: an });
+    txt(60, 586, "evidence is still needs_review.", { size: 17, color: MUTED, opacity: an });
+    const ak = at(t, 12.4, 0.8);
+    txt(60, 650, "Keys are never registry data:", { size: 18, bold: true, opacity: ak });
+    txt(60, 676, "a registry cannot certify itself.", { size: 18, opacity: ak });
   },
 
   "s5-limitations": (t) => {
