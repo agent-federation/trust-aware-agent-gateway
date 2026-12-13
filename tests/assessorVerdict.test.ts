@@ -12,6 +12,8 @@ import path from "node:path";
 import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
 import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
 import {
+  type AssessorRegistration,
+  isValidAssertedAt,
   parseVerdict,
   type SignedVerdict,
   signVerdict,
@@ -42,6 +44,19 @@ afterEach(() => {
     if (target !== undefined) rmSync(target, { recursive: true, force: true });
   }
 });
+
+/**
+ * The registrations the checked-in registry actually produces.
+ *
+ * Needed wherever attribution is exercised: without a registry, verification
+ * cannot tell whether the signing key speaks for the assessor that claims the
+ * verdict — which is the fact the audit found missing.
+ */
+const checkedInRegistrations: AssessorRegistration[] = [
+  { id: "domain:assessor.a", keyId: "demo:assessor-a-2026-12", attestation: "detached-signature" },
+  { id: "domain:assessor.b", keyId: "demo:assessor-b-2026-12", attestation: "detached-signature" },
+  { id: "domain:demo.assessor", keyId: null, attestation: "none" },
+];
 
 const subject: VerdictSubject = {
   targetRef: "target:demo.analysis-agent",
@@ -120,7 +135,7 @@ describe("#57: assessor keys are pinned and scoped", () => {
       ...demoVerdict("assessor-a-identity-binding.json"),
       keyId: "demo:evidence-key-2026-12",
     };
-    const result = verifyVerdict(verdict, subject, "demo");
+    const result = verifyVerdict(verdict, subject, "demo", checkedInRegistrations);
     // The signature cannot even be checked against a key scoped elsewhere, and
     // the authorization verdict is separate and explicit.
     expect(result.authorization.kind).toBe("not-authorized");
@@ -133,7 +148,7 @@ describe("#57: assessor keys are pinned and scoped", () => {
 describe("#57: three separate facts decide a verdict", () => {
   test("the repository's verdicts verify against the pinned key", () => {
     for (const name of ["assessor-a-identity-binding.json", "assessor-a-provenance-lineage.json"]) {
-      const result = verifyVerdict(demoVerdict(name), subject, "demo");
+      const result = verifyVerdict(demoVerdict(name), subject, "demo", checkedInRegistrations);
       expect(result.signature.status, name).toBe("valid");
       expect(result.authorization.kind, name).toBe("authorized");
       expect(result.subjectBinding, name).toBe("matched");
@@ -331,6 +346,327 @@ describe("#57: assessor verdicts in a decision", () => {
       // rather than silently dropped.
       expect(onClaim.filter((v) => v.established)).toHaveLength(1);
       expect(result.limitations.join(" ")).toContain("not established");
+    },
+    120_000,
+  );
+});
+
+// ---- audit round 1: P1-1 assessor identity is bound to the key -----------
+
+describe("#57 audit P1: a verdict belongs to the assessor the key speaks for", () => {
+  const registrations = () => [
+    { id: "domain:assessor.a", keyId: "demo:assessor-a-2026-12", attestation: "detached-signature" as const },
+    { id: "domain:assessor.b", keyId: "demo:assessor-b-2026-12", attestation: "detached-signature" as const },
+    { id: "domain:demo.assessor", keyId: null, attestation: "none" as const },
+  ];
+  const verdict = () => demoVerdict("assessor-a-identity-binding.json");
+
+  test("assessor A + key A -> attributed", () => {
+    const result = verifyVerdict(verdict(), subject, "demo", registrations());
+    expect(result.attribution.status).toBe("attributed");
+    expect(result.established).toBe(true);
+  });
+
+  test("assessor A + key B -> NOT established (the audit's core finding)", () => {
+    // Signed for real with B's key, claiming to be A. Every cryptographic check
+    // passes: the key is pinned, authorized for this scope, the signature is
+    // genuine. Only the registry knows this key speaks for B, not A.
+    const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
+      string,
+      { privateRaw: string }
+    >;
+    const forged = signVerdict(
+      payloadFor({ assessorId: "domain:assessor.a" }),
+      "demo:assessor-b-2026-12",
+      new Uint8Array(Buffer.from(keys.a2?.privateRaw ?? "", "base64url")),
+    );
+    const result = verifyVerdict(forged, subject, "demo", registrations());
+    expect(result.signature.status).toBe("valid");
+    expect(result.authorization.kind).toBe("authorized");
+    expect(result.attribution.status).toBe("key-mismatch");
+    expect(result.established).toBe(false);
+  });
+
+  test("assessor B + key A -> NOT established", () => {
+    const relabeled = { ...verdict(), payload: { ...verdict().payload, assessorId: "domain:assessor.b" } };
+    const result = verifyVerdict(relabeled, subject, "demo", registrations());
+    expect(result.attribution.status).toBe("key-mismatch");
+    expect(result.established).toBe(false);
+  });
+
+  test("an unknown assessor with a valid signature is not established", () => {
+    // Isolated properly: the verdict is SIGNED for the unknown assessor, so the
+    // signature is valid and only attribution can refuse it. Relabelling an
+    // existing verdict would break the signature and test the wrong thing.
+    const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
+      string,
+      { privateRaw: string }
+    >;
+    const signed = signVerdict(
+      payloadFor({ assessorId: "domain:nobody" }),
+      "demo:assessor-a-2026-12",
+      new Uint8Array(Buffer.from(keys.a1?.privateRaw ?? "", "base64url")),
+    );
+    const result = verifyVerdict(signed, subject, "demo", registrations());
+    expect(result.signature.status).toBe("valid");
+    expect(result.attribution.status).toBe("unknown-assessor");
+    expect(result.established).toBe(false);
+  });
+
+  test("an assessor registered as unsigned cannot produce a signed verdict", () => {
+    const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
+      string,
+      { privateRaw: string }
+    >;
+    const signed = signVerdict(
+      payloadFor({ assessorId: "domain:demo.assessor" }),
+      "demo:assessor-a-2026-12",
+      new Uint8Array(Buffer.from(keys.a1?.privateRaw ?? "", "base64url")),
+    );
+    const result = verifyVerdict(signed, subject, "demo", registrations());
+    expect(result.signature.status).toBe("valid");
+    expect(result.attribution.status).toBe("unsupported-attestation");
+    expect(result.established).toBe(false);
+  });
+
+  test("registry unavailable is a refusal, never a pass", () => {
+    const result = verifyVerdict(verdict(), subject, "demo", null);
+    expect(result.attribution.status).toBe("registry-unavailable");
+    // The signature still verified — the two facts are reported separately.
+    expect(result.signature.status).toBe("valid");
+    expect(result.established).toBe(false);
+  });
+
+  test("cryptographic validity and attribution stay separate results", () => {
+    const result = verifyVerdict(verdict(), subject, "demo", null);
+    expect(result.signature.status).toBe("valid");
+    expect(result.authorization.kind).toBe("authorized");
+    expect(result.attribution.status).toBe("registry-unavailable");
+  });
+});
+
+// ---- audit round 1: P2-6 strict timestamps -------------------------------
+
+describe("#57 audit P2: assertedAt is a strict UTC instant", () => {
+  test("invalid calendar dates and non-UTC forms are refused", () => {
+    for (const bad of [
+      "2026-02-30T00:00:00.000Z", // never exists
+      "2026-12-13T00:00:00Z", // no milliseconds
+      "2026-12-13T00:00:00.000+03:00", // offset, not Z
+      "2026-13-01T00:00:00.000Z", // month 13
+      "yesterday",
+      "",
+    ]) {
+      expect(isValidAssertedAt(bad), bad).toBe(false);
+    }
+  });
+
+  test("a canonical UTC instant is accepted, including a future one", () => {
+    // Future timestamps are allowed on purpose: there is no trusted-time
+    // authority here, so refusing them would only punish clock skew.
+    expect(isValidAssertedAt("2026-12-13T00:00:00.000Z")).toBe(true);
+    expect(isValidAssertedAt("2099-01-01T00:00:00.000Z")).toBe(true);
+  });
+
+  test("a verdict with a malformed timestamp is refused at parse time", () => {
+    const verdict = demoVerdict("assessor-a-identity-binding.json");
+    const bad = { ...verdict, payload: { ...verdict.payload, assertedAt: "2026-02-30T00:00:00.000Z" } };
+    let thrown: unknown;
+    try {
+      parseVerdict(bad);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(VerdictError);
+    expect((thrown as VerdictError).problems.join(" ")).toContain("assertedAt");
+  });
+});
+
+// ---- audit round 1: P2-4 policy version ----------------------------------
+
+describe("#57 audit P2: the key authorization policy version", () => {
+  test("verdict verification reports the current policy version", () => {
+    const result = verifyVerdict(demoVerdict("assessor-a-identity-binding.json"), subject, "demo", [
+      { id: "domain:assessor.a", keyId: "demo:assessor-a-2026-12", attestation: "detached-signature" },
+    ]);
+    expect(result.policyVersion).toBe("keyauth:v2");
+  });
+});
+
+// ---- audit round 1: P1-2 verdicts in the decision identity ---------------
+
+describe("#57 audit P1: verdicts are part of the decision identity", () => {
+  const A = "fixtures/verdicts/assessor-a-identity-binding.json";
+  const B = "fixtures/verdicts/assessor-b-identity-binding.json";
+
+  integrationTest(
+    "same verdicts in a different order -> same identity",
+    async () => {
+      // Order of a configuration list is not a property of the evaluation.
+      const forward = await evaluateDelegation(request(), config({ assessorVerdictPaths: [A, B] }));
+      const backward = await evaluateDelegation(request(), config({ assessorVerdictPaths: [B, A] }));
+      expect(forward.decisionId).toBe(backward.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "adding a verdict changes the identity; removing it changes it back",
+    async () => {
+      const none = await evaluateDelegation(request(), config());
+      const one = await evaluateDelegation(request(), config({ assessorVerdictPaths: [A] }));
+      const both = await evaluateDelegation(request(), config({ assessorVerdictPaths: [A, B] }));
+      expect(one.decisionId).not.toBe(none.decisionId);
+      expect(both.decisionId).not.toBe(one.decisionId);
+      expect(both.decisionId).not.toBe(none.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a verdict that FAILS verification still changes the identity",
+    async () => {
+      // The audit's point: an invalid verdict must not disappear from the identity
+      // merely because it failed.
+      const tampered = {
+        ...demoVerdict("assessor-a-identity-binding.json"),
+        signature: Buffer.alloc(64, 11).toString("base64url"),
+      };
+      const tamperedPath = writeInRepo("fixtures/verdicts/.tampered-identity.json", tampered);
+
+      const good = await evaluateDelegation(request(), config({ assessorVerdictPaths: [A] }));
+      const bad = await evaluateDelegation(request(), config({ assessorVerdictPaths: [tamperedPath] }));
+      const none = await evaluateDelegation(request(), config());
+
+      expect(bad.decisionId).not.toBe(good.decisionId);
+      expect(bad.decisionId).not.toBe(none.decisionId);
+      expect(bad.assessorVerdicts?.[0]?.established).toBe(false);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "an UNUSABLE verdict is bound by path and failure, not dropped",
+    async () => {
+      const broken = path.join(REPO_ROOT, "fixtures/verdicts/.unusable-a.json");
+      writeFileSync(broken, "{ not a verdict");
+      temporaryPaths.push(broken);
+
+      const brokenRun = await evaluateDelegation(
+        request(),
+        config({ assessorVerdictPaths: ["fixtures/verdicts/.unusable-a.json"] }),
+      );
+      const none = await evaluateDelegation(request(), config());
+      expect(brokenRun.decisionId).not.toBe(none.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "different signed payloads give different identities",
+    async () => {
+      const base = demoVerdict("assessor-a-identity-binding.json");
+      const altered = { ...base, payload: { ...base.payload, assertedAt: "2026-12-13T09:09:09.000Z" } };
+      // Re-sign so the payload change is a legitimate different verdict.
+      const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
+        string,
+        { privateRaw: string }
+      >;
+      const resigned = signVerdict(
+        altered.payload,
+        "demo:assessor-a-2026-12",
+        new Uint8Array(Buffer.from(keys.a1?.privateRaw ?? "", "base64url")),
+      );
+      const resignedPath = writeInRepo("fixtures/verdicts/.resigned.json", resigned);
+
+      const first = await evaluateDelegation(request(), config({ assessorVerdictPaths: [A] }));
+      const second = await evaluateDelegation(request(), config({ assessorVerdictPaths: [resignedPath] }));
+      expect(first.decisionId).not.toBe(second.decisionId);
+    },
+    120_000,
+  );
+});
+
+// ---- audit round 1: P1-3 two genuinely independent assessors --------------
+
+describe("#57 audit P1: two independent assessors, disagreeing for real", () => {
+  integrationTest(
+    "both signatures verify independently, and the disagreement is established",
+    async () => {
+      const result = await evaluateDelegation(
+        request(),
+        config({
+          assessorVerdictPaths: [
+            "fixtures/verdicts/assessor-a-identity-binding.json",
+            "fixtures/verdicts/assessor-b-identity-binding.json",
+          ],
+        }),
+      );
+
+      const [a, b] = result.assessorVerdicts ?? [];
+      // Each verdict is established on its OWN merits: valid signature, authorized
+      // key, AND attributed to the assessor that holds that key.
+      expect(a?.assessorId).toBe("domain:assessor.a");
+      expect(a?.signatureStatus).toBe("valid");
+      expect(a?.authorization).toBe("authorized");
+      expect(a?.subjectBinding).toBe("matched");
+      expect(a?.established).toBe(true);
+      expect(a?.claimOutcome).toBe("supports");
+
+      expect(b?.assessorId).toBe("domain:assessor.b");
+      expect(b?.signatureStatus).toBe("valid");
+      expect(b?.authorization).toBe("authorized");
+      expect(b?.subjectBinding).toBe("matched");
+      expect(b?.established).toBe(true);
+      expect(b?.claimOutcome).toBe("contradicts");
+
+      // The gateway reports the disagreement and picks nobody.
+      expect(result.assessorDisagreement).toHaveLength(1);
+      expect(result.assessorDisagreement?.[0]?.state).toBe("established");
+      expect(result.assessorDisagreement?.[0]?.winner).toBe("none");
+      expect(result.limitations.join(" ")).toContain("does not decide which assessor is authoritative");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "disagreement is DECLARED, not established, when one side fails",
+    async () => {
+      // The same claim and outcomes, but B's verdict is tampered: nobody has shown
+      // the disagreement is real rather than a broken document.
+      const tamperedB = {
+        ...demoVerdict("assessor-b-identity-binding.json"),
+        signature: Buffer.alloc(64, 13).toString("base64url"),
+      };
+      const tamperedPath = writeInRepo("fixtures/verdicts/.tampered-b.json", tamperedB);
+
+      const result = await evaluateDelegation(
+        request(),
+        config({
+          assessorVerdictPaths: ["fixtures/verdicts/assessor-a-identity-binding.json", tamperedPath],
+        }),
+      );
+      expect(result.assessorDisagreement?.[0]?.state).toBe("declared");
+      expect(result.limitations.join(" ")).toContain("not a demonstrated disagreement");
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "agreeing assessors report no disagreement at all",
+    async () => {
+      const result = await evaluateDelegation(
+        request(),
+        config({
+          assessorVerdictPaths: [
+            "fixtures/verdicts/assessor-a-identity-binding.json",
+            "fixtures/verdicts/assessor-a-provenance-lineage.json",
+            "fixtures/verdicts/assessor-b-provenance-lineage.json",
+          ],
+        }),
+      );
+      expect(result.assessorDisagreement).toBeUndefined();
+      expect((result.assessorVerdicts ?? []).every((verdict) => verdict.established)).toBe(true);
     },
     120_000,
   );

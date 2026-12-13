@@ -198,9 +198,21 @@ cannot be swapped — the purpose string is inside the signed bytes.
 | lives in | `fixtures/evidence/` | `fixtures/verdicts/` |
 
 Scopes are separate in both directions: an evidence key cannot sign a verdict,
-and an assessor key cannot attest evidence. `src/assessorVerdict.ts` checks
-**signature**, **key authorization** and **subject binding** as three distinct
-outcomes, all of which must hold.
+and an assessor key cannot attest evidence.
+
+**Four** distinct outcomes must all hold, and each is reported separately:
+
+| fact | question | where it comes from |
+|---|---|---|
+| signature | were these bytes signed by this key? | the pinned key |
+| key authorization | may the key attest for `assessor-verdict`? | `KEY_SCOPES` + environment |
+| **assessor attribution** | **does this key belong to the assessor that claims the verdict?** | **the assessor registry** |
+| subject binding | is this verdict about *this* target? | the resolved target |
+
+Attribution is the one a signature cannot provide: assessor A's key could
+otherwise sign a verdict *in assessor B's name* and every cryptographic check
+would pass. The registry is the only party that knows which key speaks for which
+assessor — and an unreadable registry is a refusal, never a pass.
 
 ### Why two assessors
 
@@ -217,6 +229,36 @@ for it."* It does **not** make the claim true, does not satisfy a required rule 
 its own, and does not produce `accepted`. A verification failure is a
 **limitation on the decision**, not a `failed` check and not a finding about the
 target.
+
+### Disagreement has three states, not two
+
+| state | meaning |
+|---|---|
+| **established** | two or more *established* verdicts oppose each other on one claim |
+| **declared** | opposing outcomes exist, but at least one verdict is not established |
+| **verification failure** | a signature, key, attribution or subject check failed |
+
+A failed verdict is *not* a disagreement, and disagreement is not a finding about
+the target. `assessorDisagreement[].winner` is always `"none"`: the field exists so
+that "nobody won" is stated rather than inferred from silence.
+
+### Identity
+
+Every verdict the evaluation was asked about — including ones that failed to load
+— is bound into `decisionId`: assessor id, key id, verdict and payload digests,
+signature status, authorization, attribution, subject binding, established flag,
+and the key-authorization policy version. Order of `assessorVerdictPaths` does not
+matter; a verdict that fails does not vanish from the identity merely because it
+failed.
+
+### Timestamps
+
+`assertedAt` must be a strict ISO 8601 UTC instant with milliseconds
+(`YYYY-MM-DDTHH:MM:SS.sssZ`). Impossible calendar dates are refused — a lenient
+parser turns `2026-02-30` into March, and a verdict that silently means another
+moment binds nothing reproducible. Future timestamps are **allowed**: there is no
+trusted-time authority here, so refusing them would only punish clock skew. This
+validates form, not trustworthiness of the instant.
 
 ### Keys
 

@@ -76,7 +76,11 @@ describe("assessor registry: the checked-in file", () => {
     expect(registry.source).toBe("fixtures/assessors.json");
     // Issue #57 added a second, signed assessor: a decision must be able to show
     // WHICH assessor vouched, which one anchor cannot demonstrate.
-    expect(trustedAssessorIds(registry)).toEqual(["domain:demo.assessor", "domain:assessor.a"]);
+    expect(trustedAssessorIds(registry)).toEqual([
+      "domain:demo.assessor",
+      "domain:assessor.a",
+      "domain:assessor.b",
+    ]);
   });
 
   test("every entry documents its trust basis and admits whether it signs anything", () => {
@@ -238,6 +242,7 @@ describe("assessor registry: evaluation follows it (end-to-end)", () => {
       expect(accepted.reproducibility.trustedAssessors).toEqual([
         "domain:demo.assessor",
         "domain:assessor.a",
+        "domain:assessor.b",
       ]);
       expect(accepted.reproducibility.assessorRegistry).toBe("fixtures/assessors.json");
       const provenance = accepted.checks.find((check) => check.check === "provenance");
@@ -510,6 +515,7 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
       targetRegistry: "sha256:tttt",
       // Issue #23: no signed evidence in this fixture — `null` is a value.
       signedEvidence: null,
+      assessorVerdicts: null,
     };
     const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
     const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });

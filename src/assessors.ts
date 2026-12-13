@@ -41,6 +41,14 @@ export interface AssessorEntry {
    * assessor must name a key, which is what `attestation` records.
    */
   readonly publicKey: string | null;
+  /**
+   * The trust-root key that signs this assessor's verdicts (Issue #57).
+   *
+   * A REFERENCE into the pinned set in `src/trustRoots.ts`, never the key itself:
+   * a registry that could supply its own public key could certify itself — the
+   * bypass #45 and #23 both forbid. `null` for an unsigned assessor.
+   */
+  readonly keyId: string | null;
   readonly attestation: "none" | "detached-signature" | "credential";
   readonly notes?: string;
 }

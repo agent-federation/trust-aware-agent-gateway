@@ -178,12 +178,17 @@ export const TRUSTED_KEYS: readonly TrustedKey[] = Object.freeze([
 /**
  * Bumped whenever `TRUSTED_KEYS` or the authorization rules change.
  *
+ * v2 (Issue #57): assessor keys added, and attribution — a key must belong to the
+ * assessor that presents the verdict — became part of the authorization decision.
+ * v1 decisions were computed without that check, so their ids must not collide
+ * with v2 ones.
+ *
  * Issue #23 requires `decisionId` to bind "the key authorization policy/version
  * used": two decisions made under different trust roots must not share an id,
  * even when the bundle and every check are identical. Rotating a key therefore
  * changes the identity of every decision that touches a signature.
  */
-export const KEY_AUTHORIZATION_POLICY_VERSION = "keyauth:v1";
+export const KEY_AUTHORIZATION_POLICY_VERSION = "keyauth:v2";
 
 /** The protocol identifier that domain-separates this bundle format. */
 export const BUNDLE_PURPOSE = "tagw.evidence-bundle.v1";

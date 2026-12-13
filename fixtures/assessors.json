@@ -21,6 +21,16 @@
       "keyId": "demo:assessor-a-2026-12",
       "attestation": "detached-signature",
       "notes": "Verdicts live in fixtures/verdicts/; the private key is not in the repository."
+    },
+    {
+      "id": "domain:assessor.b",
+      "kind": "third-party",
+      "trustBasis": "Second independent demo assessor (Issue #57 audit). Registered with its own pinned key `demo:assessor-b-2026-12` so a disagreement can be shown between two assessors whose signatures verify independently. Local demo assumption, not standing.",
+      "addedBy": "Issue #57 audit — two genuinely independent assessors.",
+      "publicKey": null,
+      "keyId": "demo:assessor-b-2026-12",
+      "attestation": "detached-signature",
+      "notes": "Verdicts live in fixtures/verdicts/; the private key is not in the repository."
     }
   ]
 }

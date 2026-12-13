@@ -71,6 +71,29 @@ export class VerdictError extends Error {
 }
 
 /**
+ * Validates an `assertedAt` timestamp.
+ *
+ * Strict ISO 8601 in UTC with milliseconds, exactly `YYYY-MM-DDTHH:MM:SS.sssZ`.
+ * A lenient date parser accepts `2026-02-30` and rolls it into March; a verdict
+ * whose timestamp silently means a different moment is a verdict that binds
+ * nothing reproducible. UTC only, and only the `Z` form: an offset like `+03:00`
+ * denotes the same instant but is a different string, and two implementations
+ * writing "the same" time differently would produce different signed bytes.
+ *
+ * FUTURE TIMESTAMPS ARE ALLOWED. There is no trusted-time authority here (see
+ * #23's deployment-environment note), so refusing a future timestamp would only
+ * punish clock skew. This validates FORM, not trustworthiness of the instant.
+ */
+export function isValidAssertedAt(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return false;
+  // Round-trip: `Date.parse` accepts impossible calendar dates by rolling them
+  // over, so the only reliable check is that the exact string comes back.
+  return new Date(parsed).toISOString() === value;
+}
+
+/**
  * The signed statement.
  *
  * The subject is spelled out field by field rather than as a reused object: the
@@ -124,6 +147,8 @@ export interface VerdictVerification {
   readonly verdictDigest: string;
   readonly signature: VerdictSignature;
   readonly authorization: KeyAuthorization;
+  /** Whether the asserted assessor identity may use the signing key. */
+  readonly attribution: AssessorAttribution;
   /** Whether the signed subject matches the target being evaluated. */
   readonly subjectBinding: "matched" | "mismatched" | "not-checked";
   /**
@@ -236,6 +261,11 @@ export function parseVerdict(value: unknown): SignedVerdict {
         problems.push(`payload.${field} must be a non-empty string`);
       }
     }
+    if (typeof p.assertedAt === "string" && !isValidAssertedAt(p.assertedAt)) {
+      problems.push(
+        `payload.assertedAt must be an ISO 8601 UTC instant with milliseconds (YYYY-MM-DDTHH:MM:SS.sssZ), got ${JSON.stringify(p.assertedAt)}`,
+      );
+    }
     if (!(VERDICT_CLAIMS as readonly unknown[]).includes(p.claim)) {
       problems.push(`payload.claim must be one of ${VERDICT_CLAIMS.join(", ")}`);
     }
@@ -262,6 +292,89 @@ export function parseVerdict(value: unknown): SignedVerdict {
   return value as SignedVerdict;
 }
 
+/**
+ * Where an assessor is registered, and what that registration claims.
+ *
+ * The registry is not consulted for cryptographic material — the key is pinned
+ * in `src/trustRoots.ts` and nowhere else. It answers a different question:
+ * *is this assessor allowed to use this key?* Without it, a valid signature from
+ * assessor A's key could be presented as a verdict BY assessor B, and every
+ * cryptographic check would pass.
+ */
+export interface AssessorRegistration {
+  readonly id: string;
+  readonly keyId: string | null;
+  readonly attestation: "none" | "detached-signature" | "credential";
+}
+
+/**
+ * How the asserted assessor identity relates to the signing key.
+ *
+ * Separate from the cryptographic result on purpose: "signed by an authorized
+ * key" and "signed by an authorized key ON BEHALF OF this assessor" are
+ * different facts, and merging them makes the second silent.
+ */
+export type AssessorAttribution =
+  | { readonly status: "attributed"; readonly assessorId: string }
+  | {
+      readonly status:
+        | "unknown-assessor"
+        | "key-mismatch"
+        | "unsupported-attestation"
+        | "registry-unavailable";
+      readonly assessorId: string;
+      readonly reason: string;
+    };
+
+/**
+ * Decides whether `payload.assessorId` may present a verdict signed by `keyId`.
+ *
+ * @param assessorId the identity the verdict claims.
+ * @param keyId the key that actually signed.
+ * @param registrations the registry entries, or `null` when the registry could
+ *   not be read — which is a refusal, never a pass.
+ */
+export function attributeAssessor(
+  assessorId: string,
+  keyId: string,
+  registrations: readonly AssessorRegistration[] | null,
+): AssessorAttribution {
+  if (registrations === null) {
+    return {
+      status: "registry-unavailable",
+      assessorId,
+      reason: "the assessor registry could not be read, so the asserted assessor identity cannot be checked",
+    };
+  }
+  const entry = registrations.find(
+    (candidate) => candidate.id.trim().toLowerCase() === assessorId.trim().toLowerCase(),
+  );
+  if (entry === undefined) {
+    return {
+      status: "unknown-assessor",
+      assessorId,
+      reason: `assessor "${assessorId}" is not registered, so a verdict in its name cannot be accepted`,
+    };
+  }
+  if (entry.attestation !== "detached-signature") {
+    // An assessor registered as unsigned must not produce signed verdicts: the
+    // registry says how its evidence is meant to be substantiated.
+    return {
+      status: "unsupported-attestation",
+      assessorId,
+      reason: `assessor "${assessorId}" is registered with attestation "${entry.attestation}", which does not permit a detached-signature verdict`,
+    };
+  }
+  if (entry.keyId === null || entry.keyId !== keyId) {
+    return {
+      status: "key-mismatch",
+      assessorId,
+      reason: `assessor "${assessorId}" is registered to key ${JSON.stringify(entry.keyId)}, not ${JSON.stringify(keyId)}: a signature from another assessor's key is not this assessor's verdict`,
+    };
+  }
+  return { status: "attributed", assessorId: entry.id };
+}
+
 /** The subject being evaluated, as the orchestrator knows it. */
 export interface VerdictSubject {
   readonly targetRef: string;
@@ -282,6 +395,7 @@ export function verifyVerdict(
   verdict: SignedVerdict,
   subject: VerdictSubject | null,
   environment: DeploymentEnvironment = deploymentEnvironment(),
+  registrations: readonly AssessorRegistration[] | null = null,
 ): VerdictVerification {
   let bytes: Uint8Array;
   let payloadDigest: string;
@@ -299,6 +413,7 @@ export function verifyVerdict(
       verdictDigest: sha256Hex(JSON.stringify(verdict)),
       signature: { status: "invalid", reason: `payload is not canonicalisable: ${reason}` },
       authorization: authorizeKey(verdict.keyId, "assessor-verdict", environment),
+      attribution: attributeAssessor(verdict.payload.assessorId, verdict.keyId, registrations),
       subjectBinding: "not-checked",
       established: false,
       policyVersion: KEY_AUTHORIZATION_POLICY_VERSION,
@@ -317,6 +432,7 @@ export function verifyVerdict(
   const authorization = authorizeKey(verdict.keyId, "assessor-verdict", environment);
   const key: TrustedKey | null = authorization.kind === "unknown-key" ? null : authorization.key;
   const signature = verifySignature(verdict, bytes, key);
+  const attribution = attributeAssessor(verdict.payload.assessorId, verdict.keyId, registrations);
   const subjectBinding = bindSubject(verdict.payload, subject);
 
   return {
@@ -328,9 +444,16 @@ export function verifyVerdict(
     verdictDigest,
     signature,
     authorization,
+    attribution,
     subjectBinding,
+    // FOUR facts, all required. The fourth is the one the audit found missing:
+    // a valid signature proves the key signed; only the registry says the key
+    // speaks for this assessor.
     established:
-      signature.status === "valid" && authorization.kind === "authorized" && subjectBinding === "matched",
+      signature.status === "valid" &&
+      authorization.kind === "authorized" &&
+      attribution.status === "attributed" &&
+      subjectBinding === "matched",
     policyVersion: KEY_AUTHORIZATION_POLICY_VERSION,
     environment,
   };
