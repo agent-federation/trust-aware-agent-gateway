@@ -66,6 +66,38 @@ the three delegation scenarios never touch the network either way.
 
 `docker/run.sh` does the same with a host port, for local inspection.
 
+### Replacing a running deployment
+
+The commands above build and run. Replacing a deployment that is **already
+serving** is a different procedure, and `scripts/deploy.sh` is it:
+
+```bash
+scripts/deploy.sh --image <tag> --dry-run   # print the whole plan, change nothing
+scripts/deploy.sh --image <tag>             # run it
+```
+
+Five phases, and what each one is for:
+
+| Phase | Proves |
+|---|---|
+| 1. preflight | the image exists, tools are present, and the CURRENT production is running — the previous image is recorded for rollback |
+| 2. candidate | a container on a spare port (own volume, spare port) becomes healthy, returns `accepted` and `needs_review`, verifies **its own policy contract**, keeps its ledger chain intact, and (unless `--skip-live-candidates`) answers the live-candidates route. **Production is not touched in this phase**, so a bad image fails with the old one still serving |
+| 3. backup | the production ledger volume is archived to a timestamped file and the archive is checked non-empty |
+| 4. switch | production is re-created on the new image |
+| 5. verify | the PUBLIC URL answers, the accepted scenario still accepts, the ledger chain is intact, and the container address matches what the reverse proxy expects |
+
+**Rollback is printed before the switch**, not after a failure — the exact
+`docker run` line for the previous image and the backup path appear at the end
+of phase 1, while nothing has happened yet.
+
+**A failed candidate cleans up after itself**: the script removes the candidate
+container and volume on any exit path, so a failed deploy does not leave a stale
+container that the next deploy then trips over.
+
+The script is deliberately per-host: container, volume, network and proxy names
+are deployment facts of this machine, overridable through `DEPLOY_*` variables.
+It is not a pipeline and not an orchestrator.
+
 ### The one fragile link
 
 The container is **not** supervised by anything beyond Docker's
