@@ -49,7 +49,7 @@ import { type AuditLedger, FileAuditLedger } from "./audit.js";
 import { canonicalizeToString } from "./canonical.js";
 import { type ConformanceExplanation, explainConformance } from "./conformance.js";
 import { makeCheck } from "./evidence.js";
-import { decodeUtf8Strict, readBytesInsideRoot, readFileInsideRoot } from "./pathGuard.js";
+import { decodeUtf8Strict, readBytesInsideRoot } from "./pathGuard.js";
 import { evaluatePolicy, type PolicyEvaluation, type VerdictCeiling } from "./policy.js";
 import {
   GATEWAY_DOMAIN,
@@ -1155,15 +1155,20 @@ export async function evaluateDelegation(
           attestation: entry.attestation,
         }));
   for (const relative of config.assessorVerdictPaths ?? []) {
-    // Read the bytes ONCE and digest them before parsing (audit P2-2 on #57).
-    // A path and an error class are not an identity: two different corrupt files
-    // at the same path both raise SyntaxError, so without the source digest the
-    // decision would claim to be reproducible over inputs it never bound.
+    // ONE snapshot of the bytes, hashed AND decoded (audit P2-2 on #57, round 3).
+    //
+    // The order matters. `readFileInsideRoot` returns a DECODED string, so a file
+    // with invalid UTF-8 or a BOM throws inside the reader — before any digest
+    // exists — and the identity would fall back to `null`, as though the bytes
+    // could not be read. Two different malformed files would then share an id.
+    // Reading bytes first makes the digest describe what is actually there, and
+    // the same bytes are what the parser sees: no second read, no chance of the
+    // digest and the parsed value coming from different snapshots.
     let sourceDigest: string | null = null;
     try {
-      const source = readFileInsideRoot(REPO_ROOT, relative);
-      sourceDigest = `sha256:${createHash("sha256").update(source).digest("hex")}`;
-      const verdict = parseVerdict(JSON.parse(source) as unknown);
+      const bytes = readBytesInsideRoot(REPO_ROOT, relative);
+      sourceDigest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+      const verdict = parseVerdict(JSON.parse(decodeUtf8Strict(bytes, relative)) as unknown);
       // The registry answers "may this key speak for this assessor?" — the
       // question a valid signature alone cannot answer.
       const verification = verifyVerdict(verdict, verdictSubject, undefined, registrations);

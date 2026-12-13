@@ -901,3 +901,88 @@ describe("#57 audit 2 P2-2: a broken verdict is identified by its BYTES", () => 
     120_000,
   );
 });
+
+// ---- audit round 3: the byte digest survives a decode failure -------------
+
+describe("#57 audit 3: invalid UTF-8 and BOM are bound by their bytes", () => {
+  const VERDICT_PATH = "fixtures/verdicts/.encoded.json";
+
+  /** Writes EXACT bytes: the cases below are not valid text. */
+  const writeBytes = (bytes: number[]): void => {
+    const absolute = path.join(REPO_ROOT, VERDICT_PATH);
+    writeFileSync(absolute, Buffer.from(bytes));
+    temporaryPaths.push(absolute);
+  };
+
+  const run = () => evaluateDelegation(request(), config({ assessorVerdictPaths: [VERDICT_PATH] }));
+
+  integrationTest(
+    "two different invalid-UTF-8 files at one path differ in identity",
+    async () => {
+      // The residual defect this round fixes: the reader decoded before any digest
+      // existed, so a decode failure left `sourceDigest: null` and two DIFFERENT
+      // malformed files shared an id. Bytes are now hashed before decoding.
+      writeBytes([0x7b, 0xff, 0xfe, 0x7d]); // "{" + invalid bytes + "}"
+      const first = await run();
+
+      writeBytes([0x7b, 0x80, 0x81, 0x7d]); // different invalid bytes, same path
+      const second = await run();
+
+      expect(first.decision).toBe("needs_review");
+      expect(second.decision).toBe("needs_review");
+      // Refused either way, but BOUND differently.
+      expect(first.decisionId).not.toBe(second.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "the same invalid bytes keep the same identity",
+    async () => {
+      const bytes = [0x7b, 0xff, 0xfe, 0x7d];
+      writeBytes(bytes);
+      const one = await run();
+      writeBytes(bytes);
+      const two = await run();
+      expect(one.decisionId).toBe(two.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a BOM distinguishes the file it prefixes",
+    async () => {
+      // The reader refuses a leading BOM rather than stripping it. That refusal
+      // must still be bound: a BOM-prefixed file is not "unreadable", it is a
+      // specific document that was refused.
+      writeBytes([0xef, 0xbb, 0xbf, 0x7b, 0x7d]); // BOM + "{}"
+      const withBom = await run();
+
+      writeBytes([0x7b, 0x7d]); // the same "{}" without the BOM
+      const withoutBom = await run();
+
+      expect(withBom.decision).toBe("needs_review");
+      expect(withoutBom.decision).toBe("needs_review");
+      expect(withBom.decisionId).not.toBe(withoutBom.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "an unreadable path still reports a deterministic null digest",
+    async () => {
+      // A genuinely missing file cannot be hashed; that is `null`, and it stays
+      // deterministic — the branch the audit asked to preserve.
+      const run2 = () =>
+        evaluateDelegation(
+          request(),
+          config({ assessorVerdictPaths: ["fixtures/verdicts/.never-exists.json"] }),
+        );
+      const one = await run2();
+      const two = await run2();
+      expect(one.decisionId).toBe(two.decisionId);
+      expect(one.decision).toBe("needs_review");
+    },
+    120_000,
+  );
+});

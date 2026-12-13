@@ -255,6 +255,11 @@ Two inputs that must never collapse into one id:
   path and error class. Two different malformed documents at one path can produce
   identical diagnostics and identical error names, and without the byte digest
   they would share a decision id.
+- those bytes are hashed **before** they are decoded. A file with invalid UTF-8 or
+  a leading BOM is refused by the strict decoder, and decoding first would leave
+  no digest at all — the identity would record `null` and two different malformed
+  files would collapse. Reading bytes first means the digest describes what is on
+  disk, and the parser sees the same snapshot: no second read.
 
 Every verdict the evaluation was asked about — including ones that failed to load
 — is bound into `decisionId`: assessor id, key id, verdict and payload digests,
