@@ -211,6 +211,8 @@ function renderDecision(decision, scenario) {
   const verdict = $("verdict");
   verdict.dataset.decision = decision.decision;
   $("verdict-word").textContent = DECISION_TEXT[decision.decision]?.word ?? decision.decision;
+  const verdict = $("verdict");
+  verdict.setAttribute("aria-label", `Decision: ${DECISION_TEXT[decision.decision]?.word ?? decision.decision}`);
   $("verdict-expected").textContent = scenario
     ? `Scenario: ${scenario.title}`
     : "Custom request";
@@ -460,6 +462,24 @@ async function main() {
   showPlaceholder();
   $("refresh-audit").addEventListener("click", () => void loadAudit());
   $("copy-decision").addEventListener("click", () => void copyDecisionId());
+
+  document.addEventListener("keydown", (event) => {
+    const target = event.target;
+    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+      return;
+    }
+    if (event.key === "1" || event.key === "2" || event.key === "3") {
+      const buttons = $("scenario-buttons").querySelectorAll("button");
+      const idx = Number(event.key) - 1;
+      if (buttons[idx]) { buttons[idx].click(); event.preventDefault(); }
+    } else if (event.key === "/") {
+      const input = $("live-query");
+      if (input) { input.focus(); event.preventDefault(); }
+    } else if (event.key === "Escape") {
+      const details = document.querySelector(".raw-json");
+      if (details && details.open) { details.open = false; }
+    }
+  });
   $("live-run").addEventListener("click", () => void loadLiveCandidates());
   $("live-query").addEventListener("keydown", (event) => {
     if (event.key === "Enter") void loadLiveCandidates();
