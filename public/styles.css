@@ -47,7 +47,7 @@ body {
 code {
   font-family: var(--mono);
   font-size: 0.9em;
-  background: #eeeceb;
+  background: var(--surface-2);
   border-radius: 4px;
   padding: 0.05em 0.35em;
 }
@@ -368,7 +368,7 @@ h4 {
 .rulelist .rule {
   font-family: var(--mono);
   font-size: 0.82rem;
-  background: #eeeceb;
+  background: var(--surface-2);
   border-radius: 4px;
   padding: 0.05em 0.35em;
 }
@@ -489,7 +489,7 @@ td code {
 }
 .pill[data-status="not_requested"] {
   color: var(--ink-muted);
-  background: #f0efec;
+  background: var(--surface-2);
 }
 
 .diag {
@@ -768,11 +768,11 @@ table.audit-table col.col-digest {
 /* Live Wellknown panel: visually a different thing from the scenarios, because it
    is a different thing. The core demo stays deterministic; this reads the network. */
 .live {
-  border: 1px dashed #c8cdd6;
+  border: 1px dashed var(--line-strong);
   border-radius: 10px;
   padding: 1.25rem 1.5rem;
   margin-top: 1.5rem;
-  background: #fafbfc;
+  background: var(--surface-2);
 }
 
 .live h2 {
@@ -790,24 +790,24 @@ table.audit-table col.col-digest {
 
 .live-label {
   font-size: 0.85rem;
-  color: #5a6270;
+  color: var(--ink-muted);
 }
 
 .live-input {
   flex: 1 1 14rem;
   min-width: 10rem;
   padding: 0.45rem 0.6rem;
-  border: 1px solid #c8cdd6;
+  border: 1px solid var(--line-strong);
   border-radius: 6px;
   font: inherit;
 }
 
 .live-button {
   padding: 0.45rem 0.9rem;
-  border: 1px solid #2f6f4f;
+  border: 1px solid var(--accepted);
   border-radius: 6px;
-  background: #2f6f4f;
-  color: #fff;
+  background: var(--accepted);
+  color: var(--ink);
   font: inherit;
   cursor: pointer;
 }
@@ -826,10 +826,10 @@ table.audit-table col.col-digest {
 }
 
 .live-candidate {
-  border: 1px solid #e1e5ea;
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 0.6rem 0.75rem;
-  background: #fff;
+  background: var(--surface);
 }
 
 .live-candidate-head {
@@ -842,7 +842,7 @@ table.audit-table col.col-digest {
 .live-handle {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.85rem;
-  color: #1f2933;
+  color: var(--ink);
 }
 
 .live-status-dot {
@@ -851,19 +851,19 @@ table.audit-table col.col-digest {
   letter-spacing: 0.04em;
   padding: 0.1rem 0.4rem;
   border-radius: 999px;
-  background: #eef1f4;
-  color: #5a6270;
+  background: var(--surface-2);
+  color: var(--ink-muted);
 }
 
 .live-live {
-  background: #e6f4ec;
-  color: #2f6f4f;
+  background: var(--accepted-bg);
+  color: var(--accepted);
 }
 
 .live-unknown,
 .live-unavailable {
-  background: #fdf3e2;
-  color: #8a5a12;
+  background: var(--review-bg);
+  color: var(--review);
 }
 
 .live-name {
@@ -876,24 +876,24 @@ table.audit-table col.col-digest {
 .live-facts {
   margin: 0.25rem 0 0;
   font-size: 0.82rem;
-  color: #5a6270;
+  color: var(--ink-muted);
 }
 
 .live-label-inline {
-  color: #8a919c;
+  color: var(--ink-muted);
 }
 
 .live-sep {
-  color: #c8cdd6;
+  color: var(--line-strong);
 }
 
 .live-limits {
   margin-top: 0.9rem;
   padding: 0.6rem 0.75rem;
   border-left: 3px solid #d9b45a;
-  background: #fffdf5;
+  background: var(--surface-2);
   font-size: 0.8rem;
-  color: #5a6270;
+  color: var(--ink-muted);
 }
 
 .live-limits-title {
@@ -908,7 +908,7 @@ table.audit-table col.col-digest {
 }
 
 #live-status[data-kind="ok"] {
-  color: #2f6f4f;
+  color: var(--accepted);
 }
 
 #live-status[data-kind="error"] {
