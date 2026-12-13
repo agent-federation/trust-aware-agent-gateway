@@ -183,3 +183,106 @@ and any claim that a signature makes evidence true. UIA's credential semantics
 are not used here: the pinned UIA marks cryptographic verification "out of scope
 by design" (A-12), so wiring a verifier through it would produce UIA-shaped
 output backed by our code — no additional assurance, one more place to be wrong.
+
+## Assessor verdicts (Issue #57)
+
+A second kind of signed statement: an **assessor** vouches for a claim about one
+target. It is deliberately not the same object as an evidence bundle, and the two
+cannot be swapped — the purpose string is inside the signed bytes.
+
+| | evidence bundle | assessor verdict |
+|---|---|---|
+| purpose | `tagw.evidence-bundle.v1` | `tagw.assessor-verdict.v1` |
+| says | "these bytes are this target's evidence" | "I, this assessor, assert this about that target" |
+| key scope | `target-evidence` | `assessor-verdict` |
+| lives in | `fixtures/evidence/` | `fixtures/verdicts/` |
+
+Scopes are separate in both directions: an evidence key cannot sign a verdict,
+and an assessor key cannot attest evidence.
+
+**Four** distinct outcomes must all hold, and each is reported separately:
+
+| fact | question | where it comes from |
+|---|---|---|
+| signature | were these bytes signed by this key? | the pinned key |
+| key authorization | may the key attest for `assessor-verdict`? | `KEY_SCOPES` + environment |
+| **assessor attribution** | **does this key belong to the assessor that claims the verdict?** | **the assessor registry** |
+| subject binding | is this verdict about *this* target? | the resolved target |
+
+Attribution is the one a signature cannot provide: assessor A's key could
+otherwise sign a verdict *in assessor B's name* and every cryptographic check
+would pass. The registry is the only party that knows which key speaks for which
+assessor — and an unreadable registry is a refusal, never a pass.
+
+### Why two assessors
+
+With one, a "verified" flag is indistinguishable from a hard-coded pass. Two make
+the decision visibly **assessor-dependent**: it reports which assessor vouched and
+for which claim. When they disagree, both are reported and the decision says so —
+**the gateway does not decide which assessor is authoritative**, because that
+would be deriving authority from an assertion.
+
+### What a verified verdict buys
+
+It removes one limitation: *"this assessment is unsigned, so nobody is accountable
+for it."* It does **not** make the claim true, does not satisfy a required rule on
+its own, and does not produce `accepted`. A verification failure is a
+**limitation on the decision**, not a `failed` check and not a finding about the
+target.
+
+### Disagreement has three states, not two
+
+| state | meaning |
+|---|---|
+| **established** | two or more *established* verdicts oppose each other on one claim |
+| **declared** | opposing outcomes exist, but at least one verdict is not established |
+| **verification failure** | a signature, key, attribution or subject check failed |
+
+A failed verdict is *not* a disagreement, and disagreement is not a finding about
+the target. `assessorDisagreement[].winner` is always `"none"`: the field exists so
+that "nobody won" is stated rather than inferred from silence.
+
+### Identity
+
+Two inputs that must never collapse into one id:
+
+- an assessor's **key binding** (`keyId`) is part of the registry digest, so
+  re-binding an assessor changes the registry identity — and therefore the
+  decision id — even when the verdict under evaluation belongs to someone else.
+  The binding decides which pinned key speaks for whom; a digest that ignored it
+  would let two different trust configurations share one id.
+- an **unusable** verdict is bound by the SHA-256 of its raw bytes, not by its
+  path and error class. Two different malformed documents at one path can produce
+  identical diagnostics and identical error names, and without the byte digest
+  they would share a decision id.
+- those bytes are hashed **before** they are decoded. A file with invalid UTF-8 or
+  a leading BOM is refused by the strict decoder, and decoding first would leave
+  no digest at all — the identity would record `null` and two different malformed
+  files would collapse. Reading bytes first means the digest describes what is on
+  disk, and the parser sees the same snapshot: no second read.
+
+Every verdict the evaluation was asked about — including ones that failed to load
+— is bound into `decisionId`: assessor id, key id, verdict and payload digests,
+signature status, authorization, attribution, subject binding, established flag,
+and the key-authorization policy version. Order of `assessorVerdictPaths` does not
+matter; a verdict that fails does not vanish from the identity merely because it
+failed.
+
+### Timestamps
+
+`assertedAt` must be a strict ISO 8601 UTC instant with milliseconds
+(`YYYY-MM-DDTHH:MM:SS.sssZ`). Impossible calendar dates are refused — a lenient
+parser turns `2026-02-30` into March, and a verdict that silently means another
+moment binds nothing reproducible. Future timestamps are **allowed**: there is no
+trusted-time authority here, so refusing them would only punish clock skew. This
+validates form, not trustworthiness of the instant.
+
+### Keys
+
+Both assessor keys (`demo:assessor-a-2026-12`, `demo:assessor-b-2026-12`) are
+pinned in `src/trustRoots.ts` and are **demo keys**: the same static-set
+limitation applies — no rotation, no revocation, no expiry. The assessor registry
+names a `keyId` and **never** a public key: a registry that could supply its own
+trust anchor could certify itself, which is the bypass #45 and #23 both forbid.
+
+Signing is offline (`scripts/sign-verdict.ts`); the gateway only verifies.

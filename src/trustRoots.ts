@@ -27,7 +27,7 @@
 export const KEY_SCOPES = [
   /** May sign target evidence bundles consumed by `evaluate_delegation`. */
   "target-evidence",
-  /** Reserved: assessor verdicts. No key holds it in this build. */
+  /** May sign assessor verdicts consumed by `evaluate_delegation` (Issue #57). */
   "assessor-verdict",
 ] as const;
 
@@ -140,27 +140,72 @@ const DEMO_TARGET_EVIDENCE_KEY: TrustedKey = {
   description: "Demo key for sample bundles. Not a production trust root.",
 };
 
+/**
+ * Two assessor keys (Issue #57).
+ *
+ * Each is scoped to `assessor-verdict` ONLY: a key that may vouch for a claim is
+ * not thereby a key that may attest target evidence. Separate scopes keep the two
+ * statements from being interchangeable, which is the whole reason the two
+ * modules have different purpose strings.
+ *
+ * Two, not one, on purpose: with a single assessor a "verified" flag would be
+ * indistinguishable from a hard-coded pass. Two prove the decision is actually
+ * assessor-dependent.
+ */
+const DEMO_ASSESSOR_A_KEY: TrustedKey = {
+  keyId: "demo:assessor-a-2026-12",
+  publicKeyRaw: "fRxos4l5noZnRXCztuz00f6_1OnrJ3EAPMOzkrgjEIA",
+  scopes: ["assessor-verdict"],
+  environment: "demo",
+  description: "Assessor A. Signs demo verdicts; not a production trust root.",
+};
+
+const DEMO_ASSESSOR_B_KEY: TrustedKey = {
+  keyId: "demo:assessor-b-2026-12",
+  publicKeyRaw: "1EN-On5I7RmGvHLqWm5_M37oLol0orsK4QICFmhe8wM",
+  scopes: ["assessor-verdict"],
+  environment: "demo",
+  description: "Assessor B. Signs demo verdicts; not a production trust root.",
+};
+
 /** The pinned key set for this build. Order is irrelevant; keyId is unique. */
-export const TRUSTED_KEYS: readonly TrustedKey[] = Object.freeze([DEMO_TARGET_EVIDENCE_KEY]);
+export const TRUSTED_KEYS: readonly TrustedKey[] = Object.freeze([
+  DEMO_TARGET_EVIDENCE_KEY,
+  DEMO_ASSESSOR_A_KEY,
+  DEMO_ASSESSOR_B_KEY,
+]);
 
 /**
  * Bumped whenever `TRUSTED_KEYS` or the authorization rules change.
+ *
+ * v2 (Issue #57): assessor keys added, and attribution — a key must belong to the
+ * assessor that presents the verdict — became part of the authorization decision.
+ * v1 decisions were computed without that check, so their ids must not collide
+ * with v2 ones.
  *
  * Issue #23 requires `decisionId` to bind "the key authorization policy/version
  * used": two decisions made under different trust roots must not share an id,
  * even when the bundle and every check are identical. Rotating a key therefore
  * changes the identity of every decision that touches a signature.
  */
-export const KEY_AUTHORIZATION_POLICY_VERSION = "keyauth:v1";
+export const KEY_AUTHORIZATION_POLICY_VERSION = "keyauth:v2";
 
 /** The protocol identifier that domain-separates this bundle format. */
 export const BUNDLE_PURPOSE = "tagw.evidence-bundle.v1";
 
 export type KeyLookup = { readonly kind: "found"; readonly key: TrustedKey } | { readonly kind: "unknown" };
 
-/** Finds a key by id. Exact match only — no prefix or fuzzy matching. */
-export function findTrustedKey(keyId: string): KeyLookup {
-  const key = TRUSTED_KEYS.find((candidate) => candidate.keyId === keyId);
+/**
+ * Finds a key by id. Exact match only — no prefix or fuzzy matching.
+ *
+ * @param keyId the identifier to resolve.
+ * @param keys the set to search. Defaults to the pinned `TRUSTED_KEYS`; a
+ *   parameter exists so a TEST can verify a signature against a key whose private
+ *   half it generated, without inventing a second verification path. Nothing in
+ *   production passes a different set, and the pinned set is what bounds trust.
+ */
+export function findTrustedKey(keyId: string, keys: readonly TrustedKey[] = TRUSTED_KEYS): KeyLookup {
+  const key = keys.find((candidate) => candidate.keyId === keyId);
   return key === undefined ? { kind: "unknown" } : { kind: "found", key };
 }
 
@@ -198,8 +243,9 @@ export function authorizeKey(
   keyId: string,
   scope: KeyScope,
   environment: DeploymentEnvironment = deploymentEnvironment(),
+  keys: readonly TrustedKey[] = TRUSTED_KEYS,
 ): KeyAuthorization {
-  const lookup = findTrustedKey(keyId);
+  const lookup = findTrustedKey(keyId, keys);
   if (lookup.kind === "unknown") {
     return {
       kind: "unknown-key",

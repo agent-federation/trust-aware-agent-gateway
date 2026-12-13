@@ -50,12 +50,15 @@ there is exactly one registered assessor, it is the demo anchor, and its
 evidence is unsigned (`attestation: "none"`). The registry makes the assumption
 visible and auditable; it does not make it true.
 
-Still open here: a **second** assessor with real (even if only locally signed)
-evidence, so a decision visibly depends on *which* assessor vouched rather than
-on one fixed anchor. The evidence side now exists — #23 landed detached Ed25519
-signatures with a pinned trust root — so this is unblocked; what remains is
-wiring a signed assessor verdict through the same verification the target
-evidence already uses.
+**Implemented (Issue #57):** a second assessor with its own pinned key signs
+verdicts about a target's claims, and a decision reports *which* assessor vouched
+and for what. Signature, key scope and subject binding are separate outcomes; a
+verification failure is a limitation, never a finding about the target. Two
+assessors that disagree are both reported and the gateway resolves neither — see
+`docs/SIGNED-EVIDENCE.md`.
+
+What this still is **not**: a trust *system*. There are two pinned demo keys, no
+rotation or revocation, and no policy that makes one assessor outrank another.
 
 ### 6b. Runtime task/target registries — **Phase 1 and 2 implemented (Issues #45, #23)**
 The built-in registry is code and the runtime registry is file-loaded through a

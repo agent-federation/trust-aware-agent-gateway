@@ -74,7 +74,13 @@ describe("assessor registry: the checked-in file", () => {
     const registry = loadAssessorRegistry(REPO_ROOT);
     expect(registry.version).toBe(ASSESSOR_REGISTRY_VERSION);
     expect(registry.source).toBe("fixtures/assessors.json");
-    expect(trustedAssessorIds(registry)).toEqual(["domain:demo.assessor"]);
+    // Issue #57 added a second, signed assessor: a decision must be able to show
+    // WHICH assessor vouched, which one anchor cannot demonstrate.
+    expect(trustedAssessorIds(registry)).toEqual([
+      "domain:demo.assessor",
+      "domain:assessor.a",
+      "domain:assessor.b",
+    ]);
   });
 
   test("every entry documents its trust basis and admits whether it signs anything", () => {
@@ -156,7 +162,7 @@ describe("assessor registry: validation", () => {
   test("a signed attestation without a key is refused", () => {
     expect(() =>
       parseAssessorRegistry(registryWith([entry({ attestation: "detached-signature", publicKey: null })])),
-    ).toThrow(/names no publicKey/);
+    ).toThrow(/neither a keyId into the trust root nor a publicKey/);
   });
 
   test("a non-object document is refused", () => {
@@ -233,7 +239,11 @@ describe("assessor registry: evaluation follows it (end-to-end)", () => {
     async () => {
       const accepted = await evaluateDelegation(request(), config());
       expect(accepted.decision).toBe("accepted");
-      expect(accepted.reproducibility.trustedAssessors).toEqual(["domain:demo.assessor"]);
+      expect(accepted.reproducibility.trustedAssessors).toEqual([
+        "domain:demo.assessor",
+        "domain:assessor.a",
+        "domain:assessor.b",
+      ]);
       expect(accepted.reproducibility.assessorRegistry).toBe("fixtures/assessors.json");
       const provenance = accepted.checks.find((check) => check.check === "provenance");
       expect(provenance?.status).toBe("ok");
@@ -505,6 +515,7 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
       targetRegistry: "sha256:tttt",
       // Issue #23: no signed evidence in this fixture — `null` is a value.
       signedEvidence: null,
+      assessorVerdicts: null,
     };
     const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
     const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });
@@ -538,7 +549,7 @@ describe("assessor registry: schema precision (audit notes)", () => {
     // detached-signature: a key is mandatory.
     expect(() =>
       parseAssessorRegistry(registryWith([entry({ attestation: "detached-signature", publicKey: null })])),
-    ).toThrow(/names no publicKey/);
+    ).toThrow(/neither a keyId into the trust root nor a publicKey/);
     // credential: the key may live in the credential, so null is allowed.
     expect(() =>
       parseAssessorRegistry(registryWith([entry({ attestation: "credential", publicKey: null })])),

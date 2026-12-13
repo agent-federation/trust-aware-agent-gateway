@@ -41,6 +41,14 @@ export interface AssessorEntry {
    * assessor must name a key, which is what `attestation` records.
    */
   readonly publicKey: string | null;
+  /**
+   * The trust-root key that signs this assessor's verdicts (Issue #57).
+   *
+   * A REFERENCE into the pinned set in `src/trustRoots.ts`, never the key itself:
+   * a registry that could supply its own public key could certify itself — the
+   * bypass #45 and #23 both forbid. `null` for an unsigned assessor.
+   */
+  readonly keyId: string | null;
   readonly attestation: "none" | "detached-signature" | "credential";
   readonly notes?: string;
 }
@@ -168,8 +176,16 @@ export function validateAssessorEntry(value: unknown, at: string): string[] {
   if (entry.publicKey !== null && typeof entry.publicKey !== "string") {
     problems.push(`${at}.publicKey must be a string or null`);
   }
-  if (entry.attestation === "detached-signature" && !hasKey) {
-    problems.push(`${at} claims detached-signature attestation but names no publicKey`);
+  if (entry.attestation === "detached-signature" && !hasKey && !isNonEmptyString(entry.keyId)) {
+    problems.push(
+      `${at} claims detached-signature attestation but names neither a keyId into the trust root nor a publicKey`,
+    );
+  }
+  if (entry.keyId !== undefined && entry.keyId !== null && !isNonEmptyString(entry.keyId)) {
+    problems.push(`${at}.keyId must be a non-empty string or null`);
+  }
+  if (entry.attestation === "none" && isNonEmptyString(entry.keyId)) {
+    problems.push(`${at} is attested "none" but names a keyId; an unsigned assessor has no key`);
   }
   if (entry.attestation === "none" && entry.publicKey !== null) {
     problems.push(
@@ -180,7 +196,16 @@ export function validateAssessorEntry(value: unknown, at: string): string[] {
   // Unknown fields are refused: a misspelt `trustBasis` must not silently become
   // a missing trust basis, and a future schema addition must be a deliberate
   // change to this list rather than something older code quietly ignores.
-  const KNOWN_FIELDS = new Set(["id", "kind", "trustBasis", "addedBy", "publicKey", "attestation", "notes"]);
+  const KNOWN_FIELDS = new Set([
+    "id",
+    "kind",
+    "trustBasis",
+    "addedBy",
+    "publicKey",
+    "keyId",
+    "attestation",
+    "notes",
+  ]);
   for (const key of Object.keys(entry)) {
     if (!KNOWN_FIELDS.has(key)) {
       problems.push(`${at} has unknown field "${key}"`);
@@ -273,6 +298,11 @@ export function parseAssessorRegistry(
  * field of any entry changes it — including a `trustBasis` rewrite or a new
  * `publicKey` that leaves the id list identical.
  *
+ * `keyId` is part of it (audit P2-1 on #57): it decides which PINNED key speaks
+ * for an assessor. Re-binding assessor B to a different key changes what every
+ * future verdict from B can establish, so it must change the registry's identity
+ * even when the verdict being evaluated belongs to assessor A.
+ *
  * The version is part of the hash on purpose (audit P3 on #40). Entries that
  * are byte-identical mean different things under different schema versions — a
  * v2 could add a defaulted field, narrow `attestation`, or relax the key rule —
@@ -288,6 +318,9 @@ export function assessorRegistryIdentity(version: string, assessors: readonly As
     trustBasis: assessor.trustBasis,
     addedBy: assessor.addedBy,
     publicKey: assessor.publicKey,
+    // The binding that makes attribution possible: without it the identity would
+    // stay the same while the mapping from assessor to trusted key changed.
+    keyId: assessor.keyId,
     attestation: assessor.attestation,
     ...(assessor.notes === undefined ? {} : { notes: assessor.notes }),
   }));

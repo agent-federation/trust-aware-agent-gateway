@@ -187,6 +187,85 @@ async function main(): Promise<void> {
       revoked.policyProfile === 'demo.strict.local_acceptance';
   }
 
+  // Issue #57: signed assessor verdicts. Two assessors with their OWN pinned
+  // keys sign opposing outcomes for the same claim about the same target. The
+  // gateway verifies both and reports the disagreement without picking a winner.
+  const verdictConfig = {
+    now: DEMO_NOW,
+    auditLedgerPath: auditPath,
+    ...(process.env.GATEWAY_CB_ROOT === undefined ? {} : { cbRepoRoot: process.env.GATEWAY_CB_ROOT }),
+    ...(typeof uiaRoot === 'string' ? { uiaRoot } : {}),
+  };
+  const verdictRequest = {
+    taskRef: 'task:demo.analysis',
+    targetRef: 'target:demo.analysis-agent',
+    invocations: VALID_INVOCATIONS,
+    policyProfile: 'demo.strict',
+  };
+
+  console.log('Scenario 6: two assessors sign supporting verdicts (expected: both established)');
+  const twoSupporting = await evaluateDelegation(verdictRequest, {
+    ...verdictConfig,
+    assessorVerdictPaths: [
+      'fixtures/verdicts/assessor-a-identity-binding.json',
+      'fixtures/verdicts/assessor-a-provenance-lineage.json',
+      'fixtures/verdicts/assessor-b-provenance-lineage.json',
+    ],
+  });
+  for (const verdict of twoSupporting.assessorVerdicts ?? []) {
+    console.log(
+      `  ${verdict.assessorId} / ${verdict.claim} = ${verdict.claimOutcome}: ` +
+        `signature ${verdict.signatureStatus}, key ${verdict.authorization}, subject ${verdict.subjectBinding}, established ${String(verdict.established)}`,
+    );
+  }
+  console.log(`  disagreements: ${String((twoSupporting.assessorDisagreement ?? []).length)}\n`);
+
+  console.log(
+    'Scenario 7: the two assessors CONTRADICT each other on identity-binding (expected: established disagreement, no winner)',
+  );
+  const disagreeing = await evaluateDelegation(verdictRequest, {
+    ...verdictConfig,
+    assessorVerdictPaths: [
+      'fixtures/verdicts/assessor-a-identity-binding.json',
+      'fixtures/verdicts/assessor-b-identity-binding.json',
+    ],
+  });
+  for (const verdict of disagreeing.assessorVerdicts ?? []) {
+    console.log(
+      `  ${verdict.assessorId} / ${verdict.claim} = ${verdict.claimOutcome}: ` +
+        `signature ${verdict.signatureStatus}, key ${verdict.authorization}, subject ${verdict.subjectBinding}, established ${String(verdict.established)}`,
+    );
+  }
+  for (const disagreement of disagreeing.assessorDisagreement ?? []) {
+    console.log(
+      `  disagreement on ${disagreement.claim}: ${disagreement.state}; ` +
+        `supports [${disagreement.supporters.join(', ')}] vs contradicts [${disagreement.contradictors.join(', ')}]; ` +
+        `winner ${disagreement.winner}`,
+    );
+  }
+  const disagreementStatement =
+    (disagreeing.limitations.find((line) => line.includes('does not decide which assessor is authoritative')) ??
+      '');
+  console.log(`  ${disagreementStatement}\n`);
+
+  // Asserted, not just printed: a scenario that only logs cannot fail.
+  const scenario67ok =
+    (twoSupporting.assessorVerdicts ?? []).length === 3 &&
+    (twoSupporting.assessorVerdicts ?? []).every((verdict) => verdict.established === true) &&
+    (twoSupporting.assessorDisagreement ?? []).length === 0 &&
+    (disagreeing.assessorVerdicts ?? []).length === 2 &&
+    (disagreeing.assessorVerdicts ?? []).every(
+      (verdict) => verdict.established === true && verdict.signatureStatus === 'valid',
+    ) &&
+    disagreeing.assessorDisagreement?.length === 1 &&
+    disagreeing.assessorDisagreement[0]?.state === 'established' &&
+    disagreeing.assessorDisagreement[0]?.winner === 'none' &&
+    disagreementStatement.length > 0 &&
+    // The verdicts are supplementary: adding them must not change the decision
+    // the same request produced in scenario 1.
+    disagreeing.decision === accepted.decision &&
+    twoSupporting.decision === accepted.decision;
+
   const decisions = [accepted.decision, rejected.decision, needsReview.decision];
   const records = new FileAuditLedger(auditPath).list();
   const chainVerdict = verifyChain(records);
@@ -200,9 +279,14 @@ async function main(): Promise<void> {
   const ok =
     decisionsMatch &&
     chainVerdict.valid &&
-    records.length === decisions.length + profileOutcomes.length &&
-    scenarios4and5ok;
-  console.log(ok ? 'DEMO PASS: all five scenarios demonstrated.' : 'DEMO FAIL: unexpected decisions.');
+    records.length === decisions.length + profileOutcomes.length + 2 &&
+    scenarios4and5ok &&
+    scenario67ok;
+  console.log(
+    ok
+      ? 'DEMO PASS: all seven scenarios demonstrated (five decisions + two assessor-verdict scenarios).'
+      : 'DEMO FAIL: unexpected decisions or verdict outcomes.',
+  );
   if (!ok) {
     process.exitCode = 1;
   }

@@ -358,8 +358,15 @@ describe("decision response invariants", () => {
     );
     // Issue #22: the anchor comes from the registry, and the decision records
     // which registry revision allowed which assessors to vouch.
-    expect(result.reproducibility.trustedAssessors).toEqual(["domain:demo.assessor"]);
-    expect(result.reproducibility.trustedAssessor).toBe("domain:demo.assessor");
+    // Issue #57: the checked-in registry now carries a second, signed assessor.
+    expect(result.reproducibility.trustedAssessors).toEqual([
+      "domain:demo.assessor",
+      "domain:assessor.a",
+      "domain:assessor.b",
+    ]);
+    expect(result.reproducibility.trustedAssessor).toBe(
+      "domain:demo.assessor, domain:assessor.a, domain:assessor.b",
+    );
     expect(result.reproducibility.assessorRegistry).toBe("fixtures/assessors.json");
     expect(result.reproducibility.gatewayDomain).toBe("domain:demo.gateway");
     expect(result.reproducibility.note).toContain("assessor registry");

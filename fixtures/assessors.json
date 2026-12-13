@@ -1,5 +1,5 @@
 {
-  "$comment": "Local assessor registry (Issue #22). Who may vouch for a target's claims. Checked in, reviewed like code: an assessor is added by a commit, with its trust basis spelled out. The gateway consumes only `id`; every other field is documentation for the human reading this file, plus the guard fields the loader validates. Never an assessor: the gateway's own domain and any target domain (self-attestation is refused).",
+  "$comment": "Local assessor registry (Issues #22, #57). Who may vouch for a target's claims. Checked in, reviewed like code: an assessor is added by a commit, with its trust basis spelled out. The gateway consumes `id` and, for a signed assessor, `keyId` — a REFERENCE into the pinned trust root in src/trustRoots.ts, never the key itself: a registry that could supply its own public key could certify itself. `trustBasis`/`notes` are documentation, and the loader validates every guard field. Never an assessor: the gateway's own domain and any target domain (self-attestation is refused).",
   "registryVersion": "assessors:local:v1",
   "assessors": [
     {
@@ -8,8 +8,29 @@
       "trustBasis": "Local demo anchor fixed in the checked-in fixtures. Trusting it is a demo assumption, not a protocol or global trust decision, and it says nothing about any assessor's real-world standing.",
       "addedBy": "Issue #5 (Slice 1) — the single anchor the demo has always used; registered here as data (Issue #22).",
       "publicKey": null,
+      "keyId": null,
       "attestation": "none",
-      "notes": "Signs nothing: the fixture assessments are unsigned JSON. A real assessor entry needs a publicKey and a verification path (see Issue #23, signed evidence bundles)."
+      "notes": "Signs nothing: the fixture assessments are unsigned JSON. Kept as the unsigned anchor so the demo still shows what an unverified assessor looks like next to a verified one."
+    },
+    {
+      "id": "domain:assessor.a",
+      "kind": "third-party",
+      "trustBasis": "Second demo assessor (Issue #57), added so a decision can visibly depend on WHICH assessor vouched. Its verdicts carry a detached Ed25519 signature verified against the pinned key `demo:assessor-a-2026-12`. Local demo assumption, not standing.",
+      "addedBy": "Issue #57 — signed assessor verdicts.",
+      "publicKey": null,
+      "keyId": "demo:assessor-a-2026-12",
+      "attestation": "detached-signature",
+      "notes": "Verdicts live in fixtures/verdicts/; the private key is not in the repository."
+    },
+    {
+      "id": "domain:assessor.b",
+      "kind": "third-party",
+      "trustBasis": "Second independent demo assessor (Issue #57 audit). Registered with its own pinned key `demo:assessor-b-2026-12` so a disagreement can be shown between two assessors whose signatures verify independently. Local demo assumption, not standing.",
+      "addedBy": "Issue #57 audit — two genuinely independent assessors.",
+      "publicKey": null,
+      "keyId": "demo:assessor-b-2026-12",
+      "attestation": "detached-signature",
+      "notes": "Verdicts live in fixtures/verdicts/; the private key is not in the repository."
     }
   ]
 }
