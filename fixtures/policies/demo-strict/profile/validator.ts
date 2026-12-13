@@ -16,8 +16,8 @@
 export const validate = async (_model, ctx) => {
   const view = ctx.view;
   const findings = [];
-  const policy = view.policies?.[0];
-  if (policy === undefined) {
+  const policies = view.policies ?? [];
+  if (policies.length === 0) {
     return [
       {
         code: "demo.strict-policy.missing",
@@ -27,6 +27,36 @@ export const validate = async (_model, ctx) => {
       },
     ];
   }
+
+  // AUDIT FIX: every declared profile is checked, not just the first. The
+  // document declares one entry per registered profile, so checking [0] left
+  // every subsequent profile unvalidated while the build still passed.
+  const ids = policies.map((entry) => entry.profile);
+  const duplicated = ids.filter((id) => id !== null && ids.indexOf(id) !== ids.lastIndexOf(id));
+  if (duplicated.length > 0) {
+    findings.push({
+      code: "demo.strict-policy.duplicate-profile",
+      entityId: "demo.strict",
+      location: { file: "policy.yml", pointer: "/policies" },
+      data: { profiles: [...new Set(duplicated)].join(", ") },
+    });
+  }
+
+  for (const policy of policies) {
+    findings.push(...checkPolicy(policy));
+  }
+  return findings;
+};
+
+/**
+ * Internal coherence of ONE declared profile.
+ *
+ * Separate from `validate` so every entry is checked: an earlier version ran
+ * these rules against `view.policies[0]` only, and a second profile could carry
+ * any inconsistency and still build.
+ */
+function checkPolicy(policy) {
+  const findings = [];
 
   // Rule 1: dominance must be total over the declared vocabulary. A policy that
   // does not say what to do with a status it names is not a policy: evidence
@@ -95,11 +125,11 @@ export const validate = async (_model, ctx) => {
   if (ceiling.may_raise !== false || ceiling.may_reject !== false) {
     findings.push({
       code: "demo.strict-policy.ceiling-escalates",
-      entityId: "demo.strict",
+      entityId: String(policy.profile ?? "demo.strict"),
       location: { file: "policy.yml", pointer: "/ceiling" },
       data: { may_raise: String(ceiling.may_raise), may_reject: String(ceiling.may_reject) },
     });
   }
 
   return findings;
-};
+}

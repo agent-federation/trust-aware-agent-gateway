@@ -1407,6 +1407,10 @@ export async function evaluateDelegation(
       satisfied: "ok",
     },
     optionalEvidence: ["discovery_observation"],
+    // What the enforcement permits. The ceiling exists and the pipeline uses it
+    // (`VerdictCeiling`), and the type narrows it to `needs_review`: it can lower
+    // a verdict, never raise one, never reject.
+    ceiling: { allowed: true, mayRaise: false, mayReject: false },
   });
   const policyContractCeiling: VerdictCeiling | undefined =
     policyContractOutcome.kind === "verified"

@@ -90,12 +90,41 @@ text" is a different state of knowledge than "disagreed with it".
 - **Not auto-fix, not a policy editor, not a new tool.** It rides on
   `evaluate_delegation`.
 
+## Strictness (audit round 1 on PR #61)
+
+The first version of this check could be satisfied by a document that did not
+describe the enforced policy. Four ways, all reproduced before fixing:
+
+| Hole | Why it passed |
+|---|---|
+| **string-joined set comparison** | `sorted(a).join(",") !== sorted(b).join(",")` loses element boundaries, so one rule named `contract,identity,provenance` compared equal to three real rules |
+| **`ceiling.allowed` read but not compared** | the field was parsed and digested, but a declaration saying `allowed: false` verified against a gateway that applies ceilings |
+| **duplicate profile IDs allowed** | `find(...)` took the first match, so a second declaration of the same profile was never examined — by the parser or by the CB validator, which only looked at `policies[0]` |
+| **parser was not fail-closed** | unknown and repeated keys were collected into `scalars` and ignored, so a misspelt field still produced `verified` |
+
+What the code does now:
+
+- sets are compared element by element (`sameSet`), and identifiers are checked
+  against `^[A-Za-z0-9_.:-]+$` so a separator cannot appear inside one;
+- `EnforcedPolicy` carries `ceiling`, and all three ceiling fields are compared;
+- a profile ID declared twice is an error, in the gateway **and** in the CB
+  validator (which now checks every profile, not just the first);
+- the parser rejects unknown keys, repeated keys and non-identifier values, and
+  reports them all at once. A rejected document is `unreadable` — an outcome that
+  caps the verdict — never a crash and never a silent default.
+
+The two validators still do different jobs, and the strictness above is applied
+on both sides where each can see the problem: CB catches internal incoherence in
+every profile; the gateway catches disagreement with the code.
+
 ## Known limitations
 
 - The policy document parser is deliberately small and hand-rolled for a
-  fixed-shape file: the CB build does the real validation, this reads the fields
-  the cross-check needs, and anything it does not understand is an error rather
-  than a default.
+  fixed-shape file. It is strict about what it accepts (see above), but it is not
+  a general YAML parser: it understands exactly the constructs this document uses
+  and refuses the rest rather than guessing. Two representations of "a valid
+  document" (this parser and the CB schema) still exist; the schema is the
+  authority, and a schema change has to be mirrored here.
 - The cross-check compares the declaration to code constants; it cannot detect a
   change in the *behaviour* of `evaluatePolicy` that leaves every constant
   identical. Catching that needs the decision function's own tests, which exist.

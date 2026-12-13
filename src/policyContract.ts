@@ -55,6 +55,20 @@ export interface EnforcedPolicy {
     readonly satisfied: string;
   };
   readonly optionalEvidence: readonly string[];
+  /**
+   * Whether the enforced policy permits a verdict ceiling at all.
+   *
+   * `src/policy.ts` applies a ceiling whenever one is passed (`VerdictCeiling`
+   * exists and the pipeline uses it), and it never raises a verdict or rejects.
+   * A declaration saying `allowed: false` describes a policy the gateway does
+   * not implement, so it must be a mismatch — reading the field without
+   * comparing it was an audit finding.
+   */
+  readonly ceiling: {
+    readonly allowed: boolean;
+    readonly mayRaise: boolean;
+    readonly mayReject: boolean;
+  };
 }
 
 export type PolicyContractOutcome =
@@ -120,6 +134,17 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
     }
     return null;
   };
+  // A profile ID must identify ONE declaration. Two entries under one id means
+  // the document answers "what is this policy?" twice, and any reader that picks
+  // one of them is guessing.
+  const declaredIds = entryStarts.map((lineIndex) => profileOf(lineIndex));
+  const duplicated = declaredIds.filter((id, index) => id !== null && declaredIds.indexOf(id) !== index);
+  if (duplicated.length > 0) {
+    throw new Error(
+      `the policy document declares the same profile more than once: ${[...new Set(duplicated)].join(", ")}`,
+    );
+  }
+
   const chosen =
     profile === undefined
       ? entryStarts[0]
@@ -137,6 +162,15 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
 
   const entryIndent = firstEntryLine.length - firstEntryLine.trimStart().length;
   const fieldIndent = entryIndent + 2;
+
+  // Strictness bookkeeping (audit: the parser claimed fail-closed behaviour it
+  // did not implement). Unknown keys, repeated keys and unexpected nesting are
+  // COLLECTED and rejected together, so a typo cannot be silently dropped.
+  const KNOWN_SCALARS = new Set(["profile", "revision"]);
+  const KNOWN_LISTS = new Set(["required_rules", "status_vocabulary", "optional_evidence"]);
+  const KNOWN_BLOCKS = new Set(["dominance", "ceiling"]);
+  const seenKeys = new Set<string>();
+  const structuralProblems: string[] = [];
 
   const scalars = new Map<string, string>();
   const lists = new Map<string, string[]>();
@@ -211,6 +245,17 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
     }
     const [, key = "", rawValue = ""] = match;
     const value = rawValue.trim();
+    if (seenKeys.has(key)) {
+      structuralProblems.push(
+        `"${key}" is declared more than once; a repeated key makes the document ambiguous`,
+      );
+    }
+    seenKeys.add(key);
+    if (!KNOWN_SCALARS.has(key) && !KNOWN_LISTS.has(key) && !KNOWN_BLOCKS.has(key)) {
+      structuralProblems.push(
+        `unknown field "${key}" (a misspelt or invented field would otherwise be ignored)`,
+      );
+    }
     if (value === "") {
       // A block: it is either a list or a nested object.
       if (key === "dominance") {
@@ -248,6 +293,19 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
   if (ceilingAllowed === null) problems.push('missing "ceiling.allowed"');
   if (ceilingMayRaise === null) problems.push('missing "ceiling.may_raise"');
   if (ceilingMayReject === null) problems.push('missing "ceiling.may_reject"');
+
+  problems.push(...structuralProblems);
+
+  // A value carrying a comma (or other separator) is what makes an array
+  // comparison collapsible; refusing it here is the second fence.
+  if (lists.get("required_rules") !== undefined)
+    assertPlainIdentifiers(lists.get("required_rules") ?? [], "required_rules");
+  if (lists.get("status_vocabulary") !== undefined) {
+    assertPlainIdentifiers(lists.get("status_vocabulary") ?? [], "status_vocabulary");
+  }
+  if (lists.get("optional_evidence") !== undefined) {
+    assertPlainIdentifiers(lists.get("optional_evidence") ?? [], "optional_evidence");
+  }
 
   if (problems.length > 0) {
     throw new Error(`policy document is not understandable: ${problems.join("; ")}`);
@@ -297,7 +355,39 @@ export function declaredPolicyDigest(declared: DeclaredPolicy): string {
     .digest("hex")}`;
 }
 
-const sorted = (values: readonly string[]): string[] => [...values].sort();
+/**
+ * Compares two string SETS element by element.
+ *
+ * Deliberately not `sorted(a).join(",") !== sorted(b).join(",")`: a joined string
+ * loses element boundaries, so `["a,b"]` and `["a", "b"]` compare equal. The
+ * schema allows any non-empty string in these lists, so that is reachable — an
+ * audit reproduced it: one rule named `contract,identity,provenance` was accepted
+ * as describing three real rules.
+ */
+function sameSet(left: readonly string[], right: readonly string[]): boolean {
+  const a = [...new Set(left)].sort();
+  const b = [...new Set(right)].sort();
+  if (a.length !== b.length) return false;
+  return a.every((value, index) => value === b[index]);
+}
+
+/** Renders a set for a diagnostic; brackets keep the boundaries visible. */
+const showSet = (values: readonly string[]): string => `[${[...values].sort().join(", ")}]`;
+
+/**
+ * Rejects a value that cannot be part of a declared identifier.
+ *
+ * A comma inside a rule name is the audit's collision vector; whitespace and
+ * brackets are the same class of problem (an identifier that reads as two).
+ */
+function assertPlainIdentifiers(values: readonly string[], field: string): void {
+  const bad = values.filter((value) => !/^[A-Za-z0-9_.:-]+$/.test(value));
+  if (bad.length > 0) {
+    throw new Error(
+      `${field} contains values that are not plain identifiers: ${bad.map((v) => JSON.stringify(v)).join(", ")}`,
+    );
+  }
+}
 
 /** Compares a declaration against the enforcement, field by field. */
 export function compareDeclaredToEnforced(declared: DeclaredPolicy, enforced: EnforcedPolicy): string[] {
@@ -308,18 +398,14 @@ export function compareDeclaredToEnforced(declared: DeclaredPolicy, enforced: En
   if (declared.revision !== enforced.revision) {
     differences.push(`revision: declared "${declared.revision}", enforced "${enforced.revision}"`);
   }
-  const declaredRules = sorted(declared.requiredRules);
-  const enforcedRules = sorted(enforced.requiredRules);
-  if (declaredRules.join(",") !== enforcedRules.join(",")) {
+  if (!sameSet(declared.requiredRules, enforced.requiredRules)) {
     differences.push(
-      `required_rules: declared [${declaredRules.join(", ")}], enforced [${enforcedRules.join(", ")}]`,
+      `required_rules: declared ${showSet(declared.requiredRules)}, enforced ${showSet(enforced.requiredRules)}`,
     );
   }
-  const declaredStatuses = sorted(declared.statusVocabulary);
-  const enforcedStatuses = sorted(enforced.statusVocabulary);
-  if (declaredStatuses.join(",") !== enforcedStatuses.join(",")) {
+  if (!sameSet(declared.statusVocabulary, enforced.statusVocabulary)) {
     differences.push(
-      `status_vocabulary: declared [${declaredStatuses.join(", ")}], enforced [${enforcedStatuses.join(", ")}]`,
+      `status_vocabulary: declared ${showSet(declared.statusVocabulary)}, enforced ${showSet(enforced.statusVocabulary)}`,
     );
   }
   if (declared.dominance.violated !== enforced.dominance.violated) {
@@ -332,24 +418,28 @@ export function compareDeclaredToEnforced(declared: DeclaredPolicy, enforced: En
       `dominance.satisfied: declared "${declared.dominance.satisfied}", enforced "${enforced.dominance.satisfied}"`,
     );
   }
-  const declaredUnestablishable = sorted(declared.dominance.unestablishable);
-  const enforcedUnestablishable = sorted(enforced.dominance.unestablishable);
-  if (declaredUnestablishable.join(",") !== enforcedUnestablishable.join(",")) {
+  if (!sameSet(declared.dominance.unestablishable, enforced.dominance.unestablishable)) {
     differences.push(
-      `dominance.unestablishable: declared [${declaredUnestablishable.join(", ")}], enforced [${enforcedUnestablishable.join(", ")}]`,
+      `dominance.unestablishable: declared ${showSet(declared.dominance.unestablishable)}, enforced ${showSet(enforced.dominance.unestablishable)}`,
     );
   }
-  const declaredOptional = sorted(declared.optionalEvidence);
-  const enforcedOptional = sorted(enforced.optionalEvidence);
-  if (declaredOptional.join(",") !== enforcedOptional.join(",")) {
+  if (!sameSet(declared.optionalEvidence, enforced.optionalEvidence)) {
     differences.push(
-      `optional_evidence: declared [${declaredOptional.join(", ")}], enforced [${enforcedOptional.join(", ")}]`,
+      `optional_evidence: declared ${showSet(declared.optionalEvidence)}, enforced ${showSet(enforced.optionalEvidence)}`,
     );
   }
   // A ceiling that could raise a verdict or reject is not a policy the gateway
   // implements at all, whatever the code currently does.
   if (declared.ceiling.mayRaise || declared.ceiling.mayReject) {
     differences.push("ceiling: declared as able to raise a verdict or reject; a ceiling may only lower");
+  }
+  // `allowed` also has to agree with the enforcement, not merely be readable:
+  // a declaration that forbids ceilings while the gateway applies them describes
+  // a different policy.
+  if (declared.ceiling.allowed !== enforced.ceiling.allowed) {
+    differences.push(
+      `ceiling.allowed: declared ${String(declared.ceiling.allowed)}, enforced ${String(enforced.ceiling.allowed)}`,
+    );
   }
   return differences;
 }

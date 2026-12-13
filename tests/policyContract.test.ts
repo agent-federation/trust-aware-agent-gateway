@@ -62,6 +62,7 @@ function enforcedPolicy(overrides: Partial<EnforcedPolicy> = {}): EnforcedPolicy
       satisfied: "ok",
     },
     optionalEvidence: ["discovery_observation"],
+    ceiling: { allowed: true, mayRaise: false, mayReject: false },
     ...overrides,
   };
 }
@@ -383,4 +384,111 @@ describe("#26: the policy digest binds the decision independently of the outcome
       declaredPolicyDigest(parseDeclaredPolicy(text)),
     );
   });
+});
+
+// ---- audit round 1 on #61: the cross-check must not be collapsible ------
+
+describe("#26 audit: declarations that would have passed for the wrong reason", () => {
+  const declared = (overrides: Record<string, unknown> = {}) => ({
+    profile: "demo.strict",
+    revision: POLICY_REVISION,
+    requiredRules: [...REQUIRED_CHECKS],
+    statusVocabulary: [...EVIDENCE_STATUSES],
+    dominance: enforcedPolicy().dominance,
+    optionalEvidence: ["discovery_observation"],
+    ceiling: { allowed: true, mayRaise: false, mayReject: false },
+    ...overrides,
+  });
+
+  test("P1: one rule whose NAME contains commas is not three rules", () => {
+    // The audit's reproduction. With `sorted(a).join(",") !== sorted(b).join(",")`
+    // these compare equal, because joining loses the element boundaries — and the
+    // schema allows any non-empty string in `required_rules`.
+    const outcome = compareDeclaredToEnforced(
+      declared({ requiredRules: ["contract,identity,provenance"] }) as never,
+      enforcedPolicy(),
+    );
+    expect(outcome.length).toBeGreaterThan(0);
+    expect(outcome.join(" ")).toContain("required_rules");
+  });
+
+  test("P1: the same collapse is refused for every compared list", () => {
+    // optional_evidence and dominance.unestablishable go through the same code
+    // path, so all of them must be checked, not just the one the audit named.
+    expect(
+      compareDeclaredToEnforced(
+        declared({ optionalEvidence: ["discovery_observation,other"] }) as never,
+        enforcedPolicy(),
+      ).join(" "),
+    ).toContain("optional_evidence");
+    expect(
+      compareDeclaredToEnforced(
+        declared({
+          dominance: {
+            violated: "failed",
+            unestablishable: ["insufficient,unavailable,error,unknown,not_requested"],
+            satisfied: "ok",
+          },
+        }) as never,
+        enforcedPolicy(),
+      ).join(" "),
+    ).toContain("dominance.unestablishable");
+  });
+
+  test("P2: ceiling.allowed is compared, not merely read", () => {
+    // It was parsed and digested but never compared, so a declaration forbidding
+    // ceilings verified against a gateway that applies one.
+    const outcome = compareDeclaredToEnforced(
+      declared({ ceiling: { allowed: false, mayRaise: false, mayReject: false } }) as never,
+      enforcedPolicy(),
+    );
+    expect(outcome.join(" ")).toContain("ceiling.allowed");
+  });
+
+  test("P3: a duplicated profile ID is refused, not first-wins", () => {
+    const text = declaredText();
+    const firstEntry = text.slice(text.indexOf("  - profile: demo.strict"));
+    expect(() => parseDeclaredPolicy(`${text}\n${firstEntry}`, "demo.strict")).toThrow(/more than once/);
+  });
+
+  test("the parser rejects unknown fields instead of ignoring them", () => {
+    const text = declaredText().replace("    revision: v0.1", "    revision: v0.1\n    unknwon_typo: yes");
+    expect(() => parseDeclaredPolicy(text, "demo.strict")).toThrow(/unknown field/);
+  });
+
+  test("the parser rejects a repeated key", () => {
+    const text = declaredText().replace("    revision: v0.1", "    revision: v0.1\n    revision: v0.2");
+    expect(() => parseDeclaredPolicy(text, "demo.strict")).toThrow(/more than once/);
+  });
+
+  test("the parser rejects an identifier carrying separators", () => {
+    const text = declaredText().replace("      - contract\n", "      - contract,identity\n");
+    expect(() => parseDeclaredPolicy(text, "demo.strict")).toThrow(/not plain identifiers/);
+  });
+
+  test("a declaration that only claims to be unreadable is still reported as such", () => {
+    // The strictness must not turn a bad document into a crash inside the
+    // pipeline: it becomes an `unreadable` outcome, which caps the verdict.
+    const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy(), {
+      read: () => declaredText().replace("    revision: v0.1", "    revision: v0.1\n    typo: x"),
+    });
+    expect(outcome.kind).toBe("unreadable");
+    if (outcome.kind === "unreadable") expect(outcome.reason).toContain("unknown field");
+  });
+
+  integrationTest(
+    "an unknown field in the real document caps the verdict",
+    async () => {
+      const original = declaredText();
+      try {
+        writeFileSync(POLICY_PATH, original.replace("    revision: v0.1", "    revision: v0.1\n    typo: x"));
+        const result = await evaluateDelegation(request(), config());
+        expect(result.policyContract?.status).toBe("unreadable");
+        expect(result.decision).toBe("needs_review");
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
 });
