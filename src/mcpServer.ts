@@ -71,7 +71,25 @@ const DiscoverInputSchema = {
 
 type DiscoverInput = { query: string; limit?: number | undefined };
 
-export function createGatewayServer(): McpServer {
+/**
+ * How live discovery reaches the network.
+ *
+ * Injectable so a test can assert the discovery OUTPUT SHAPE without depending on
+ * a public service being up. This is not a test-only convenience: the shape
+ * assertions are about what `discover_agents` returns, and making them depend on
+ * Wellknown's availability made a network hiccup fail a "network-free core"
+ * suite (issue #50). The live path itself is still exercised in the
+ * workflow_dispatch job, where a network failure is an expected outcome.
+ */
+export type LiveDiscoverySearch = typeof searchLiveCandidates;
+
+export interface GatewayServerOptions {
+  /** Overrides the live search. Defaults to the real bounded HTTP client. */
+  readonly liveSearch?: LiveDiscoverySearch;
+}
+
+export function createGatewayServer(options: GatewayServerOptions = {}): McpServer {
+  const liveSearch = options.liveSearch ?? searchLiveCandidates;
   const server = new McpServer({ name: GATEWAY_NAME, version: GATEWAY_VERSION });
   server.registerTool(
     "evaluate_delegation",
@@ -159,7 +177,7 @@ export function createGatewayServer(): McpServer {
           ],
         };
       }
-      const outcome = await searchLiveCandidates(input.query, {}, input.limit ?? DISCOVERY_LIMIT_MAX);
+      const outcome = await liveSearch(input.query, {}, input.limit ?? DISCOVERY_LIMIT_MAX);
       if (outcome.kind !== "candidates") {
         return {
           content: [
