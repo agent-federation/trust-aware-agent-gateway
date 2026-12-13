@@ -86,6 +86,18 @@ export type LiveDiscoverySearch = typeof searchLiveCandidates;
 export interface GatewayServerOptions {
   /** Overrides the live search. Defaults to the real bounded HTTP client. */
   readonly liveSearch?: LiveDiscoverySearch;
+  /**
+   * Adapter roots, passed through to the orchestrator.
+   *
+   * Load-bearing in the container: `defaultUiaRoot` searches upward from the
+   * repository for a sibling `uia/` checkout, which exists in a dev workspace
+   * but not in the image, where the pinned checkouts live at `/pins`. Without
+   * these the MCP surface evaluated delegations that the HTTP page had already
+   * accepted, and answered `UIA checkout not found` — a fail-closed answer, but
+   * for the wrong reason.
+   */
+  readonly cbRepoRoot?: string;
+  readonly uiaRoot?: string;
 }
 
 export function createGatewayServer(options: GatewayServerOptions = {}): McpServer {
@@ -119,6 +131,8 @@ export function createGatewayServer(options: GatewayServerOptions = {}): McpServ
               : { includeWellknownObservation: input.include_wellknown_observation }),
           },
           {
+            ...(options.cbRepoRoot === undefined ? {} : { cbRepoRoot: options.cbRepoRoot }),
+            ...(options.uiaRoot === undefined ? {} : { uiaRoot: options.uiaRoot }),
             ...(input.explain_conformance === undefined
               ? {}
               : { explainConformance: input.explain_conformance }),

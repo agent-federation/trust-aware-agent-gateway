@@ -1020,7 +1020,13 @@ export function createHandler(
         // Stateless: no session generator, so nothing accumulates per client and
         // a hosting slot cannot be exhausted by opening sessions. Each request
         // gets its own server instance, which is what makes that safe.
-        const mcpServer = createMcpGatewayServer();
+        // The same roots the HTTP evaluation path uses. Without them the MCP
+        // surface would rediscover checkouts by walking the filesystem, which
+        // works in a dev workspace and fails in the image.
+        const mcpServer = createMcpGatewayServer({
+          cbRepoRoot: options.cbRepoRoot,
+          uiaRoot: options.uiaRoot,
+        });
         // `enableJsonResponse`: answer each JSON-RPC request with a plain JSON
         // body instead of an SSE stream. Streaming buys nothing for a stateless
         // server whose tools reply in one shot, and the demo server behind a
