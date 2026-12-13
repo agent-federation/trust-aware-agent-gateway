@@ -27,7 +27,8 @@ import {
   verifyVerdict,
 } from "../src/assessorVerdict.js";
 import { evaluateDelegation } from "../src/orchestrator.js";
-import { TRUSTED_KEYS } from "../src/trustRoots.js";
+import { KEY_AUTHORIZATION_POLICY_VERSION } from "../src/trustRoots.js";
+import { DEMO_TRUST_KEYS } from "./trustFixture.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CB_ROOT = process.env.GATEWAY_CB_ROOT ?? defaultCbRepoRoot(REPO_ROOT);
@@ -170,12 +171,12 @@ function config(extra: Record<string, unknown> = {}) {
 
 describe("#57: assessor keys are pinned and scoped", () => {
   test("assessor keys exist, are scoped to verdicts and nothing else", () => {
-    const assessorA = TRUSTED_KEYS.find((key) => key.keyId === ASSESSOR_A_KEY);
+    const assessorA = DEMO_TRUST_KEYS.find((key) => key.keyId === ASSESSOR_A_KEY);
     expect(assessorA).toBeDefined();
     // Scoped to verdicts ONLY: a key that may vouch for a claim is not thereby a
     // key that may attest target evidence.
     expect(assessorA?.scopes).toEqual(["assessor-verdict"]);
-    const evidenceKey = TRUSTED_KEYS.find((key) => key.keyId === "demo:evidence-key-2026-12");
+    const evidenceKey = DEMO_TRUST_KEYS.find((key) => key.keyId === "demo:evidence-key-2026-12");
     // ...and the evidence key cannot sign verdicts.
     expect(evidenceKey?.scopes).toEqual(["target-evidence"]);
   });
@@ -185,7 +186,7 @@ describe("#57: assessor keys are pinned and scoped", () => {
       ...demoVerdict("assessor-a-identity-binding.json"),
       keyId: "demo:evidence-key-2026-12",
     };
-    const result = verifyVerdict(verdict, subject, "demo", checkedInRegistrations);
+    const result = verifyVerdict(verdict, subject, "demo", checkedInRegistrations, DEMO_TRUST_KEYS);
     // The signature cannot even be checked against a key scoped elsewhere, and
     // the authorization verdict is separate and explicit.
     expect(result.authorization.kind).toBe("not-authorized");
@@ -198,7 +199,13 @@ describe("#57: assessor keys are pinned and scoped", () => {
 describe("#57: three separate facts decide a verdict", () => {
   test("the repository's verdicts verify against the pinned key", () => {
     for (const name of ["assessor-a-identity-binding.json", "assessor-a-provenance-lineage.json"]) {
-      const result = verifyVerdict(demoVerdict(name), subject, "demo", checkedInRegistrations);
+      const result = verifyVerdict(
+        demoVerdict(name),
+        subject,
+        "demo",
+        checkedInRegistrations,
+        DEMO_TRUST_KEYS,
+      );
       expect(result.signature.status, name).toBe("valid");
       expect(result.authorization.kind, name).toBe("authorized");
       expect(result.subjectBinding, name).toBe("matched");
@@ -209,7 +216,7 @@ describe("#57: three separate facts decide a verdict", () => {
   test("a tampered payload breaks the signature but leaves the key authorized", () => {
     const verdict = demoVerdict("assessor-a-identity-binding.json");
     const tampered = { ...verdict, payload: { ...verdict.payload, claimOutcome: "contradicts" as const } };
-    const result = verifyVerdict(tampered, subject, "demo");
+    const result = verifyVerdict(tampered, subject, "demo", undefined, DEMO_TRUST_KEYS);
     expect(result.signature.status).toBe("invalid");
     expect(result.authorization.kind).toBe("authorized");
     expect(result.established).toBe(false);
@@ -221,6 +228,8 @@ describe("#57: three separate facts decide a verdict", () => {
       { ...verdict, signature: Buffer.alloc(64, 7).toString("base64url") },
       subject,
       "demo",
+      undefined,
+      DEMO_TRUST_KEYS,
     );
     expect(result.signature.status).toBe("invalid");
     expect(result.established).toBe(false);
@@ -228,7 +237,7 @@ describe("#57: three separate facts decide a verdict", () => {
 
   test("an unknown keyId cannot have its signature checked, and is unknown", () => {
     const verdict = { ...demoVerdict("assessor-a-identity-binding.json"), keyId: "assessor:not-pinned" };
-    const result = verifyVerdict(verdict, subject, "demo");
+    const result = verifyVerdict(verdict, subject, "demo", undefined, DEMO_TRUST_KEYS);
     expect(result.authorization.kind).toBe("unknown-key");
     expect(result.signature.status).toBe("invalid");
     expect(result.established).toBe(false);
@@ -240,7 +249,7 @@ describe("#57: three separate facts decide a verdict", () => {
     // it is the wrong document.
     const verdict = demoVerdict("assessor-a-identity-binding.json");
     const otherSubject: VerdictSubject = { ...subject, targetRef: "target:demo.mismatched-agent" };
-    const result = verifyVerdict(verdict, otherSubject, "demo");
+    const result = verifyVerdict(verdict, otherSubject, "demo", undefined, DEMO_TRUST_KEYS);
     expect(result.signature.status).toBe("valid");
     expect(result.authorization.kind).toBe("authorized");
     expect(result.subjectBinding).toBe("mismatched");
@@ -277,7 +286,13 @@ describe("#57: three separate facts decide a verdict", () => {
   });
 
   test("a demo key in production does not establish a verdict", () => {
-    const result = verifyVerdict(demoVerdict("assessor-a-identity-binding.json"), subject, "production");
+    const result = verifyVerdict(
+      demoVerdict("assessor-a-identity-binding.json"),
+      subject,
+      "production",
+      undefined,
+      DEMO_TRUST_KEYS,
+    );
     expect(result.signature.status).toBe("valid");
     expect(result.authorization.kind).toBe("not-authorized");
     expect(result.established).toBe(false);
@@ -285,7 +300,7 @@ describe("#57: three separate facts decide a verdict", () => {
 
   test("a throwaway key signs, but does not verify against the pin", () => {
     const bundle = signVerdict(payloadFor(), ASSESSOR_A_KEY, testKeyPair());
-    const result = verifyVerdict(bundle, subject, "demo");
+    const result = verifyVerdict(bundle, subject, "demo", undefined, DEMO_TRUST_KEYS);
     // Proves the check uses the trust root rather than the document's own claim.
     expect(result.signature.status).toBe("invalid");
     expect(result.established).toBe(false);
@@ -412,7 +427,7 @@ describe("#57 audit P1: a verdict belongs to the assessor the key speaks for", (
   const verdict = () => demoVerdict("assessor-a-identity-binding.json");
 
   test("assessor A + key A -> attributed", () => {
-    const result = verifyVerdict(verdict(), subject, "demo", registrations());
+    const result = verifyVerdict(verdict(), subject, "demo", registrations(), DEMO_TRUST_KEYS);
     expect(result.attribution.status).toBe("attributed");
     expect(result.established).toBe(true);
   });
@@ -442,7 +457,7 @@ describe("#57 audit P1: a verdict belongs to the assessor the key speaks for", (
 
   test("assessor B + key A -> NOT established", () => {
     const relabeled = { ...verdict(), payload: { ...verdict().payload, assessorId: "domain:assessor.b" } };
-    const result = verifyVerdict(relabeled, subject, "demo", registrations());
+    const result = verifyVerdict(relabeled, subject, "demo", registrations(), DEMO_TRUST_KEYS);
     expect(result.attribution.status).toBe("key-mismatch");
     expect(result.established).toBe(false);
   });
@@ -478,7 +493,7 @@ describe("#57 audit P1: a verdict belongs to the assessor the key speaks for", (
   });
 
   test("registry unavailable is a refusal, never a pass", () => {
-    const result = verifyVerdict(verdict(), subject, "demo", null);
+    const result = verifyVerdict(verdict(), subject, "demo", null, DEMO_TRUST_KEYS);
     expect(result.attribution.status).toBe("registry-unavailable");
     // The signature still verified — the two facts are reported separately.
     expect(result.signature.status).toBe("valid");
@@ -486,7 +501,7 @@ describe("#57 audit P1: a verdict belongs to the assessor the key speaks for", (
   });
 
   test("cryptographic validity and attribution stay separate results", () => {
-    const result = verifyVerdict(verdict(), subject, "demo", null);
+    const result = verifyVerdict(verdict(), subject, "demo", null, DEMO_TRUST_KEYS);
     expect(result.signature.status).toBe("valid");
     expect(result.authorization.kind).toBe("authorized");
     expect(result.attribution.status).toBe("registry-unavailable");
@@ -534,10 +549,14 @@ describe("#57 audit P2: assertedAt is a strict UTC instant", () => {
 
 describe("#57 audit P2: the key authorization policy version", () => {
   test("verdict verification reports the current policy version", () => {
-    const result = verifyVerdict(demoVerdict("assessor-a-identity-binding.json"), subject, "demo", [
-      { id: "domain:assessor.a", keyId: "demo:assessor-a-2026-12", attestation: "detached-signature" },
-    ]);
-    expect(result.policyVersion).toBe("keyauth:v2");
+    const result = verifyVerdict(
+      demoVerdict("assessor-a-identity-binding.json"),
+      subject,
+      "demo",
+      [{ id: "domain:assessor.a", keyId: "demo:assessor-a-2026-12", attestation: "detached-signature" }],
+      DEMO_TRUST_KEYS,
+    );
+    expect(result.policyVersion).toBe(KEY_AUTHORIZATION_POLICY_VERSION);
   });
 });
 

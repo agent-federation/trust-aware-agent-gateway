@@ -1,0 +1,48 @@
+{
+  "schema": "tagw.trust-config-snapshot.v1",
+  "epoch": 1,
+  "previous_snapshot_digest": "sha256:genesis",
+  "issued_at": "2023-11-01T00:00:00.000Z",
+  "expires_at": "2035-01-01T00:00:00.000Z",
+  "keys": [
+    {
+      "keyId": "demo:evidence-key-2026-12",
+      "owner": "domain:demo.gateway",
+      "algorithm": "ed25519",
+      "scopes": [
+        "target-evidence"
+      ],
+      "notBefore": "2023-11-01T00:00:00.000Z",
+      "notAfter": "2035-01-01T00:00:00.000Z",
+      "publicKeyBase64": "Umf6pyJmd_7JKRPQwVL76hW_wWMeUldtG19QjXXZfgw"
+    },
+    {
+      "keyId": "demo:assessor-a-2026-12",
+      "owner": "domain:assessor.a",
+      "algorithm": "ed25519",
+      "scopes": [
+        "assessor-verdict"
+      ],
+      "notBefore": "2023-11-01T00:00:00.000Z",
+      "notAfter": "2035-01-01T00:00:00.000Z",
+      "publicKeyBase64": "fRxos4l5noZnRXCztuz00f6_1OnrJ3EAPMOzkrgjEIA"
+    },
+    {
+      "keyId": "demo:assessor-b-2026-12",
+      "owner": "domain:assessor.b",
+      "algorithm": "ed25519",
+      "scopes": [
+        "assessor-verdict"
+      ],
+      "notBefore": "2023-11-01T00:00:00.000Z",
+      "notAfter": "2035-01-01T00:00:00.000Z",
+      "publicKeyBase64": "1EN-On5I7RmGvHLqWm5_M37oLol0orsK4QICFmhe8wM"
+    }
+  ],
+  "revoked_key_ids": [],
+  "signature": {
+    "keyId": "demo:snapshot-authority-2026-12",
+    "algorithm": "ed25519",
+    "value": "a1cQwxF93gJy8odj7V45QEWo7WQyUN4SXqxQdSx9RD5yAOfE24fdgYRV32eti3jmK_9WiaCUvxHVHbnTO-t0Aw"
+  }
+}

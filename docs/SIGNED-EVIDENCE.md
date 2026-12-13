@@ -84,30 +84,72 @@ lift. A key that is merely present is not a key that is entitled.
   can hold an unpaired surrogate; `TextEncoder` would substitute U+FFFD, changing
   the signed bytes while both sides report success.
 
-## Trust root: keys are code, not data
+## Trust root: two tiers (Issue #62)
 
-The public keys live in `src/trustRoots.ts`. **This is the whole point.** A
-runtime registry is external data (#45); if an entry could name the key that
-vouches for it, the registry could certify itself — the exact bypass #45 exists
-to prevent. A registry names a `keyId`; a `keyId` that is not in the pinned set
-is unknown, full stop.
+**Tier 1 is code.** `src/trustRoots.ts` pins only the `snapshot_authority`
+public key(s) and their deployment environment. A snapshot names a
+`signature.keyId`; a keyId that is not pinned there is an unknown authority,
+full stop. The snapshot decides which operational keys are trusted, so it must
+not be able to name the authority that vouches for it.
 
-`KEY_AUTHORIZATION_POLICY_VERSION` is part of `decisionId`, so two decisions made
-under different trust roots cannot share an id.
+**Tier 2 is a signed document.** The operational keys (the `target-evidence` and
+`assessor-verdict` scopes) arrive in `fixtures/trust-snapshot.json` (or a path a
+deployment configures): a JCS-canonicalised JSON document signed with DSSE v1
+PAE framing under the payload type `tagw.trust-config-snapshot.v1`.
 
-### Key-management limitations — read before deploying
+```json
+{
+  "schema": "tagw.trust-config-snapshot.v1",
+  "epoch": 1,
+  "previous_snapshot_digest": "sha256:genesis",
+  "issued_at": "…", "expires_at": "…",
+  "keys": [
+    { "keyId": "…", "owner": "…", "algorithm": "ed25519", "publicKeyBase64": "…",
+      "scopes": ["target-evidence"], "notBefore": "…", "notAfter": "…" }
+  ],
+  "revoked_key_ids": [],
+  "signature": { "keyId": "…", "algorithm": "ed25519", "value": "…" }
+}
+```
 
-**The key set is static for the build.** Specifically, and by decision rather
-than omission:
+Verification is offline and deterministic against an evaluation instant, and
+every step is reported separately: strict boundary validation; authority
+authorization (environment-scoped); DSSE PAE Ed25519 signature; chain
+continuity (`previous_snapshot_digest` is the accepted head, or the genesis
+digest for epoch 1); strictly monotonic `epoch`; freshness (`issued_at <=
+evaluation_time <= expires_at`); then key filtering — revoked ids are dropped,
+and so is every key outside its half-open `[notBefore, notAfter)` window.
 
-- **No rotation.** Replacing a key is a source change and a release.
-- **No revocation.** A compromised key cannot be withdrawn at runtime; the only
-  remedy is to remove it from `src/trustRoots.ts` and ship a new build. Until
-  then, every bundle signed by that key still verifies.
-- **No expiry, no validity windows.** A signature does not age.
-- **No multi-signature** (one signature, one key).
-- **No external PKI, no chain of trust.** We trust the pinned key, not the
+A failure yields **no keys at all** and one structured code:
+`ERR_TRUST_SNAPSHOT_MISSING`, `ERR_TRUST_SNAPSHOT_INVALID`,
+`ERR_TRUST_SNAPSHOT_STALE` or `ERR_TRUST_SNAPSHOT_ROLLBACK`. There is no
+fallback to an older snapshot or to a built-in key set: a verifier that keeps
+its last known good configuration after a failed update lets an attacker who can
+break verification control the key set forever.
+
+`trust_snapshot_digest` (sha256 of the signed payload) is part of `decisionId`,
+so two decisions made under different snapshots cannot share an id. The accepted
+head is recorded in the append-only audit ledger, so rollback protection
+survives a restart. `KEY_AUTHORIZATION_POLICY_VERSION` is part of `decisionId`
+too.
+
+### Key-management limitations
+
+- **Operational keys rotate, revoke and expire without a rebuild.** Publish a
+  new signed snapshot (offline: `scripts/generate-snapshot.ts`) and deliver it
+  by restart or `POST /api/trust-snapshot`. A revoked or expired key stops
+  authorizing immediately, and its signatures fall back to `needs_review`.
+- **The authority does not rotate at runtime.** `SNAPSHOT_AUTHORITY_KEYS` is
+  static for the build; replacing one is a source change and a release.
+- **No multi-signature** for a snapshot (one authority signature), and no
+  external PKI or chain of trust: we trust the pinned authority, not the
   authority behind it.
+- **The genesis digest is deployment configuration.** Unset means the
+  `sha256:genesis` sentinel; a deployment that wants the first snapshot pinned
+  exactly sets `GATEWAY_TRUST_SNAPSHOT_GENESIS_DIGEST`.
+- **The snapshot is not a trust score.** It says which keys the authority says
+  are active; it says nothing about whether their holders are honest, and a
+  compromised authority can authorize anything.
 
 **Private keys never live in this repository, and the gateway never signs.** The
 gateway only verifies, so a compromised gateway can refuse evidence but cannot
@@ -121,7 +163,9 @@ bun run scripts/sign-bundle.ts --key /tmp/key.json --evidence <doc> --out <bundl
 
 **The demo key is not a production trust root — and this is now enforced, not
 described.** `demo:evidence-key-2026-12` exists so the sample bundle in
-`fixtures/evidence/` verifies end to end. Its private half was discarded.
+`fixtures/evidence/` verifies end to end. Its private half was discarded, and it
+is an operational key inside the checked-in genesis snapshot, not a compiled-in
+constant.
 
 A key carries an `environment` (`demo` | `production`), and `authorizeKey()`
 refuses a key whose environment does not match the deployment's. The deployment
@@ -154,14 +198,18 @@ attestation, which is out of scope here.
 
 ### If a key must be retired
 
-1. Remove it from `TRUSTED_KEYS`, bump `KEY_AUTHORIZATION_POLICY_VERSION`.
-2. Ship a release. Until that ships, bundles signed by it keep verifying.
-3. Bundles signed by it stop being accepted on the new build and fall back to
-   `needs_review` — fail-closed, not silently ignored.
+1. For an OPERATIONAL key: generate the next snapshot from the current one with
+   `scripts/generate-snapshot.ts --from fixtures/trust-snapshot.json --revoke <keyId>`
+   and deliver it (restart or `POST /api/trust-snapshot`). No release is needed.
+2. For the AUTHORITY: remove it from `SNAPSHOT_AUTHORITY_KEYS`, bump
+   `KEY_AUTHORIZATION_POLICY_VERSION`, and ship a release.
+3. Either way, bundles signed by the retired key stop being accepted and fall
+   back to `needs_review` — fail-closed, not silently ignored.
 
-There is no "emergency revocation" path, and pretending otherwise would be the
-dishonest option: a static key set means a compromised key is compromised until
-a build replaces it.
+Retiring an operational key is now an offline signing operation plus a delivery,
+not a build; the authority remains a release. A compromised operational key is
+therefore withdrawable, while a compromised authority is still contained only by
+a new build.
 
 ## What the evaluator does with a failure
 
@@ -177,7 +225,9 @@ into a quiet, weaker evaluation.
 
 ## Out of scope
 
-Key rotation/revocation machinery, multi-signature, external PKI, Wellknown
+Key rotation/revocation beyond the MVP snapshot model (contiguous revocation
+journals, clock-correction overlays, historical key-validity replay), 
+multi-signature, external PKI, Wellknown
 receipts (`POST /receipts/verify` requires network, which the demo path forbids),
 and any claim that a signature makes evidence true. UIA's credential semantics
 are not used here: the pinned UIA marks cryptographic verification "out of scope
@@ -280,9 +330,10 @@ validates form, not trustworthiness of the instant.
 ### Keys
 
 Both assessor keys (`demo:assessor-a-2026-12`, `demo:assessor-b-2026-12`) are
-pinned in `src/trustRoots.ts` and are **demo keys**: the same static-set
-limitation applies — no rotation, no revocation, no expiry. The assessor registry
-names a `keyId` and **never** a public key: a registry that could supply its own
-trust anchor could certify itself, which is the bypass #45 and #23 both forbid.
+operational keys delivered by the trust-config snapshot and are **demo keys**:
+the snapshot authority is a demo assumption, so rotation and revocation are
+possible but do not make them production anchors. The assessor registry names a
+`keyId` and **never** a public key: a registry that could supply its own trust
+anchor could certify itself, which is the bypass #45 and #23 both forbid.
 
 Signing is offline (`scripts/sign-verdict.ts`); the gateway only verifies.

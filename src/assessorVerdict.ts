@@ -27,6 +27,7 @@ import {
   verify as cryptoVerify,
 } from "node:crypto";
 import { CanonicalizationError, canonicalizeToBytes } from "./canonical.js";
+import { isValidUtcInstant } from "./time.js";
 import {
   authorizeKey,
   type DeploymentEnvironment,
@@ -73,25 +74,11 @@ export class VerdictError extends Error {
 /**
  * Validates an `assertedAt` timestamp.
  *
- * Strict ISO 8601 in UTC with milliseconds, exactly `YYYY-MM-DDTHH:MM:SS.sssZ`.
- * A lenient date parser accepts `2026-02-30` and rolls it into March; a verdict
- * whose timestamp silently means a different moment is a verdict that binds
- * nothing reproducible. UTC only, and only the `Z` form: an offset like `+03:00`
- * denotes the same instant but is a different string, and two implementations
- * writing "the same" time differently would produce different signed bytes.
- *
- * FUTURE TIMESTAMPS ARE ALLOWED. There is no trusted-time authority here (see
- * #23's deployment-environment note), so refusing a future timestamp would only
- * punish clock skew. This validates FORM, not trustworthiness of the instant.
+ * Strict ISO 8601 in UTC with milliseconds, exactly `YYYY-MM-DDTHH:MM:SS.sssZ`
+ * (the shared validator lives in src/time.ts). FUTURE TIMESTAMPS ARE ALLOWED:
+ * this validates FORM, not trustworthiness of the instant.
  */
-export function isValidAssertedAt(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
-  const parsed = Date.parse(value);
-  if (Number.isNaN(parsed)) return false;
-  // Round-trip: `Date.parse` accepts impossible calendar dates by rolling them
-  // over, so the only reliable check is that the exact string comes back.
-  return new Date(parsed).toISOString() === value;
-}
+export const isValidAssertedAt = isValidUtcInstant;
 
 /**
  * The signed statement.

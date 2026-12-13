@@ -76,6 +76,11 @@ function fakeDecision(
       targetRegistryDigest: "sha256:test-fixture",
       keyAuthorizationPolicy: "keyauth:v1",
       trustedKeyIds: "demo:evidence-key-2026-12",
+      trustSnapshotSource: "fixtures/trust-snapshot.json",
+      trustSnapshotStatus: "active",
+      trustSnapshotDigest: "sha256:test-fixture",
+      trustSnapshotEpoch: 1,
+      trustSnapshotError: null,
       environment: "demo",
       gatewayDomain: "domain:demo.gateway",
       note: "n",
@@ -133,6 +138,7 @@ describe("verifyChain (tamper detection)", () => {
     expect(verdict.valid).toBe(false);
     if (!verdict.valid) {
       expect(verdict.reason).toBe("record-digest-mismatch");
+      expect(verdict.firstBadIndex).toBe(1);
       expect(verdict.firstBadSeq).toBe(1);
     }
   });
@@ -141,7 +147,12 @@ describe("verifyChain (tamper detection)", () => {
     const records: AuditRecord[] = chained(3).filter((record) => record.seq !== 1);
     const verdict = verifyChain(records);
     expect(verdict.valid).toBe(false);
-    if (!verdict.valid) expect(verdict.reason).toBe("seq-mismatch");
+    if (!verdict.valid) {
+      expect(verdict.reason).toBe("seq-mismatch");
+      // The INDEX is what callers may slice with; the declared seq is not.
+      expect(verdict.firstBadIndex).toBe(1);
+      expect(verdict.firstBadSeq).toBe(2);
+    }
   });
 
   test("a reordered chain breaks prevDigest links", () => {

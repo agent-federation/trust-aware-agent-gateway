@@ -197,6 +197,8 @@ says `error` instead of a startup that says why.
 |---|---|
 | `GET /` | the page (`public/`) |
 | `POST /api/evaluate` | `{taskRef, targetRef, invocations, policyProfile, includeWellknownObservation?}` → the full `evaluateDelegation` result. Unknown fields are rejected (no path, shell or config input over HTTP); the body is capped; the evaluation is time-boxed; a crash is `503`, never an accept. Unknown registry IDs are forwarded so they become the same `needs_review` + `resolutionErrors` the orchestrator produces everywhere else. **At most 4 evaluations run at once** (each spawns a real CB process and a temp workspace); a request over that is refused with `429` + `Retry-After` before it starts anything. The slot belongs to the evaluation, not to the HTTP request: a request that hits the time budget frees nothing, because its evaluation is still running. |
+| `GET /api/trust-snapshot` | the active trust configuration: status, epoch, digest, authority, active/revoked key ids, or the structured failure code (Issue #62). |
+| `POST /api/trust-snapshot` | a signed trust-config snapshot (Issue #62). Body capped and strictly parsed (unknown fields and duplicate keys refused); authority signature, hash chain, monotonic epoch and freshness are verified **before** the in-memory state is atomically swapped and the head is appended to the ledger. There is no transport authentication: the signature is the authorization, and a refusal changes nothing. |
 | `GET /api/audit?limit=N` | the last N ledger records (newest first) + the recomputed `chain VERIFIED/BROKEN` verdict |
 | `GET /api/scenarios` | the three button definitions and the local registry IDs |
 | `GET /.well-known/agent-card.json` | the agent card |
@@ -483,7 +485,7 @@ Which path ran decides the trust level; an entry cannot declare it. There is no
 `origin`/`trusted`/`evidenceReviewedIn` field and no caller-controlled
 promotion to reviewed content. A runtime entry may declare
 `attestation: "detached-signature"` and name its bundle; anything less than a
-signature that verifies against the pinned trust root **and** an authorized key
+signature that verifies against the active trust-config snapshot **and** an authorized key
 **and** a matching target keeps the cap, because an unchecked claim of
 authenticity is false proof of trust.
 
@@ -514,13 +516,19 @@ A valid signature from a key that is *authorized* for the scope — and whose
 bundle describes *this* target — removes the `needs_review` ceiling; it does not
 make the evidence true and cannot produce `accepted` on its own. Signature
 verification, key authorization and target binding are reported as three
-separate outcomes. The public keys are code (`src/trustRoots.ts`), never registry
-data: a registry must not be able to certify itself. The gateway only verifies —
-it never holds a signing key.
+separate outcomes. The public keys are never registry data: they come from a
+signed **trust-config snapshot** (Issue #62), and the snapshot authority that may
+sign one is pinned in `src/trustRoots.ts`. A registry must not be able to certify
+itself. The gateway only verifies — it never holds a signing key.
 
-Known limitation, stated plainly: the key set is static for the build. No
-rotation, no revocation, no expiry. A compromised key is compromised until a
-release removes it.
+Operational keys can be rotated, revoked and expired without rebuilding: a new
+snapshot is signed offline and either loaded at startup (confined local file, via
+`src/pathGuard.ts`) or hot-reloaded through `POST /api/trust-snapshot`. Every
+snapshot is hash-chained to the previous one, epoch-monotonic and verified
+offline against the evaluation instant; a missing, invalid, stale or rolled-back
+snapshot yields **no keys**, a structured `ERR_TRUST_SNAPSHOT_*` diagnostic and
+`needs_review` (see [docs/SIGNED-EVIDENCE.md](docs/SIGNED-EVIDENCE.md)). The
+authority itself is still static for the build: rotating it is a release.
 
 The governing invariant: **the origin of data is established by the controlled
 loading boundary, never by the data's own declaration** — registration is not
@@ -545,7 +553,8 @@ bytes it pins, not whatever currently sits at the reviewed path.
   is a **local demo anchor** with unsigned fixture evidence — trusting it is a
   demo assumption recorded in that file, not a protocol or global trust decision.
   `domain:assessor.a` and `domain:assessor.b` sign **verdicts** with separate
-  Ed25519 keys pinned in `src/trustRoots.ts` (Issue #57). All of this is a demo
+  Ed25519 keys delivered by the signed trust-config snapshot (Issues #57, #62).
+  All of this is a demo
   assumption still: there are three entries, not a trust system.
 - **Self-attestation is refused at load time.** The gateway's own domain
   (`domain:demo.gateway`) and every registered target's participant id can never
@@ -556,7 +565,7 @@ bytes it pins, not whatever currently sits at the reviewed path.
 - Adding a real assessor is not just an id in a JSON file. An entry whose
   assessments are unsigned says `attestation: "none"` and names no key; a signed
   one declares `attestation: "detached-signature"` and names a **`keyId`**.
-  That `keyId` is only a *reference into the pinned trust root*: the registry can
+  That `keyId` is only a *reference into the active trust-config snapshot*: the registry can
   never supply a public key, because a registry that could certify itself is the
   bypass #45 and #23 both forbid.
 - A signed assessor verdict is verified on **four** separate facts, and all four
@@ -595,13 +604,16 @@ bytes it pins, not whatever currently sits at the reviewed path.
   a key that belongs to the party claimed, and that the statement is about this
   target. They say nothing about whether the claim is correct. Both documents say
   so in their own text.
+- **A signed snapshot is not a trust score.** The operational key set comes from
+  a signed trust-config snapshot (Issue #62), but the snapshot authority is a
+  demo assumption pinned in this repository, the snapshot says nothing about
+  whether a key's holder is honest, and a compromised authority can authorize
+  anything. Rotating the authority still requires a release.
 - **Three pinned keys are not a trust system.** The assessor entries, their trust
   bases and their key bindings are demo assumptions checked into this repository.
   Nothing here is a global or protocol trust decision, and no mechanism ranks one
   assessor above another — deliberately, because ranking would make "who vouched"
   into "who wins".
-- **No revocation, rotation or expiry.** The key set is static for the build. A
-  compromised key is compromised until a release removes it.
 - **No trusted time.** Timestamps in signed statements are validated for *form*
   (strict ISO 8601 UTC) and nothing more; a future timestamp is allowed, because
   refusing one would only punish clock skew without establishing anything. A
@@ -646,7 +658,8 @@ trust token.
 | `src/canonical.ts` | RFC 8785 (JCS) canonicalisation — what signatures cover |
 | `src/signedBundle.ts` | #23: detached Ed25519 evidence bundles |
 | `src/assessorVerdict.ts` | #57: signed assessor verdicts (4 independent facts) |
-| `src/trustRoots.ts` | pinned public keys and the key-authorisation policy |
+| `src/trustRoots.ts` | pinned snapshot authority and the key-authorization policy |
+| `src/trustSnapshot.ts` | #62: signed trust-config snapshots (authority, hash chain, epochs, freshness, key filtering) |
 | `src/pathGuard.ts` | byte-exact reads confined to the repository |
 | `src/liveDiscovery.ts` | #54: opt-in live Wellknown candidates (not evidence) |
 | `src/assessors.ts` | assessor registry: who may vouch, and with which key |
@@ -654,6 +667,7 @@ trust token.
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
 | `fixtures/wellknown/observations.json` | pinned Wellknown fixture bundle |
 | `fixtures/assessors.json` | the assessor registry (data, not code) |
+| `fixtures/trust-snapshot.json` | the checked-in genesis trust snapshot (operational keys, signed by the pinned authority) |
 | `fixtures/verdicts/*.json` | signed assessor verdicts used by the demo |
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
 | `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
@@ -664,6 +678,7 @@ trust token.
 | `docs/spike-cb-adapter.md` | CB outcome shapes, verified by spike |
 | `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
 | `scripts/demo.ts` | end-to-end demo |
+| `scripts/generate-snapshot.ts` | offline trust-snapshot generator/signer (#62) |
 | `src/demoServer.ts` | hosted demo HTTP server (Issue #20) |
 | `public/` | hosted demo page (plain HTML/CSS/JS, no build step) |
 | `Dockerfile`, `docker/` | hosted demo image, build/run scripts with pins from `docs/pins.json` |

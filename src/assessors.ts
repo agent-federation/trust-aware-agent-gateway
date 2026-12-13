@@ -44,7 +44,7 @@ export interface AssessorEntry {
   /**
    * The trust-root key that signs this assessor's verdicts (Issue #57).
    *
-   * A REFERENCE into the pinned set in `src/trustRoots.ts`, never the key itself:
+   * A REFERENCE into the active trust-config snapshot (Issue #62), never the key itself:
    * a registry that could supply its own public key could certify itself — the
    * bypass #45 and #23 both forbid. `null` for an unsigned assessor.
    */

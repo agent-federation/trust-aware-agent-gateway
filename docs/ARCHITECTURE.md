@@ -139,11 +139,31 @@ ties the two. A mismatch is an `error` and withholds the proof — never
 
 Evidence may additionally be attested by a detached Ed25519 signature
 (#23): `src/signedBundle.ts` verifies the JCS-canonicalised payload
-(`src/canonical.ts`), `src/trustRoots.ts` holds the pinned public keys as code,
-and the orchestrator checks the bundle's target context before the proof runs.
-Verification, key authorization and target binding are separate outcomes; only
-all three together lift the runtime ceiling. Details and key-management
-limitations: `docs/SIGNED-EVIDENCE.md`.
+(`src/canonical.ts`), the operational key set comes from a signed trust-config
+snapshot (#62, `src/trustSnapshot.ts`) whose authority is pinned in
+`src/trustRoots.ts`, and the orchestrator checks the bundle's target context
+before the proof runs. Verification, key authorization and target binding are
+separate outcomes; only all three together lift the runtime ceiling. Details and
+key-management limitations: `docs/SIGNED-EVIDENCE.md`.
+
+### Trust configuration (Issue #62)
+
+Two tiers: `src/trustRoots.ts` pins only the snapshot authority key(s); the
+operational keys (target-evidence and assessor-verdict scopes) live in
+`fixtures/trust-snapshot.json`, a JCS-canonicalised document signed with DSSE v1
+PAE framing (`tagw.trust-config-snapshot.v1`). Verification is offline and
+deterministic against the evaluation instant: boundary validation, authority
+authorization, Ed25519 signature, `previous_snapshot_digest` chain continuity,
+strictly monotonic `epoch`, `[issued_at, expires_at]` freshness, then revocation
+and per-key validity-window filtering. Any failure yields no keys and one of
+`ERR_TRUST_SNAPSHOT_{MISSING,INVALID,STALE,ROLLBACK}`, which caps the decision at
+`needs_review` (a demonstrable violation still dominates) and never falls back
+to an older or built-in key set. The snapshot digest is part of `decisionId`;
+the accepted head is persisted in the audit ledger (decision records and
+dedicated head records share one chain), so rollback protection survives a
+restart. `POST /api/trust-snapshot` hot-reloads a verified snapshot; the head is
+durable before the in-memory swap, and evaluations capture the snapshot at
+admission so a reload cannot change one mid-flight.
 
 No entry field declares its own origin or trust. `src/pathGuard.ts` confines
 every `evidenceFixturePath` to the repository root (absolute/`..` refused before
@@ -258,3 +278,4 @@ lifecycle.
 | `tests/audit.test.ts` | append-only ledger: record shape, chain hash, verification verdict |
 | `tests/discovery.test.ts` | `discover_agents` evidence labelling and discovery-is-not-selection boundary |
 | `tests/reviews.test.ts` | human review loop: `needs_review` verdict → local acceptance record (Issue #18) |
+| `tests/trustSnapshot.test.ts` | #62: boundary validation, DSSE PAE preimage, authority, chain/epoch/rollback, freshness, revocation and validity windows, fail-closed decisions, decision identity, hot reload and persisted head |

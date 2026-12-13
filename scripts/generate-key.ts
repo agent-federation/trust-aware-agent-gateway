@@ -1,9 +1,12 @@
 #!/usr/bin/env bun
-// Generates an Ed25519 key pair for signing evidence bundles (Issue #23).
+// Generates an Ed25519 key pair for signing evidence bundles, assessor
+// verdicts or trust-config snapshots (Issues #23, #57, #62).
 //
 // Writes the PRIVATE key to a path outside the repository (default /tmp) and
-// prints the PUBLIC half to paste into src/trustRoots.ts. Adding a key to the
-// trust root is therefore a reviewed source change, never a runtime operation.
+// prints the PUBLIC half. For an OPERATIONAL key the public half goes into a
+// signed trust snapshot (scripts/generate-snapshot.ts); only a SNAPSHOT
+// AUTHORITY key is pasted into src/trustRoots.ts. Either way the change is
+// reviewed, never a runtime operation.
 //
 // Usage: bun run scripts/generate-key.ts --keyId dev:my-key-2026-12 [--out /tmp/key.json]
 
@@ -32,4 +35,6 @@ writeFileSync(out, JSON.stringify({ keyId, publicKeyRaw: publicRaw, privateRaw }
 });
 
 console.log(`private key written to ${out} (mode 600) — do NOT commit it`);
-console.log(`public half for src/trustRoots.ts:\n  keyId: "${keyId}",\n  publicKeyRaw: "${publicRaw}",`);
+console.log(
+  `public half (a trust snapshot entry, or src/trustRoots.ts for a snapshot authority):\n  keyId: "${keyId}",\n  publicKeyRaw: "${publicRaw}",`,
+);

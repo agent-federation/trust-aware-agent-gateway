@@ -369,18 +369,30 @@ async function loadAudit() {
   }
   for (const record of body.records_shown) {
     const row = el("tr");
-    const decisionCell = el("td", "decision-cell", record.decision);
-    decisionCell.dataset.decision = record.decision;
+    // Two record kinds share the chain: decisions and accepted trust-snapshot
+    // heads (Issue #62). The head row says what it is instead of rendering as a
+    // decision with missing fields.
+    const isDecision = typeof record.decision === "string";
+    const label = isDecision ? record.decision : "trust-snapshot";
+    const decisionCell = el("td", "decision-cell", label);
+    decisionCell.dataset.decision = label;
     // The ids are long by design; the full values stay available on hover.
-    const decisionId = el("td", null, record.decisionId);
-    decisionId.title = record.decisionId;
+    const identity = isDecision ? record.decisionId : record.trustSnapshotDigest;
+    const decisionId = el("td", null, identity ?? "—");
+    decisionId.title = identity ?? "";
     const digest = el("td", null, record.digest);
     digest.title = record.digest;
     row.append(
       el("td", null, record.seq),
       el("td", null, record.recordedAt),
       decisionCell,
-      el("td", null, record.targetRef),
+      el(
+        "td",
+        null,
+        isDecision
+          ? record.targetRef
+          : `trust head epoch ${record.trustSnapshotEpoch} (${record.reason})`,
+      ),
       decisionId,
       digest,
     );

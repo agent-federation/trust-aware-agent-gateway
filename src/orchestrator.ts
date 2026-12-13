@@ -84,9 +84,112 @@ import {
   deploymentEnvironment,
   isDemoKey,
   KEY_AUTHORIZATION_POLICY_VERSION,
-  TRUSTED_KEYS,
+  type TrustedKey,
 } from "./trustRoots.js";
+import {
+  DEFAULT_TRUST_SNAPSHOT_PATH,
+  EMPTY_TRUST_SNAPSHOT_HEAD,
+  loadAndVerifyTrustSnapshot,
+  resolveTrustSnapshot,
+  type TrustSnapshotRuntime,
+  type TrustSnapshotVerification,
+} from "./trustSnapshot.js";
 import { type Decision, EVIDENCE_STATUSES, type EvidenceCheck, isUnestablishableStatus } from "./types.js";
+
+/**
+ * The trust-configuration context of one decision (Issue #62).
+ *
+ * It is metadata about how the decision was made, not evidence: it never
+ * satisfies a policy rule. But it IS part of the decision identity, because the
+ * same request evaluated under a different key set is a different decision.
+ *
+ * `digest` and `presentedDigest` are deliberately separate: the first is the
+ * signed payload digest of an ACCEPTED snapshot (the chain link), the second is
+ * an identity for a REFUSED document so two different failures cannot collapse
+ * into one decision id. Only an accepted snapshot may advance the persisted
+ * head, which is why an invalid one has no `digest`.
+ */
+export interface TrustSnapshotSummary {
+  readonly source: string;
+  readonly status: "active" | "invalid";
+  readonly digest: string | null;
+  readonly presentedDigest: string | null;
+  readonly epoch: number | null;
+  readonly errorCode: string | null;
+  readonly detail: string | null;
+  readonly authorityKeyId: string | null;
+  readonly activeKeyIds: readonly string[];
+  readonly revokedKeyIds: readonly string[];
+}
+
+function trustSnapshotSummaryOf(trust: TrustSnapshotVerification): TrustSnapshotSummary {
+  return trust.ok
+    ? {
+        source: trust.source,
+        status: "active",
+        digest: trust.digest,
+        presentedDigest: null,
+        epoch: trust.epoch,
+        errorCode: null,
+        detail: null,
+        authorityKeyId: trust.authorityKeyId,
+        activeKeyIds: trust.keys.map((key) => key.keyId),
+        revokedKeyIds: [...trust.revokedKeyIds],
+      }
+    : {
+        source: trust.source,
+        status: "invalid",
+        digest: null,
+        presentedDigest: trust.documentDigest,
+        epoch: trust.epoch,
+        errorCode: trust.code,
+        detail: trust.detail,
+        authorityKeyId: null,
+        activeKeyIds: [],
+        revokedKeyIds: [],
+      };
+}
+
+/**
+ * The trust identity a decision id binds (Issue #62).
+ *
+ * A digest alone would not be enough: two REFUSED snapshots have no payload
+ * digest, and "invalid for reason A" must not share an id with "invalid for
+ * reason B". Epoch and status are included for the same reason.
+ */
+function trustSnapshotIdentityOf(trust: TrustSnapshotVerification): string {
+  return canonicalize(
+    trust.ok
+      ? { status: "active", digest: trust.digest, epoch: trust.epoch }
+      : {
+          status: "invalid",
+          code: trust.code,
+          documentDigest: trust.documentDigest,
+          epoch: trust.epoch,
+        },
+  );
+}
+
+/**
+ * Resolves the trust configuration for one evaluation.
+ *
+ * With no explicit runtime, the checked-in genesis snapshot is read through
+ * `src/pathGuard.ts` and verified against an empty head. Long-running entry
+ * points (the demo server) pass a runtime that carries the persisted head, so
+ * rollback protection survives a restart; this default is for one-shot callers
+ * and tests.
+ */
+function resolveConfiguredTrust(config: OrchestratorConfig, evaluatedAt: string): TrustSnapshotVerification {
+  if (config.trustSnapshotRuntime !== undefined) {
+    return resolveTrustSnapshot(config.trustSnapshotRuntime, evaluatedAt);
+  }
+  return loadAndVerifyTrustSnapshot(
+    REPO_ROOT,
+    config.trustSnapshotPath ?? DEFAULT_TRUST_SNAPSHOT_PATH,
+    EMPTY_TRUST_SNAPSHOT_HEAD,
+    evaluatedAt,
+  );
+}
 
 export interface DelegationRequest {
   readonly taskRef: string;
@@ -129,6 +232,11 @@ export interface DelegationDecision {
    * input. Absent (not null) otherwise.
    */
   readonly conformance?: ConformanceExplanation;
+  /**
+   * Issue #62: the trust-config snapshot this decision was evaluated under, and
+   * whether it was usable. Always present on a decision produced here.
+   */
+  readonly trustSnapshot?: TrustSnapshotSummary;
   /**
    * The target definition that was evaluated (Issue #45): the identity the
    * binding was checked against and the evidence document it came from. This is
@@ -227,9 +335,19 @@ export interface DelegationDecision {
     /** Runtime target registry the target was resolved against (Issue #45). */
     readonly targetRegistry: string;
     readonly targetRegistryDigest: string | null;
-    /** Issue #23: the key-authorization policy and the pinned key set. */
+    /** Issue #23: the key-authorization policy and the active snapshot key set. */
     readonly keyAuthorizationPolicy: string;
     readonly trustedKeyIds: string;
+    /**
+     * Issue #62: the trust-config snapshot the decision was made under. The
+     * digest is bound into `decisionId`; on a refusal the status and the
+     * structured code say why no operational key was trusted.
+     */
+    readonly trustSnapshotSource: string;
+    readonly trustSnapshotStatus: string;
+    readonly trustSnapshotDigest: string | null;
+    readonly trustSnapshotEpoch: number | null;
+    readonly trustSnapshotError: string | null;
     /** The deployment environment the key was authorized against (F-02). */
     readonly environment: string;
     readonly gatewayDomain: string;
@@ -288,6 +406,17 @@ export interface OrchestratorConfig {
    * cannot remove the workspace).
    */
   readonly cbMaterialize?: CbAdapterConfig["materialize"];
+  /**
+   * Issue #62: the trust configuration to evaluate under.
+   *
+   * The demo server supplies it so a hot-reloaded snapshot takes effect without
+   * a restart and the persisted head survives restarts. Absent, the genesis
+   * snapshot at `trustSnapshotPath` is read through pathGuard and verified
+   * against an empty head (one-shot callers and tests).
+   */
+  readonly trustSnapshotRuntime?: TrustSnapshotRuntime;
+  /** Repo-relative path of the trust snapshot. Default: fixtures/trust-snapshot.json. */
+  readonly trustSnapshotPath?: string;
 }
 
 function loadWellknownSource(config: OrchestratorConfig): WellknownFixtureSource {
@@ -361,6 +490,13 @@ export interface DecisionIdMaterial {
    * verdicts in a different `assessorVerdictPaths` order yields the same id.
    */
   readonly assessorVerdicts: string | null;
+  /**
+   * Issue #62: the trust-config snapshot identity. Replaces the static trust
+   * root reference: a decision is reproducible only against the exact snapshot
+   * that was active during evaluation. `null` means no snapshot was considered
+   * at all (only possible for callers that construct material directly).
+   */
+  readonly trustSnapshot: string | null;
   /**
    * The declared policy the decision was computed under (Issue #26).
    *
@@ -447,6 +583,7 @@ function decisionIdFor(
   targets: TargetRegistry | null,
   signedEvidence: SignedEvidenceIdentity | null = null,
   verdictIdentity: string | null = null,
+  trustSnapshotIdentity: string | null = null,
   policyIdentity: string | null = null,
 ): string {
   return decisionIdFromMaterial({
@@ -457,6 +594,7 @@ function decisionIdFor(
     targetRegistry: targetRegistryIdentityOf(targets),
     signedEvidence: signedEvidenceIdentityOf(signedEvidence),
     assessorVerdicts: verdictIdentity,
+    trustSnapshot: trustSnapshotIdentity,
     // Issue #26: a decision names the POLICY TEXT it was computed under.
     policyContract: policyIdentity,
     // A decision that could not read the registry still binds "no registry":
@@ -468,6 +606,7 @@ function decisionIdFor(
 function reproducibilityMetadata(
   registry: AssessorRegistry | null,
   targets: TargetRegistry | null,
+  trust: TrustSnapshotVerification,
 ): DelegationDecision["reproducibility"] {
   return {
     gatewaySource: "trust-aware-agent-gateway (this checkout; pinned at submission)",
@@ -486,7 +625,14 @@ function reproducibilityMetadata(
     // Issue #23: which trust configuration and which bundle produced this
     // decision. Both are pinned in code, so a verifier can re-run it.
     keyAuthorizationPolicy: KEY_AUTHORIZATION_POLICY_VERSION,
-    trustedKeyIds: TRUSTED_KEYS.map((key) => key.keyId).join(", "),
+    // Issue #62: the operational key set is the ACTIVE set of the verified
+    // snapshot, not a compiled-in list.
+    trustedKeyIds: trust.ok ? trust.keys.map((key) => key.keyId).join(", ") : "",
+    trustSnapshotSource: trust.source,
+    trustSnapshotStatus: trust.ok ? "active" : "invalid",
+    trustSnapshotDigest: trust.ok ? trust.digest : null,
+    trustSnapshotEpoch: trust.epoch,
+    trustSnapshotError: trust.ok ? null : trust.code,
     environment: deploymentEnvironment(),
     gatewayDomain: GATEWAY_DOMAIN,
     note:
@@ -675,6 +821,7 @@ async function evaluateAttestation(
   entry: RuntimeTargetEntry,
   snapshot: TargetEvidence,
   checks: EvidenceCheck[],
+  operationalKeys: readonly TrustedKey[],
 ): Promise<{
   established: boolean;
   verification: BundleVerification | null;
@@ -737,7 +884,7 @@ async function evaluateAttestation(
 
   // The raw digest is the authoritative bundle identity: it names the bytes that
   // were read, which is what a verifier must be able to reproduce.
-  const verification = verifyBundle(bundle, undefined, rawDigest ?? undefined);
+  const verification = verifyBundle(bundle, undefined, rawDigest ?? undefined, operationalKeys);
 
   // 1. Cryptographic check, reported on its own.
   if (verification.signature.status === "crypto-unavailable") {
@@ -800,11 +947,23 @@ function needsReviewResolution(
   request: DelegationRequest,
   errors: readonly string[],
   evaluatedAt: string,
+  trust: TrustSnapshotVerification,
 ): DelegationDecision {
   return {
     decision: "needs_review",
-    // Resolution failed before the registry was read; the id says so explicitly.
-    decisionId: decisionIdFor(request, [], "needs_review", evaluatedAt, null, null),
+    // Resolution failed before the registry was read; the id says so explicitly
+    // and still binds the trust configuration that was active.
+    decisionId: decisionIdFor(
+      request,
+      [],
+      "needs_review",
+      evaluatedAt,
+      null,
+      null,
+      null,
+      null,
+      trustSnapshotIdentityOf(trust),
+    ),
     evaluatedAt,
     taskRef: request.taskRef,
     targetRef: request.targetRef,
@@ -814,9 +973,25 @@ function needsReviewResolution(
     policy: null,
     resolutionErrors: errors,
     reasons: ["Local reference resolution failed; the delegation cannot be evaluated safely.", ...errors],
-    limitations: ["Registry lookups are local and fail closed on unknown references."],
-    reproducibility: reproducibilityMetadata(null, null),
+    limitations: [
+      "Registry lookups are local and fail closed on unknown references.",
+      ...trustSnapshotLimitations(trust),
+    ],
+    trustSnapshot: trustSnapshotSummaryOf(trust),
+    reproducibility: reproducibilityMetadata(null, null, trust),
   };
+}
+
+/**
+ * What an unusable trust configuration means for a decision, in the decision's
+ * own words. Empty when the snapshot was accepted: a working configuration is
+ * not a limitation.
+ */
+function trustSnapshotLimitations(trust: TrustSnapshotVerification): string[] {
+  if (trust.ok) return [];
+  return [
+    `Trust configuration is not usable (${trust.code}): ${trust.detail}. No operational key is trusted for this evaluation, and there is no fallback to an older or built-in key set: signed evidence cannot be established and the verdict is held at needs_review unless a required rule is demonstrably violated.`,
+  ];
 }
 
 /**
@@ -828,6 +1003,15 @@ export async function evaluateDelegation(
   config: OrchestratorConfig = {},
 ): Promise<DelegationDecision> {
   const evaluatedAt = new Date(config.now ?? Date.now()).toISOString();
+  // Trust configuration first: it decides which operational keys exist, what
+  // the decision id binds, and whether the verdict has to be held at
+  // needs_review. A failure here is a value, never a thrown error and never a
+  // fallback to an older key set.
+  const trust = resolveConfiguredTrust(config, evaluatedAt);
+  const operationalKeys = trust.ok ? trust.keys : [];
+  const trustCeiling: VerdictCeiling | undefined = trust.ok
+    ? undefined
+    : { maxDecision: "needs_review", reason: `${trust.code}: ${trust.detail}` };
   // Resolved below; a registry miss returns before any of them is read.
   let task: TaskContractEntry;
   let policyProfile: PolicyProfileEntry;
@@ -854,7 +1038,7 @@ export async function evaluateDelegation(
         : error instanceof Error
           ? error.message
           : String(error);
-    return persistDecision(needsReviewResolution(request, [resolutionError], evaluatedAt), config);
+    return persistDecision(needsReviewResolution(request, [resolutionError], evaluatedAt, trust), config);
   }
 
   // Issue #24: `demo.strict.local_acceptance` carries its local-acceptance
@@ -1060,7 +1244,7 @@ export async function evaluateDelegation(
         // runs. A failed verification is fail-closed — it never falls back to
         // "treat it as unsigned and carry on", because that turns a broken
         // claim of cryptographic attestation into a quiet downgrade.
-        const attestation = await evaluateAttestation(resolvedTarget, snapshot, checks);
+        const attestation = await evaluateAttestation(resolvedTarget, snapshot, checks, operationalKeys);
         bundleVerification = attestation.verification;
         bundleBinding = attestation.binding;
         failureDigest = attestation.digests.raw;
@@ -1229,7 +1413,7 @@ export async function evaluateDelegation(
       const verdict = parseVerdict(JSON.parse(decodeUtf8Strict(bytes, relative)) as unknown);
       // The registry answers "may this key speak for this assessor?" — the
       // question a valid signature alone cannot answer.
-      const verification = verifyVerdict(verdict, verdictSubject, undefined, registrations);
+      const verification = verifyVerdict(verdict, verdictSubject, undefined, registrations, operationalKeys);
       verdicts.push(verification);
       verdictIdentityEntries.push({
         kind: "checked",
@@ -1374,7 +1558,8 @@ export async function evaluateDelegation(
   // without an eligible verification is impossible (the evidence step fails
   // closed first), but the condition is written out rather than implied: the
   // ceiling is removed by verified evidence, never by a declared mode.
-  const verdictCeiling = verdictCeilingFor(runtimePath, resolvedTarget, bundleVerification, bundleBinding);
+  const verdictCeiling =
+    trustCeiling ?? verdictCeilingFor(runtimePath, resolvedTarget, bundleVerification, bundleBinding);
 
   // Issue #26: check the gateway's OWN policy before applying it.
   //
@@ -1423,7 +1608,14 @@ export async function evaluateDelegation(
               : `the gateway's declared policy does not describe its enforced policy: ${policyContractOutcome.differences.join("; ")}`,
         };
 
-  const policy = evaluatePolicy(checks, policyProfile, policyContractCeiling ?? verdictCeiling);
+  // A broken trust root is more fundamental than a policy-contract mismatch:
+  // when both ceilings apply, report the trust one (both can only lower the
+  // verdict to needs_review, never reject or raise).
+  const policy = evaluatePolicy(
+    checks,
+    policyProfile,
+    trustCeiling ?? policyContractCeiling ?? verdictCeiling,
+  );
 
   // Observability, not evidence: a leaked workspace is the gateway's own
   // side-effect, so it must not enter `checks`, `limitations` or the policy.
@@ -1453,7 +1645,7 @@ export async function evaluateDelegation(
   const signedEvidenceLimitations: string[] = [];
   if (bundleVerification?.eligible === true) {
     signedEvidenceLimitations.push(
-      "The evidence signature was verified against the pinned trust root. A valid signature establishes that these bytes were signed by that key; it does not establish that the evidence is true, that the signer is authoritative, or that the target is trustworthy.",
+      "The evidence signature was verified against the active trust-config snapshot. A valid signature establishes that these bytes were signed by that key; it does not establish that the evidence is true, that the signer is authoritative, or that the target is trustworthy.",
     );
     if (bundleVerification.key !== null && isDemoKey(bundleVerification.key)) {
       signedEvidenceLimitations.push(
@@ -1461,7 +1653,7 @@ export async function evaluateDelegation(
       );
     }
     signedEvidenceLimitations.push(
-      `The trusted key set is static for this build (${KEY_AUTHORIZATION_POLICY_VERSION}): no rotation, revocation, expiry or multi-signature. Retiring a key requires a release.`,
+      `The trusted key set comes from a signed trust-config snapshot (${KEY_AUTHORIZATION_POLICY_VERSION}): operational keys can be rotated, revoked and expired without a rebuild, but the snapshot authority that signs those changes is itself static for this build.`,
     );
   }
 
@@ -1570,6 +1762,7 @@ export async function evaluateDelegation(
       targetRegistry,
       signedEvidenceIdentity,
       verdictIdentityOf(verdictIdentityEntries),
+      trustSnapshotIdentityOf(trust),
       policyContractIdentity(policyContractOutcome),
     ),
     evaluatedAt,
@@ -1581,7 +1774,12 @@ export async function evaluateDelegation(
     policy,
     resolutionErrors: [],
     reasons: [...policy.reasons],
-    limitations: [...policy.limitations, ...signedEvidenceLimitations, ...verdictLimitations],
+    limitations: [
+      ...policy.limitations,
+      ...trustSnapshotLimitations(trust),
+      ...signedEvidenceLimitations,
+      ...verdictLimitations,
+    ],
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(conformance === undefined ? {} : { conformance }),
     ...(signedEvidenceIdentity === null ? {} : { signedEvidence: signedEvidenceIdentity }),
@@ -1613,7 +1811,8 @@ export async function evaluateDelegation(
             evidenceFixturePath: resolvedTarget.evidenceFixturePath,
           },
         }),
-    reproducibility: reproducibilityMetadata(assessorRegistry, targetRegistry),
+    trustSnapshot: trustSnapshotSummaryOf(trust),
+    reproducibility: reproducibilityMetadata(assessorRegistry, targetRegistry, trust),
   };
   return persistDecision(result, config);
 }
