@@ -492,3 +492,108 @@ describe("#26 audit: declarations that would have passed for the wrong reason", 
     120_000,
   );
 });
+
+// ---- audit round 2 on #61: nested blocks are held to the same standard -----
+
+describe("#26 audit 2: a malformed ceiling is unreadable, never silently trimmed", () => {
+  const withCeilingLine = (line: string): string =>
+    declaredText().replace("      may_reject: false", `      may_reject: false\n${line}`);
+
+  /**
+   * Replaces the VALUE of an existing ceiling key.
+   *
+   * Appending a line with the same key would test duplicate detection instead of
+   * value validation — which is how the first version of these tests failed.
+   */
+  const withCeilingValue = (key: string, value: string): string =>
+    declaredText().replace(new RegExp(`^ {6}${key}: .*$`, "m"), `      ${key}: ${value}`);
+
+  // Round 1 fixed the TOP-LEVEL parser only. The nested `ceiling` branch kept
+  // `continue`-ing on anything key-shaped, so a typo vanished and a
+  // `may_raise: 'false'` string silently became `false` — and the declaration
+  // still verified. Each case below was accepted before this fix.
+  const malformed: [string, string, RegExp][] = [
+    ["a misspelt ceiling key", "      may_rejct: true", /ceiling\.may_rejct/],
+    ["an invented ceiling key", "      anything: 1", /ceiling\.anything/],
+    ["a repeated ceiling key", "      allowed: false", /ceiling\.allowed.*more than once/],
+  ];
+
+  for (const [label, line, pattern] of malformed) {
+    test(`${label} is rejected`, () => {
+      expect(() => parseDeclaredPolicy(withCeilingLine(line), "demo.strict")).toThrow(pattern);
+    });
+  }
+
+  // Value validation, not duplicate detection: the key stays, its value does not
+  // say `true` or `false`.
+  for (const [label, value] of [
+    ["a quoted boolean", "'false'"],
+    ["a YAML-ish boolean", "yes"],
+    ["a numeric value", "0"],
+    ["no value at all", ""],
+  ] as const) {
+    test(`${label} is rejected`, () => {
+      expect(() => parseDeclaredPolicy(withCeilingValue("may_raise", value), "demo.strict")).toThrow(
+        /exactly true or false/,
+      );
+    });
+  }
+
+  test("the same strictness applies to dominance", () => {
+    expect(() =>
+      parseDeclaredPolicy(
+        declaredText().replace("      satisfied: ok", "      satisfied: ok\n      extra: 1"),
+        "demo.strict",
+      ),
+    ).toThrow(/dominance\.extra/);
+    expect(() =>
+      parseDeclaredPolicy(
+        declaredText().replace("      satisfied: ok", "      satisfied: ok\n      satisfied: ok"),
+        "demo.strict",
+      ),
+    ).toThrow(/dominance\.satisfied.*more than once/);
+  });
+
+  test("a well-formed ceiling still parses, with real booleans", () => {
+    const declared = parseDeclaredPolicy(declaredText(), "demo.strict");
+    expect(declared.ceiling).toEqual({ allowed: true, mayRaise: false, mayReject: false });
+  });
+
+  integrationTest(
+    "a typo in the real document caps the decision at needs_review",
+    async () => {
+      const original = declaredText();
+      try {
+        writeFileSync(
+          POLICY_PATH,
+          original.replace("      may_reject: false", "      may_reject: false\n      may_rejct: true"),
+        );
+        const result = await evaluateDelegation(request(), config());
+        expect(result.policyContract?.status).toBe("unreadable");
+        expect(result.policyContract?.differences?.[0]).toContain("ceiling.may_rejct");
+        // Capped, never rejected: a broken declaration says nothing about the target.
+        expect(result.decision).toBe("needs_review");
+        expect(result.decision).not.toBe("rejected");
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a quoted boolean in the real document caps the decision too",
+    async () => {
+      const original = declaredText();
+      try {
+        writeFileSync(POLICY_PATH, original.replace("      may_reject: false", "      may_reject: 'false'"));
+        const result = await evaluateDelegation(request(), config());
+        expect(result.policyContract?.status).toBe("unreadable");
+        expect(result.decision).toBe("needs_review");
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
+});

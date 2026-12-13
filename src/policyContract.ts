@@ -169,6 +169,10 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
   const KNOWN_SCALARS = new Set(["profile", "revision"]);
   const KNOWN_LISTS = new Set(["required_rules", "status_vocabulary", "optional_evidence"]);
   const KNOWN_BLOCKS = new Set(["dominance", "ceiling"]);
+  const CEILING_KEYS = new Set(["allowed", "may_raise", "may_reject"]);
+  const seenCeilingKeys = new Set<string>();
+  const DOMINANCE_SCALARS = new Set(["violated", "satisfied"]);
+  const seenDominanceKeys = new Set<string>();
   const seenKeys = new Set<string>();
   const structuralProblems: string[] = [];
 
@@ -199,14 +203,45 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
     if (indent === 0 && !/^policies:/.test(trimmed)) break;
 
     // A deeper line belongs to the block we are inside.
+    //
+    // AUDIT ROUND 2: this branch used to swallow anything syntactically
+    // key-looking and `continue`, so `may_rejct: true` — a typo — vanished, and
+    // so did `may_raise: 'false'`, which silently became `false` because any
+    // non-"true" string was coerced. Both produced `verified` for a document
+    // that said something else. A nested block is now held to the same standard
+    // as the top level: known keys only, no repeats, real booleans only.
     if (inCeiling && indent > fieldIndent) {
-      const match = /^([a-z_]+):\s*(\S+)\s*$/.exec(trimmed);
-      if (match !== null) {
-        const [, key, value] = match;
-        if (key === "allowed") ceilingAllowed = value === "true";
-        if (key === "may_raise") ceilingMayRaise = value === "true";
-        if (key === "may_reject") ceilingMayReject = value === "true";
+      const match = /^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/.exec(trimmed);
+      if (match === null) {
+        structuralProblems.push(`ceiling contains an unreadable line: ${JSON.stringify(trimmed)}`);
+        continue;
       }
+      const [, key = "", rawValue = ""] = match;
+      const value = rawValue.trim();
+      if (!CEILING_KEYS.has(key)) {
+        structuralProblems.push(
+          `unknown field "ceiling.${key}" (a misspelt or invented field would otherwise be ignored)`,
+        );
+        continue;
+      }
+      if (seenCeilingKeys.has(key)) {
+        structuralProblems.push(`"ceiling.${key}" is declared more than once`);
+        continue;
+      }
+      seenCeilingKeys.add(key);
+      // Strict booleans: YAML would accept `yes`/`'false'`; a policy document
+      // must say exactly `true` or `false`, because a coerced value is a value
+      // nobody wrote.
+      if (value !== "true" && value !== "false") {
+        structuralProblems.push(
+          `"ceiling.${key}" must be exactly true or false, got ${JSON.stringify(value)}`,
+        );
+        continue;
+      }
+      const parsed = value === "true";
+      if (key === "allowed") ceilingAllowed = parsed;
+      if (key === "may_raise") ceilingMayRaise = parsed;
+      if (key === "may_reject") ceilingMayReject = parsed;
       continue;
     }
     if (inDominanceUnestablishable && indent > fieldIndent + 2 && trimmed.startsWith("- ")) {
@@ -214,16 +249,44 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
       continue;
     }
     if (inDominance && indent > fieldIndent) {
-      const match = /^(violated|satisfied):\s*(\S+)\s*$/.exec(trimmed);
-      if (match !== null) {
-        if (match[1] === "violated") dominanceViolated = match[2] ?? null;
-        if (match[1] === "satisfied") dominanceSatisfied = match[2] ?? null;
+      const match = /^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/.exec(trimmed);
+      if (match === null) {
+        structuralProblems.push(`dominance contains an unreadable line: ${JSON.stringify(trimmed)}`);
         continue;
       }
-      if (/^unestablishable:\s*$/.test(trimmed)) {
+      const [, key = "", rawValue = ""] = match;
+      const value = rawValue.trim();
+      if (key === "unestablishable") {
+        if (value !== "") {
+          structuralProblems.push('"dominance.unestablishable" must be a list, not a scalar');
+          continue;
+        }
+        if (seenDominanceKeys.has(key)) {
+          structuralProblems.push('"dominance.unestablishable" is declared more than once');
+          continue;
+        }
+        seenDominanceKeys.add(key);
         inDominanceUnestablishable = true;
         continue;
       }
+      if (!DOMINANCE_SCALARS.has(key)) {
+        structuralProblems.push(
+          `unknown field "dominance.${key}" (a misspelt or invented field would otherwise be ignored)`,
+        );
+        continue;
+      }
+      if (seenDominanceKeys.has(key)) {
+        structuralProblems.push(`"dominance.${key}" is declared more than once`);
+        continue;
+      }
+      seenDominanceKeys.add(key);
+      if (value === "") {
+        structuralProblems.push(`"dominance.${key}" must have a value`);
+        continue;
+      }
+      if (key === "violated") dominanceViolated = value;
+      if (key === "satisfied") dominanceSatisfied = value;
+      continue;
     }
     if (currentList !== null && indent > fieldIndent && trimmed.startsWith("- ")) {
       lists.get(currentList)?.push(trimmed.slice(2).trim());

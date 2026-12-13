@@ -113,6 +113,23 @@ What the code does now:
   reports them all at once. A rejected document is `unreadable` — an outcome that
   caps the verdict — never a crash and never a silent default.
 
+**Round 2** found the same class of hole one level down: the nested `ceiling` and
+`dominance` blocks had their own lax branch that `continue`d on anything
+key-shaped. `may_rejct: true` vanished, and `may_raise: 'false'` was coerced to
+`false` because any non-`"true"` string was read as false. Nested blocks are now
+held to the same standard as the top level:
+
+- only known keys (`allowed`, `may_raise`, `may_reject` / `violated`,
+  `unestablishable`, `satisfied`), everything else is reported;
+- no repeated keys, at any depth;
+- booleans must be exactly `true` or `false` — a quoted or YAML-ish value is
+  rejected rather than coerced, because a coerced value is a value nobody wrote;
+- `dominance.unestablishable` must be a list, not a scalar.
+
+The lesson generalises: fixing "unknown keys are ignored" at one level does not
+fix it at the next one, and a parser whose strictness is per-branch will have a
+branch that forgot.
+
 The two validators still do different jobs, and the strictness above is applied
 on both sides where each can see the problem: CB catches internal incoherence in
 every profile; the gateway catches disagreement with the code.
