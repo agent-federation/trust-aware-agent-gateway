@@ -127,9 +127,9 @@ is what establishes the data's origin:
 
 - demo path (default): built-in entries, existing rules, `accepted` reachable;
 - runtime path (`targetRegistryPath`): entries are capped at `needs_review` by
-  the policy (`VerdictCeiling` in `src/policy.ts`), are limited to
-  `attestation: "none"` until #23, and fail closed if the registry cannot be
-  read — never falling back to the built-in list.
+  the policy (`VerdictCeiling` in `src/policy.ts`) unless their evidence is
+  verified by a detached signature (below), and fail closed if the registry
+  cannot be read — never falling back to the built-in list.
 
 Built-in entries also pin the **sha256 of their evidence fixture**
 (`evidenceDigest`), verified over the bytes read by `readTargetEvidence` before
