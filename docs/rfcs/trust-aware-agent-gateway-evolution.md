@@ -623,7 +623,32 @@ report_authentication = {
 }
 ```
 
-  The signature key MUST be the verifier's authorized key in local trust configuration, distinct from the gateway and requester. `report_authentication` is excluded from the signed body. Any change to any report body field changes `verifier_report_digest` and invalidates the signature. A report with a correct implementation pin but a substituted body is rejected as `report_authentication_invalid`.
+  Exact signature input (normative):
+
+```text
+signature_input = PAE(signed_payload_type,
+                      UTF8(JCS(report_body_without_authentication)))
+PAE(type, payload) = "DSSEv1" SP <len(type)> SP <type> SP
+                     <len(payload)> SP <payload>
+SP = 0x20; lengths are ASCII decimal BYTE lengths.
+signature = Ed25519.Sign(private_key, signature_input)
+```
+
+  `signed_digest = verifier_report_digest` is a commitment to the same body, not the bytes signed. A verifier recomputes `signature_input` from the canonical body and verifies it; it does not verify `signed_digest` alone.
+
+  Key authorization: the key is valid for a report only if a local `verifier_trust_entry` matches all of:
+
+```text
+verifier_trust_entry = {
+  verifier_id, allowed_versions[], allowed_implementation_digests[],
+  key_id, public_key, algorithm, allowed_report_types[],
+  allowed_claims[], not_before, not_after, revocation_refs[]
+}
+```
+
+  The entry must match the report's `verifier_id`, `verifier_version`, `implementation_digest`, and `claims_checked ⊆ allowed_claims`. A key authorized for another verifier id or another implementation digest is not authorized, even if the signature is cryptographically valid.
+
+  `report_authentication` is excluded from the signed body. Any change to any report body field changes `verifier_report_digest` and `signature_input` and invalidates the signature. A report with a correct implementation pin but a substituted body is rejected as `report_authentication_invalid`.
 
   **Basis scope and reuse.** A basis has a scope that depends on its class; reuse requires the same scope and an applicable assertion property:
 
@@ -635,7 +660,7 @@ report_authentication = {
 | `binding-attestation` | `evidence_specific` | `(evidence_digest)` |
 | `verifier-report` | `correction_specific` | `(correction_basis_digest, input_evidence_digests)` |
 
-  Reuse is permitted when `(assertion property, subject, basis_scope)` matches. `evidence_digest` must match only for evidence-specific and correction-specific bases, because reusable configuration bases are shared across evidence and corrections by design. A reusable basis applied to a different subject/object is rejected as `basis_scope_mismatch`; a correction-specific basis used in another correction is rejected likewise. Replaying the same correction is idempotent. The basis must be committed before the correction (`basis_seq < correction.seq`).
+  Reuse is permitted when `(assertion property, subject, basis_scope)` matches. `evidence_digest` must match only for evidence-specific and correction-specific bases, because reusable configuration bases are shared across evidence and corrections by design. A reusable basis applied to a different subject/object is rejected as `basis_scope_mismatch`; a correction-specific basis used in another correction is rejected likewise. Replaying the same correction is idempotent. The basis must be committed before the correction (`basis_seq < correction.seq`). Reuse never carries trust forward: at every application the verifier revalidates the current trust configuration, key validity and revocation for the applicable time, and a changed configuration can make a previously reusable basis unusable.
 
   **Acyclic construction (normative order).**
 
@@ -673,13 +698,27 @@ report_authentication = {
 
   Verifier-report authentication: `local-signature` is the **only** permitted method for `report_authentication`; it can never be `independent-verifier-report` or `pin-revision-match`. A verifier implementation pin is an additional identity check only and never authenticates report contents or substitutes for the report signature.
 
-  Key lifecycle and applicable time: the signature key is evaluated at two distinct times. (1) *Attestation time* (`issued_at`): the key must satisfy `not_before <= issued_at < not_after` and must not have been revoked with an effective time at or before `issued_at`; otherwise the report was never authentically issued and the reason is `report_authentication_invalid`. (2) *Verification time* (`policy_time` of the correction): a key revoked after attestation leaves the report historically authentic but not currently trusted; v1 applies the conservative rule that a currently revoked key makes the report unusable (`report_authentication_invalid`). If revocation status cannot be established at either time, the reason is `correction_unverifiable`, not invalid. Historical and current verdicts are recorded separately.
+  Key lifecycle and applicable time: the signature key is evaluated at two distinct times, both recorded in the basis as
+
+```text
+key_verdict = {
+  historical: { result, checked_at: issued_at, trust_config_digest,
+                revocation_as_of },
+  current:    { result, checked_at: evaluation_time, trust_config_digest,
+                revocation_as_of }
+}
+result = "valid" | "revoked" | "expired" | "not_yet_valid" | "unknown"
+```
+
+  `evaluation_time` is the frozen policy time of the correction evaluation, as defined in Section 8.1; it is recorded in the DecisionRecord and reused verbatim for replay. It is not the ledger read time or the process time. `key_verdict` is outside the signed report body and is included in the basis digest.
+
+  Rules: (1) *Historical*: at `issued_at`, the key must satisfy `not_before <= issued_at < not_after` and must not have been revoked with an effective time at or before `issued_at`; otherwise the report was never authentically issued (`report_authentication_invalid`). (2) *Current*: a key revoked after attestation is historically authentic but not currently trusted; v1 conservatively makes the report unusable (`report_authentication_invalid`). (3) If either verdict is `unknown` because key or revocation evidence is unavailable, the reason is `correction_unverifiable`, not invalid. (4) The two verdicts are stored separately and never collapsed.
 - **Binding protocol.** `binding_claim(property, evidence, subject) = {schema, property, evidence_digest, subject_kind, subject_id, subject_revision, subject_artifact_digest, bound_native_ids: [sorted], protocol_version}`; `binding_digest = H(DS("tagw.binding-claim.v1") || JCS(binding_claim))`. Verification recomputes it from the evidence and the subject record and requires equality with the attested digest.
   - `evidence_to_source`: every `bound_native_id` must match a native identifier declared by the source record, and the evidence payload digest must match the source artifact's recorded content digest. The binding is `verified` only if the attestation is authenticated; otherwise it is at best `declared`.
   - `evidence_to_adapter`: the adapter artifact digest must equal the attested one, and the adapter must attest that it produced `evidence_digest`. A digest of adapter code proves identity of code, not that this code produced this observation; without a production attestation the binding is `declared`.
   - A binding that cannot be established is `unavailable` and cannot support covering a healthy trusted record.
-- **Fail-closed rules.** Missing fields, unsupported method, method/basis mismatch, failed authentication, or unresolved binding ⇒ the correction is **not applied** and `correction_unverifiable` is reported; the high-water is unchanged. Declared-only provenance is never promoted. A deployment policy cannot override failed or unavailable mandatory verification.
-- **Disposition and reason are separate.** `correction_disposition = applied | not_applied`; `reason_code` is one of `correction_invalid` (authentic available evidence that does not establish the defect predicate, or an overlay constraint failure), `correction_unverifiable` (evidence missing, unauthenticated, mismatched or unresolved), `duplicate_coverage`, `basis_scope_mismatch`, `witness_not_trusted`, `witness_order_invalid`, `witness_not_available_at_correction`, `circular_evidence`. Only `applied` changes the overlay.
+- **Fail-closed rules.** Missing fields, unsupported method, method/basis mismatch, or unresolved binding ⇒ the correction is **not applied** and `correction_unverifiable` is reported. A proven signature, key-authorization or key-lifecycle failure ⇒ not applied and `report_authentication_invalid`. When the failure cannot be classified because key status or evidence is unavailable ⇒ `correction_unverifiable`. In all cases the high-water is unchanged. Declared-only provenance is never promoted. A deployment policy cannot override failed or unavailable mandatory verification.
+- **Disposition and reason are separate.** `correction_disposition = applied | not_applied`; `reason_code` is one of `correction_invalid` (authentic available evidence that does not establish the defect predicate, or an overlay constraint failure), `correction_unverifiable` (evidence missing, unauthenticated, mismatched or unresolved), `report_authentication_invalid` (the report signature or key authorization/lifecycle check failed), `duplicate_coverage`, `basis_scope_mismatch`, `witness_not_trusted`, `witness_order_invalid`, `witness_not_available_at_correction`, `circular_evidence`. Only `applied` changes the overlay.
 - **Bounded exception.** Declared-only authentication is permitted only for corrections covering records already carrying `clock_trusted: false`, is recorded explicitly in the DecisionRecord, and MUST NOT be used to invalidate a `clock_trusted: true` record with a healthy basis.
 - **Independent verifier duties.** Without gateway-private helpers, it verifies each property assertion separately, recomputes both binding claims, checks method/basis compatibility, validates basis resolution and ordering, checks the verifier report's own authentication and anti-replay binding, and establishes claim validity separately from authentication and integrity.
 - **Negative fixtures.**
@@ -717,6 +756,13 @@ report_authentication = {
 | 29 | Report signature valid, but the signing key is revoked before the applicable verification time | `not_applied` / `report_authentication_invalid` |
 | 30 | Report signature valid, but the key was outside its validity interval at `issued_at` | `not_applied` / `report_authentication_invalid` |
 | 31 | Report signature valid, but key validity or revocation status cannot be established | `not_applied` / `correction_unverifiable` |
+| 32 | Signature bytes are proven wrong | `not_applied` / `report_authentication_invalid` |
+| 33 | Key authorized for a different `verifier_id` | `not_applied` / `report_authentication_invalid` |
+| 34 | Key authorized for a different implementation digest | `not_applied` / `report_authentication_invalid` |
+| 35 | Key historically valid, now revoked | `not_applied` / `report_authentication_invalid`; `key_verdict.historical = valid`, `current = revoked` |
+| 36 | Caller supplies a verification time different from the recorded `evaluation_time` | `not_applied` / `correction_unverifiable`; replay must use the recorded `evaluation_time` |
+| 37 | `signature` basis reused after the trust configuration changed and the key is no longer trusted | `not_applied` / `basis_scope_mismatch` or `report_authentication_invalid` per the revalidation result |
+| 38 | Signature over `signed_digest` bytes instead of the defined PAE input | `not_applied` / `report_authentication_invalid` |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -892,3 +938,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Rev 17 (review P1-A/P1-B/P2): acyclic correction construction with `correction_basis_digest` and a normative computation order; adapter production-attester authentication contract; basis classes and reuse rules; fixture count references reconciled; reviewer-ID collision between the ledger archive finding and the provenance task documented with the `L-` prefix convention.
 - Rev 18 (review report authentication and basis reuse): verifier report has an exact signed preimage (`report_body_without_authentication`), domain-separated digest and mandatory `local-signature`; `pin-revision-match` authenticates only the verifier implementation; basis reuse is defined by class-specific scope rather than a full tuple that included `evidence_digest`; eight further fixtures added.
 - Rev 19 (review report authentication residual): removed the obsolete `pin-revision-match` alternative for report authentication; `local-signature` is the only permitted method; key-validity and revocation applicable-time semantics defined with historical versus current verdicts; three key-lifecycle fixtures added.
+- Rev 20 (review report authentication and basis reuse residual): exact Ed25519 signature input defined via DSSE PAE; `report_authentication_invalid` added to the closed reason enum with explicit classification precedence; `policy_time` replaced by the defined `evaluation_time`; `key_verdict` structure for historical/current results specified; verifier trust-entry authorization mapping formalized; basis reuse now requires revalidation of current trust; eight further fixtures added.
