@@ -513,7 +513,17 @@ export type VerdictIdentityEntry =
       readonly established: boolean;
       readonly policyVersion: string;
     }
-  | { readonly kind: "unusable"; readonly path: string; readonly failure: string };
+  | {
+      readonly kind: "unusable";
+      readonly path: string;
+      /**
+       * SHA-256 of the file's raw bytes, or `null` when the file could not be
+       * read. The bytes, not the parsed value: two different malformed documents
+       * at one path must not share an identity.
+       */
+      readonly sourceDigest: string | null;
+      readonly failure: string;
+    };
 
 /**
  * Canonical identity string for the verdict set.
@@ -529,7 +539,7 @@ export function verdictIdentityOf(entries: readonly VerdictIdentityEntry[]): str
     const keyOf = (entry: VerdictIdentityEntry) =>
       entry.kind === "checked"
         ? `${entry.assessorId}\u0000${entry.claim}\u0000${entry.verdictDigest}`
-        : `\u0001${entry.path}\u0000${entry.failure}`;
+        : `\u0001${entry.path}\u0000${entry.sourceDigest ?? "unreadable"}\u0000${entry.failure}`;
     return keyOf(left).localeCompare(keyOf(right));
   });
   return canonicalize(sorted);
@@ -1145,8 +1155,15 @@ export async function evaluateDelegation(
           attestation: entry.attestation,
         }));
   for (const relative of config.assessorVerdictPaths ?? []) {
+    // Read the bytes ONCE and digest them before parsing (audit P2-2 on #57).
+    // A path and an error class are not an identity: two different corrupt files
+    // at the same path both raise SyntaxError, so without the source digest the
+    // decision would claim to be reproducible over inputs it never bound.
+    let sourceDigest: string | null = null;
     try {
-      const verdict = parseVerdict(JSON.parse(readFileInsideRoot(REPO_ROOT, relative)) as unknown);
+      const source = readFileInsideRoot(REPO_ROOT, relative);
+      sourceDigest = `sha256:${createHash("sha256").update(source).digest("hex")}`;
+      const verdict = parseVerdict(JSON.parse(source) as unknown);
       // The registry answers "may this key speak for this assessor?" — the
       // question a valid signature alone cannot answer.
       const verification = verifyVerdict(verdict, verdictSubject, undefined, registrations);
@@ -1174,6 +1191,10 @@ export async function evaluateDelegation(
       verdictIdentityEntries.push({
         kind: "unusable",
         path: relative,
+        // The bytes that were actually there. `null` means the file could not be
+        // READ at all (missing, outside the root, unreadable) — also deterministic,
+        // and distinct from "read fine, did not parse".
+        sourceDigest,
         failure: error instanceof Error ? error.name : "unknown",
       });
       checks.push(

@@ -244,6 +244,18 @@ that "nobody won" is stated rather than inferred from silence.
 
 ### Identity
 
+Two inputs that must never collapse into one id:
+
+- an assessor's **key binding** (`keyId`) is part of the registry digest, so
+  re-binding an assessor changes the registry identity — and therefore the
+  decision id — even when the verdict under evaluation belongs to someone else.
+  The binding decides which pinned key speaks for whom; a digest that ignored it
+  would let two different trust configurations share one id.
+- an **unusable** verdict is bound by the SHA-256 of its raw bytes, not by its
+  path and error class. Two different malformed documents at one path can produce
+  identical diagnostics and identical error names, and without the byte digest
+  they would share a decision id.
+
 Every verdict the evaluation was asked about — including ones that failed to load
 — is bound into `decisionId`: assessor id, key id, verdict and payload digests,
 signature status, authorization, attribution, subject binding, established flag,

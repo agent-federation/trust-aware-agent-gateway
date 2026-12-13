@@ -298,6 +298,11 @@ export function parseAssessorRegistry(
  * field of any entry changes it — including a `trustBasis` rewrite or a new
  * `publicKey` that leaves the id list identical.
  *
+ * `keyId` is part of it (audit P2-1 on #57): it decides which PINNED key speaks
+ * for an assessor. Re-binding assessor B to a different key changes what every
+ * future verdict from B can establish, so it must change the registry's identity
+ * even when the verdict being evaluated belongs to assessor A.
+ *
  * The version is part of the hash on purpose (audit P3 on #40). Entries that
  * are byte-identical mean different things under different schema versions — a
  * v2 could add a defaulted field, narrow `attestation`, or relax the key rule —
@@ -313,6 +318,9 @@ export function assessorRegistryIdentity(version: string, assessors: readonly As
     trustBasis: assessor.trustBasis,
     addedBy: assessor.addedBy,
     publicKey: assessor.publicKey,
+    // The binding that makes attribution possible: without it the identity would
+    // stay the same while the mapping from assessor to trusted key changed.
+    keyId: assessor.keyId,
     attestation: assessor.attestation,
     ...(assessor.notes === undefined ? {} : { notes: assessor.notes }),
   }));

@@ -11,6 +11,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
 import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
+import { assessorRegistryIdentity } from "../src/assessors.js";
 import {
   type AssessorRegistration,
   isValidAssertedAt,
@@ -135,9 +136,11 @@ function payloadFor(overrides: Partial<VerdictPayload> = {}): VerdictPayload {
 const demoVerdict = (name: string): SignedVerdict =>
   parseVerdict(JSON.parse(readFileSync(path.join(REPO_ROOT, "fixtures/verdicts", name), "utf8")) as unknown);
 
-function writeInRepo(relative: string, value: unknown): string {
+function writeInRepo(relative: string, value: unknown, raw?: string): string {
   const absolute = path.join(REPO_ROOT, relative);
-  writeFileSync(absolute, JSON.stringify(value, null, 2));
+  // `raw` writes exact bytes: some tests need malformed text, which cannot be
+  // produced through JSON.stringify.
+  writeFileSync(absolute, raw ?? JSON.stringify(value, null, 2));
   temporaryPaths.push(absolute);
   return relative;
 }
@@ -708,6 +711,192 @@ describe("#57 audit P1: two independent assessors, disagreeing for real", () => 
       );
       expect(result.assessorDisagreement).toBeUndefined();
       expect((result.assessorVerdicts ?? []).every((verdict) => verdict.established)).toBe(true);
+    },
+    120_000,
+  );
+});
+
+// ---- audit round 2: P2-1 registry digest binds keyId ---------------------
+
+describe("#57 audit 2 P2-1: the registry digest binds the assessor→key mapping", () => {
+  const registryEntry = (overrides: Record<string, unknown> = {}) => ({
+    id: "domain:assessor.a",
+    kind: "third-party" as const,
+    trustBasis: "a basis",
+    addedBy: "a test",
+    publicKey: null,
+    keyId: "demo:assessor-a-2026-12",
+    attestation: "detached-signature" as const,
+    ...overrides,
+  });
+
+  test("the same registry yields the same digest", () => {
+    const one = assessorRegistryIdentity("assessors:local:v1", [registryEntry() as never]);
+    const two = assessorRegistryIdentity("assessors:local:v1", [registryEntry() as never]);
+    expect(one).toBe(two);
+  });
+
+  test("changing ONLY the key binding changes the digest", () => {
+    // The binding decides which pinned key speaks for this assessor. If it is
+    // not in the digest, the registry identity would stay the same while that
+    // mapping quietly changed.
+    const original = assessorRegistryIdentity("assessors:local:v1", [registryEntry() as never]);
+    const rebinding = assessorRegistryIdentity("assessors:local:v1", [
+      registryEntry({ keyId: "demo:assessor-b-2026-12" }) as never,
+    ]);
+    const removed = assessorRegistryIdentity("assessors:local:v1", [registryEntry({ keyId: null }) as never]);
+    expect(rebinding).not.toBe(original);
+    expect(removed).not.toBe(original);
+  });
+
+  integrationTest(
+    "a re-binding of ANOTHER assessor still changes the decision id",
+    async () => {
+      // The audit's precise point: the verdict under evaluation belongs to A, and
+      // we re-bind B. The decision must still differ, because what B can establish
+      // in this evaluation changed.
+      //
+      // Uses a TEMPORARY registry, never the checked-in fixture: `afterEach` deletes
+      // everything a test registered, and pointing it at `fixtures/assessors.json`
+      // made this test delete the repository's own registry. A test may not own a
+      // file the product depends on.
+      const original = readFileSync(path.join(REPO_ROOT, "fixtures/assessors.json"), "utf8");
+      const rebound = JSON.parse(original) as { assessors: { id: string; keyId: string | null }[] };
+      for (const entry of rebound.assessors) {
+        if (entry.id === "domain:assessor.b") entry.keyId = "demo:assessor-a-2026-12";
+      }
+      const reboundPath = writeInRepo("fixtures/assessors.rebound.tmp.json", rebound);
+
+      const before = await evaluateDelegation(
+        request(),
+        config({ assessorVerdictPaths: ["fixtures/verdicts/assessor-a-identity-binding.json"] }),
+      );
+      const after = await evaluateDelegation(
+        request(),
+        config({
+          assessorVerdictPaths: ["fixtures/verdicts/assessor-a-identity-binding.json"],
+          assessorRegistryPath: reboundPath,
+        }),
+      );
+
+      // The verdict belongs to A, whose binding did not change — yet the decision
+      // differs, because the trust configuration it was computed under differs.
+      expect(after.decisionId).not.toBe(before.decisionId);
+      // The fixture itself is untouched: this test owns only its own file.
+      expect(readFileSync(path.join(REPO_ROOT, "fixtures/assessors.json"), "utf8")).toBe(original);
+    },
+    120_000,
+  );
+});
+
+// ---- audit round 2: P2-2 unusable verdicts bind their raw bytes ----------
+
+describe("#57 audit 2 P2-2: a broken verdict is identified by its BYTES", () => {
+  integrationTest(
+    "two unusable verdicts with IDENTICAL diagnostics still differ",
+    async () => {
+      // The audit's point, sharpened. Two documents at one path, valid JSON, both
+      // refused with the exact same diagnostic text ("payload has unknown field
+      // zz") — only the bytes differ. Path, error class and diagnostics are all
+      // identical, so WITHOUT the source digest the decision ids collapse.
+      //
+      // Verified by defect reintroduction: with the source digest forced to null,
+      // both runs produced the SAME id. That is the reproducibility hole.
+      const document = (marker: number) =>
+        JSON.stringify({
+          payload: {
+            purpose: VERDICT_PURPOSE,
+            formatVersion: VERDICT_FORMAT_VERSION,
+            assessorId: "domain:assessor.a",
+            targetRef: subject.targetRef,
+            participantId: subject.participantId,
+            identityVersionId: subject.identityVersionId,
+            originVersionId: subject.originVersionId,
+            claim: "identity-binding",
+            claimOutcome: "supports",
+            assertedAt: "2026-12-13T00:00:00.000Z",
+            // An unknown field: refused, but with a message that names only "zz".
+            zz: marker,
+          },
+          keyId: "demo:assessor-a-2026-12",
+          algorithm: "ed25519",
+          signature: "AAAA",
+        });
+
+      const run = async (marker: number) => {
+        writeInRepo("fixtures/verdicts/.same-diagnostic.json", undefined, document(marker));
+        return evaluateDelegation(
+          request(),
+          config({ assessorVerdictPaths: ["fixtures/verdicts/.same-diagnostic.json"] }),
+        );
+      };
+
+      const first = await run(1);
+      const second = await run(2);
+
+      const diagnosticsOf = (result: typeof first) =>
+        result.checks
+          .filter((check) => check.source === "assessor-verdict")
+          .map((check) => check.diagnostics);
+      // Every other field of the decision is identical...
+      expect(diagnosticsOf(first)).toEqual(diagnosticsOf(second));
+      expect(first.decision).toBe("needs_review");
+      // ...and the identities still differ, because the BYTES are bound.
+      expect(first.decisionId).not.toBe(second.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "two different SyntaxError documents do not share an id",
+    async () => {
+      const run = async (body: string) => {
+        writeInRepo("fixtures/verdicts/.corrupt.json", undefined, body);
+        return evaluateDelegation(
+          request(),
+          config({ assessorVerdictPaths: ["fixtures/verdicts/.corrupt.json"] }),
+        );
+      };
+      const broken = await run("{ broken");
+      const nullPayload = await run('{"payload": null}');
+      expect(broken.decision).toBe("needs_review");
+      expect(nullPayload.decision).toBe("needs_review");
+      expect(broken.decisionId).not.toBe(nullPayload.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "the same corrupt bytes at the same path keep the same decision id",
+    async () => {
+      // Determinism in the other direction: identical input, identical identity.
+      const run = async () => {
+        writeInRepo("fixtures/verdicts/.corrupt-stable.json", undefined, "{ broken");
+        return evaluateDelegation(
+          request(),
+          config({ assessorVerdictPaths: ["fixtures/verdicts/.corrupt-stable.json"] }),
+        );
+      };
+      const one = await run();
+      const two = await run();
+      expect(one.decisionId).toBe(two.decisionId);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a MISSING file is identified deterministically too",
+    async () => {
+      const run = () =>
+        evaluateDelegation(
+          request(),
+          config({ assessorVerdictPaths: ["fixtures/verdicts/.absent-forever.json"] }),
+        );
+      const one = await run();
+      const two = await run();
+      // Unreadable is a state, not a crash: same path, same absence, same id.
+      expect(one.decisionId).toBe(two.decisionId);
+      expect(one.decision).toBe("needs_review");
     },
     120_000,
   );
