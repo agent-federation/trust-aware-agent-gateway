@@ -1,0 +1,94 @@
+{
+  "id": "temporal-001",
+  "kind": "temporal-cases",
+  "note": "Epoch-second integers. t_lo/t_hi are the local clock uncertainty interval. u_claim is native claim uncertainty. Expected outcome is the RFC Section 8.2 mapping: ALLOW -> continue, DENY -> rejected, UNKNOWN -> needs_review.",
+  "cases": [
+    {
+      "id": "T01",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "not_before": 900
+    },
+    {
+      "id": "T02",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "not_before": 1005
+    },
+    {
+      "id": "T03",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "not_before": 1010
+    },
+    {
+      "id": "T04",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "not_after": 1005
+    },
+    {
+      "id": "T05",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "not_after": 1000
+    },
+    {
+      "id": "T06",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "observed_at": 900,
+      "max_age": 100
+    },
+    {
+      "id": "T07",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "observed_at": 900,
+      "max_age": 95
+    },
+    {
+      "id": "T08",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "revocation": "effective_before"
+    },
+    {
+      "id": "T09",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "revocation": "unavailable"
+    },
+    {
+      "id": "T10",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "revocation": "effective_after"
+    },
+    {
+      "id": "T11",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 20,
+      "not_before": 1005
+    },
+    {
+      "id": "T12",
+      "t_lo": 1000,
+      "t_hi": 1010,
+      "u_claim": 0,
+      "not_after": 1000,
+      "revocation": "effective_before"
+    }
+  ]
+}

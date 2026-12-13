@@ -1,0 +1,87 @@
+{
+  "id": "fingerprint-001",
+  "kind": "fingerprint-vector",
+  "note": "Mirrors the checkable vector in RFC Section 7.5.1.",
+  "input": {
+    "request": {
+      "task_ref": "task:demo.analysis",
+      "target_ref": "target:demo.analysis-agent",
+      "invocations": [
+        {
+          "id": "INVOKE-001",
+          "payload_kind": "dataset-ref",
+          "relations": {
+            "target_task": "TASK-ANALYSIS"
+          }
+        }
+      ],
+      "policy_profile": "demo.strict",
+      "include_wellknown_observation": null
+    },
+    "evidence_digests": [
+      "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+      "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451"
+    ],
+    "manifest_entries": [
+      {
+        "kind": "policy",
+        "id": "demo.strict",
+        "digest": "urn:hash:sha256:af08a1c640d06273855d5effed69325f201e944f8be52a8f8a41db2f194c5fa8"
+      },
+      {
+        "kind": "request",
+        "id": "tagw.request.v1",
+        "digest": "urn:hash:sha256:393e85428284ac3d051aa739048ef5e4455d04ce5145bde8fbfc5455b09c06f0"
+      },
+      {
+        "kind": "trust",
+        "id": "domain-a/demo",
+        "digest": "urn:hash:sha256:770ce2a0fba9c36e056cbe3e2d9eca09520b4345c3690a8a8a2b68199d45e478"
+      }
+    ],
+    "temporal": {
+      "evaluation_time": "2026-12-12T22:00:00Z",
+      "clock_basis": {
+        "source": "host-utc",
+        "uncertainty_ms": 50,
+        "health": "healthy"
+      },
+      "revocation_as_of": [
+        {
+          "source_id": "review-store",
+          "as_of": "2026-12-12T21:59:00Z",
+          "head_digest": "urn:hash:sha256:577f785dc4e741e5b1ad74928e855d0f81124305ad674338706cbb06919059b5",
+          "availability": "available"
+        }
+      ]
+    },
+    "trust_policy_digest": "urn:hash:sha256:770ce2a0fba9c36e056cbe3e2d9eca09520b4345c3690a8a8a2b68199d45e478",
+    "policy_profile_digest": "urn:hash:sha256:063dcca0ed263fd8bfbf38affb5a676577e0537567ff23d2757a4904c9ae84c0",
+    "outcome": "accepted",
+    "rule_outcomes": [
+      {
+        "rule": "contract",
+        "status": "ok",
+        "basis": "upstream_proof",
+        "reason_code": "CB_BUILD_OK"
+      },
+      {
+        "rule": "identity",
+        "status": "ok",
+        "basis": "upstream_proof",
+        "reason_code": "EXACT_VERSION_MATCH"
+      },
+      {
+        "rule": "provenance",
+        "status": "ok",
+        "basis": "upstream_proof",
+        "reason_code": "REQUIRED_CLAIMS_VERIFIED"
+      }
+    ],
+    "event": {
+      "event_time": "2026-12-12T22:00:01Z",
+      "evaluator_instance_id": "gateway-1",
+      "nonce": "00000000-0000-4000-8000-000000000001"
+    }
+  }
+}

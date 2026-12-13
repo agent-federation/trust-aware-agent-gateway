@@ -1,0 +1,26 @@
+{
+  "schema": "tagw.blind-snapshot/1",
+  "corpus_version": "tagw.conformance/1",
+  "status": "PROPOSED",
+  "source": {
+    "repository": "agent-federation/trust-aware-agent-gateway",
+    "issue": 29,
+    "pull_request": 52
+  },
+  "implementer_sees": [
+    "inputs/*.json",
+    "output.schema.json",
+    "the task section of README.md",
+    "the normative RFC text"
+  ],
+  "implementer_must_not_see": [
+    "vectors/*.json (expected values)",
+    "run.ts",
+    "tools/generate-expected.py",
+    "owner/compare.py",
+    "gateway src/ or tests/",
+    "gateway git history"
+  ],
+  "output_contract": "tagw.blind-output/1",
+  "acceptance": "zero findings from owner/compare.py, with recorded repository, starting commit, implementation commit, language, runtime, command and full output"
+}
