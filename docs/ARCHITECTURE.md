@@ -27,7 +27,8 @@ evaluate_delegation (MCP, src/mcpServer.ts)
        └─ demo.strict policy (src/policy.ts)          pure decision function
 
 discover_agents (MCP, src/mcpServer.ts) — Issue #15, read-only discovery
-  └─ Wellknown live search (src/adapters/wellknownLive.ts)  ranked, evidence-labelled
+  ├─ Wellknown live search (src/adapters/wellknownLive.ts)  ranked, evidence-labelled
+  └─ demo surfaces (src/demoServer.ts)  /mcp (MCP over HTTP), /api/live-candidates
 
 human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
   local acceptance records consulted as explicit evidence by later evaluations
@@ -117,6 +118,38 @@ Mapping rules that the tests enforce:
   trusted assessment, unresolved parents blocking the required proof;
 - optional evidence (`discovery_observation`) never affects the decision and is
   recorded as a limitation when present.
+
+## Target registry: two loading paths (Issue #45)
+
+`src/targetRegistry.ts` holds the built-in registry as **code** (the reviewed
+demo fixtures) and loads a **runtime** registry from a file. The loader that ran
+is what establishes the data's origin:
+
+- demo path (default): built-in entries, existing rules, `accepted` reachable;
+- runtime path (`targetRegistryPath`): entries are capped at `needs_review` by
+  the policy (`VerdictCeiling` in `src/policy.ts`) unless their evidence is
+  verified by a detached signature (below), and fail closed if the registry
+  cannot be read — never falling back to the built-in list.
+
+Built-in entries also pin the **sha256 of their evidence fixture**
+(`evidenceDigest`), verified over the bytes read by `readTargetEvidence` before
+the proof runs: the registry is code, the evidence is a file, and only a digest
+ties the two. A mismatch is an `error` and withholds the proof — never
+`rejected`.
+
+Evidence may additionally be attested by a detached Ed25519 signature
+(#23): `src/signedBundle.ts` verifies the JCS-canonicalised payload
+(`src/canonical.ts`), `src/trustRoots.ts` holds the pinned public keys as code,
+and the orchestrator checks the bundle's target context before the proof runs.
+Verification, key authorization and target binding are separate outcomes; only
+all three together lift the runtime ceiling. Details and key-management
+limitations: `docs/SIGNED-EVIDENCE.md`.
+
+No entry field declares its own origin or trust. `src/pathGuard.ts` confines
+every `evidenceFixturePath` to the repository root (absolute/`..` refused before
+resolution, realpath re-checked afterwards, read through an `O_NOFOLLOW` handle
+whose real path is verified), so the registry cannot become a file-read
+primitive or a TOCTOU escape.
 
 ## Decision semantics (frozen `demo.strict` v0)
 
@@ -216,6 +249,7 @@ lifecycle.
 | `tests/adapters/uiaAdapter.test.ts` | real-library proof evaluation across the acceptance matrix |
 | `tests/adapters/wellknownAdapter.test.ts` | fixture states + policy-level liveness invariants |
 | `tests/adapters/wellknownLive.test.ts` | bounded-fetch contract + live-gated integration test |
+| `tests/liveDiscovery.test.ts` | live-candidates route, switch isolation, MCP over HTTP |
 | `tests/conformance.test.ts` | Issue #25: pure diff (determinism, verbatim, ordering, no invented codes) + real two-run explanation |
 | `tests/orchestrator.test.ts` | end-to-end decisions and response invariants; conformance is additive to them |
 | `tests/mcpServer.test.ts` | MCP protocol surface (`evaluate_delegation`, `discover_agents`) over InMemoryTransport |

@@ -71,7 +71,37 @@ const DiscoverInputSchema = {
 
 type DiscoverInput = { query: string; limit?: number | undefined };
 
-export function createGatewayServer(): McpServer {
+/**
+ * How live discovery reaches the network.
+ *
+ * Injectable so a test can assert the discovery OUTPUT SHAPE without depending on
+ * a public service being up. This is not a test-only convenience: the shape
+ * assertions are about what `discover_agents` returns, and making them depend on
+ * Wellknown's availability made a network hiccup fail a "network-free core"
+ * suite (issue #50). The live path itself is still exercised in the
+ * workflow_dispatch job, where a network failure is an expected outcome.
+ */
+export type LiveDiscoverySearch = typeof searchLiveCandidates;
+
+export interface GatewayServerOptions {
+  /** Overrides the live search. Defaults to the real bounded HTTP client. */
+  readonly liveSearch?: LiveDiscoverySearch;
+  /**
+   * Adapter roots, passed through to the orchestrator.
+   *
+   * Load-bearing in the container: `defaultUiaRoot` searches upward from the
+   * repository for a sibling `uia/` checkout, which exists in a dev workspace
+   * but not in the image, where the pinned checkouts live at `/pins`. Without
+   * these the MCP surface evaluated delegations that the HTTP page had already
+   * accepted, and answered `UIA checkout not found` — a fail-closed answer, but
+   * for the wrong reason.
+   */
+  readonly cbRepoRoot?: string;
+  readonly uiaRoot?: string;
+}
+
+export function createGatewayServer(options: GatewayServerOptions = {}): McpServer {
+  const liveSearch = options.liveSearch ?? searchLiveCandidates;
   const server = new McpServer({ name: GATEWAY_NAME, version: GATEWAY_VERSION });
   server.registerTool(
     "evaluate_delegation",
@@ -101,6 +131,8 @@ export function createGatewayServer(): McpServer {
               : { includeWellknownObservation: input.include_wellknown_observation }),
           },
           {
+            ...(options.cbRepoRoot === undefined ? {} : { cbRepoRoot: options.cbRepoRoot }),
+            ...(options.uiaRoot === undefined ? {} : { uiaRoot: options.uiaRoot }),
             ...(input.explain_conformance === undefined
               ? {}
               : { explainConformance: input.explain_conformance }),
@@ -159,7 +191,7 @@ export function createGatewayServer(): McpServer {
           ],
         };
       }
-      const outcome = await searchLiveCandidates(input.query, {}, input.limit ?? DISCOVERY_LIMIT_MAX);
+      const outcome = await liveSearch(input.query, {}, input.limit ?? DISCOVERY_LIMIT_MAX);
       if (outcome.kind !== "candidates") {
         return {
           content: [

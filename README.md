@@ -15,7 +15,7 @@ invokes the target agent, and never collapses evidence into a trust score.
 
 ## What it does
 
-One MCP tool, `evaluate_delegation`, runs the full pipeline:
+`evaluate_delegation` runs the full pipeline:
 
 1. resolves local `task_ref` / `target_ref` / policy references from checked-in
    registries (no dynamic discovery in the evaluation path);
@@ -263,7 +263,7 @@ no runtime-behavior claims).
 ## Run as an MCP server
 
 ```bash
-bun run start        # stdio MCP server exposing evaluate_delegation
+bun run start        # stdio MCP server exposing evaluate_delegation and discover_agents
 ```
 
 The tool surface is `evaluate_delegation` plus the read-only `discover_agents`
@@ -272,6 +272,20 @@ review is required. `evaluate_delegation` accepts `explain_conformance: true`
 to attach the conformance diff described above.
 
 ## Run the live Wellknown smoke (optional)
+
+**MCP over HTTP.** The hosted demo also exposes the same two tools at `POST /mcp`
+(streamable HTTP, stateless, JSON responses), so any MCP client can call the
+gateway directly:
+
+```sh
+npx @modelcontextprotocol/inspector --url https://gateway.zae.life/mcp
+```
+
+**Live agents from Wellknown.** `GET /api/live-candidates` reads the public
+Wellknown index and shows ranked candidates with `declared` (publisher claims) and
+`observed` (liveness) kept apart. It is **off by default** and never part of the
+evaluation path — ranking is not trust, and discovery never selects a target. See
+[docs/LIVE-DISCOVERY.md](docs/LIVE-DISCOVERY.md).
 
 The core demo is network-free. A bounded read-only live smoke against the
 documented Wellknown HTTP API v1 is strictly opt-in:
@@ -384,6 +398,65 @@ network, so it never gates a push.
 Both canonical repositories are used as **pinned dependencies** with organizer
 approval; their specifications and repositories remain unchanged.
 
+## Runtime registries: registration is not trust
+
+The gateway can evaluate targets it did not ship — through an **explicitly
+separate loading path**, never by a field inside the data.
+
+| Path | Loads | Verdict |
+|---|---|---|
+| **demo** (default) | the built-in registry, compiled from the reviewed demo fixtures | the existing `demo.strict` rules — `accepted` stays reachable |
+| **runtime** (`targetRegistryPath`) | externally supplied registry data | capped at `needs_review` unless the evidence carries a verified detached signature |
+
+Which path ran decides the trust level; an entry cannot declare it. There is no
+`origin`/`trusted`/`evidenceReviewedIn` field and no caller-controlled
+promotion to reviewed content. A runtime entry may declare
+`attestation: "detached-signature"` and name its bundle; anything less than a
+signature that verifies against the pinned trust root **and** an authorized key
+**and** a matching target keeps the cap, because an unchecked claim of
+authenticity is false proof of trust.
+
+The ceiling is applied by the policy, not by an evaluator, so no adapter or
+profile can lift it: every required rule may match and the verdict still stays
+`needs_review`, with the reason and the matched rules both recorded. Runtime
+loading and validation failures fail closed — an unreadable registry is an
+error check and a `needs_review` decision, never a fallback to the built-in
+list. Every `evidenceFixturePath` is confined to the repository root: absolute
+paths and `..` are refused before resolution, the resolved path is re-checked
+(so a symlink inside the repo pointing outside is caught), and the file is read
+through a handle opened with `O_NOFOLLOW` whose real path is verified — the check
+and the read see the same file.
+
+The built-in registry is code, but the evidence it names is a file, and a path
+is not a guarantee about contents. The reviewed demo evidence is therefore
+**content-pinned**: each built-in entry carries the sha256 of the fixture it
+points at, verified against the bytes actually read before any proof runs. A
+modified demo fixture makes the demo path refuse to evaluate — an evaluation
+error, not `rejected`, because a replaced document is not a finding about the
+target. (Runtime entries may pin too; a pin is about content integrity, and says
+nothing about who authored the content — that is what the signature below is
+for.)
+
+Runtime evidence may be attested by an **Ed25519 detached signature**
+(`attestation: "detached-signature"`, see [docs/SIGNED-EVIDENCE.md](docs/SIGNED-EVIDENCE.md)).
+A valid signature from a key that is *authorized* for the scope — and whose
+bundle describes *this* target — removes the `needs_review` ceiling; it does not
+make the evidence true and cannot produce `accepted` on its own. Signature
+verification, key authorization and target binding are reported as three
+separate outcomes. The public keys are code (`src/trustRoots.ts`), never registry
+data: a registry must not be able to certify itself. The gateway only verifies —
+it never holds a signing key.
+
+Known limitation, stated plainly: the key set is static for the build. No
+rotation, no revocation, no expiry. A compromised key is compromised until a
+release removes it.
+
+The governing invariant: **the origin of data is established by the controlled
+loading boundary, never by the data's own declaration** — registration is not
+trust, and declared evidence is not verified evidence. To that: **path
+containment is not content integrity**, so the demo path evaluates the reviewed
+bytes it pins, not whatever currently sits at the reviewed path.
+
 ## Trust basis (read this)
 
 - **Who may vouch is data, not code** (Issue #22). The trusted assessors come
@@ -408,8 +481,9 @@ approval; their specifications and repositories remain unchanged.
   built-in anchor.
 - Adding a real assessor is not just an id in a JSON file: an entry whose
   assessments are unsigned says `attestation: "none"`, and a signed one must
-  name its key. Verifying those signatures is #23 (signed evidence bundles) —
-  until then the registry records the claim, it does not prove it.
+  name its key. Signature verification exists (#23) and is used for **target
+  evidence**; assessor verdicts are not yet wired through it, so the registry
+  still records that claim rather than proving it.
 - `demo.strict` v0 configures no UIA `conflictPredicate`: contested status is
   unreachable by design. Introducing one requires a documented, domain-specific
   contradiction rule.

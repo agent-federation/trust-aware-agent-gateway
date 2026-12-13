@@ -19,10 +19,22 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+// MCP over HTTP: the same tools the stdio server exposes, reachable from the
+// hosted demo. Imported here rather than in liveDiscovery because the MCP surface
+// is a demo concern, not part of the evaluation path.
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from "./assessors.js";
 import { type AuditRecord, FileAuditLedger, verifyChain } from "./audit.js";
+import {
+  LIVE_DISCOVERY_FLAG,
+  LIVE_LIMITATIONS,
+  liveCandidates,
+  liveDiscoveryEnabled,
+} from "./liveDiscovery.js";
+import { createGatewayServer as createMcpGatewayServer } from "./mcpServer.js";
 import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
 import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs } from "./registry.js";
+import { deploymentEnvironment } from "./trustRoots.js";
 
 export const DEMO_SERVER_VERSION = "0.1.0";
 
@@ -208,10 +220,26 @@ export function resolveAdapterRoots(
 /** The demo never opts into live Wellknown; the fixture bundle is the source. */
 export function demoEnvironmentProblems(env: Record<string, string | undefined>): readonly string[] {
   const problems: string[] = [];
-  if (env.GATEWAY_WELLKNOWN_LIVE === "1") {
+  // The demo used to REFUSE to start with live discovery enabled, because the
+  // core demo is network-free. Live candidates are now a separate route behind
+  // this same switch, and it can reach nothing the evaluation path touches — but
+  // the promise still needs an owner, so enabling it requires acknowledging what
+  // it is (see docs/LIVE-DISCOVERY.md): a live INDEX, not evaluation evidence.
+  if (env.GATEWAY_WELLKNOWN_LIVE === "1" && env.GATEWAY_WELLKNOWN_LIVE_ACK !== "1") {
     problems.push(
-      "GATEWAY_WELLKNOWN_LIVE=1 is set, but the hosted demo is network-free by design; unset it.",
+      "GATEWAY_WELLKNOWN_LIVE=1 enables the /api/live-candidates route, which reads the public " +
+        "Wellknown index over the network. The three delegation scenarios stay on the fixture " +
+        "bundle and are unaffected; set GATEWAY_WELLKNOWN_LIVE_ACK=1 to confirm you want the " +
+        "live index shown alongside them.",
     );
+  }
+  // Issue #23: the trust environment decides which trust roots are accepted, so
+  // an unset one must stop the server at startup rather than surface as a failed
+  // evaluation later. Checked here so the message names the missing setting.
+  try {
+    deploymentEnvironment(env.GATEWAY_ENVIRONMENT);
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
   }
   return problems;
 }
@@ -432,6 +460,13 @@ export function readAuditView(ledgerPath: string, tail: number): AuditView {
 
 export interface DemoServerDeps {
   /**
+   * Startup environment, defaulting to `Bun.env`. Injectable so a test can prove
+   * startup behaviour (a missing GATEWAY_ENVIRONMENT, live discovery enabled)
+   * without mutating the process environment — which is shared state, and the
+   * variable in question decides which trust roots are accepted.
+   */
+  readonly env?: Record<string, string | undefined>;
+  /**
    * Structured server-side log sink: one JSON object per line, to stderr by
    * default. Injectable so tests can prove that failing evaluations persist
    * their detail to the log while the HTTP body stays sanitised (Issue #38).
@@ -612,6 +647,9 @@ export function createHandler(
   deps: DemoServerDeps = {},
 ): (request: Request) => Promise<Response> {
   const ledgerPath = options.auditLedgerPath ?? path.join(REPO_ROOT, "data", "audit-demo.jsonl");
+  // The same environment startup validated. Reading `Bun.env` here would make the
+  // injected env used by startup and tests invisible to the routes.
+  const env = deps.env ?? (Bun.env as Record<string, string | undefined>);
   const evaluate = deps.evaluate ?? evaluateDelegation;
   const auditView = deps.auditView ?? readAuditView;
   const timeoutMs = options.evaluationTimeoutMs ?? EVALUATION_TIMEOUT_MS;
@@ -920,6 +958,99 @@ export function createHandler(
           }),
         );
       }
+      // Live Wellknown candidates (separate feature, separate switch).
+      //
+      // Off by default and never part of the evaluation path: the core demo must
+      // not gain a network dependency. When the switch is off this route says so
+      // explicitly instead of pretending there are no agents.
+      if (route === "/api/live-candidates") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        if (!liveDiscoveryEnabled(env)) {
+          return toResponse(
+            json(200, {
+              outcome: "disabled",
+              reason: `Live discovery is off in this deployment. Set ${LIVE_DISCOVERY_FLAG}=1 to enable it.`,
+              limitations: LIVE_LIMITATIONS,
+              source: "wellknown.network (public index)",
+              readAt: new Date().toISOString(),
+            }),
+          );
+        }
+        const query = (url.searchParams.get("q") ?? "analysis").trim().slice(0, 80);
+        const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "5", 10);
+        const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 10) : 5;
+        try {
+          return toResponse(json(200, await liveCandidates(query, limit)));
+        } catch (error) {
+          // A network or adapter failure is a state, not a crash and not a
+          // finding about any agent.
+          return toResponse(
+            json(200, {
+              outcome: "error",
+              reason: `Live discovery failed: ${error instanceof Error ? error.name : "unknown"}. The core demo is unaffected.`,
+              limitations: LIVE_LIMITATIONS,
+              source: "wellknown.network (public index)",
+              readAt: new Date().toISOString(),
+            }),
+          );
+        }
+      }
+      // Streamable-HTTP MCP surface (same tools as the stdio server).
+      //
+      // Stateless by design: no session id, so nothing accumulates per client —
+      // a paid-for hosting slot cannot be exhausted by opening many clients. Each
+      // request gets its own server instance, which is what makes that safe.
+      //
+      // The tools are the ones this project actually implements. `evaluate_delegation`
+      // returns a decision and its evidence; it does not certify anyone, and the
+      // endpoint description says so rather than letting the transport imply more.
+      if (route === "/mcp") {
+        if (method !== "POST") {
+          // GET/DELETE belong to a stateful session; there is none here.
+          return toResponse(
+            failure(405, "method_not_allowed", "POST only: this gateway exposes a stateless MCP endpoint."),
+          );
+        }
+        // A Web-standard transport, not the Node one: the demo server is a Fetch
+        // server, so the request is already the right shape and no adapter sits
+        // between the transport and the response.
+        //
+        // Stateless: no session generator, so nothing accumulates per client and
+        // a hosting slot cannot be exhausted by opening sessions. Each request
+        // gets its own server instance, which is what makes that safe.
+        // The same roots the HTTP evaluation path uses. Without them the MCP
+        // surface would rediscover checkouts by walking the filesystem, which
+        // works in a dev workspace and fails in the image.
+        const mcpServer = createMcpGatewayServer({
+          cbRepoRoot: options.cbRepoRoot,
+          uiaRoot: options.uiaRoot,
+        });
+        // `enableJsonResponse`: answer each JSON-RPC request with a plain JSON
+        // body instead of an SSE stream. Streaming buys nothing for a stateless
+        // server whose tools reply in one shot, and the demo server behind a
+        // reverse proxy should not hold connections open for a single answer.
+        const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
+        try {
+          await mcpServer.connect(transport);
+          const response = await transport.handleRequest(request);
+          return response;
+        } catch (error) {
+          return toResponse(
+            failure(
+              500,
+              "mcp_failed",
+              `The MCP request could not be handled (${error instanceof Error ? error.name : "unknown"}).`,
+            ),
+          );
+        } finally {
+          // Close per request: the transport is stateless, and a leaked server
+          // per call would be a slow resource leak under any real traffic.
+          void mcpServer.close().catch(() => undefined);
+          void transport.close().catch(() => undefined);
+        }
+      }
       if (route === "/api/evaluate") {
         if (method !== "POST") {
           return toResponse(failure(405, "method_not_allowed", "POST only."));
@@ -996,7 +1127,10 @@ export function createHandler(
 
 /** Starts the demo server; throws (and does not listen) when the pins are missing. */
 export function startDemoServer(options: DemoServerOptions = {}, deps: DemoServerDeps = {}): DemoServer {
-  const env = Bun.env as Record<string, string | undefined>;
+  // `deps.env` lets a test drive startup without mutating the process
+  // environment: the environment decides which trust roots are accepted, so it
+  // must be possible to test its absence without editing global state.
+  const env = deps.env ?? (Bun.env as Record<string, string | undefined>);
   const problems = demoEnvironmentProblems(env);
   if (problems.length > 0) {
     throw new Error(problems.join(" "));

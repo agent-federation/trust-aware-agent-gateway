@@ -502,6 +502,9 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
         invocations: VALID,
         policyProfile: "demo.strict",
       },
+      targetRegistry: "sha256:tttt",
+      // Issue #23: no signed evidence in this fixture — `null` is a value.
+      signedEvidence: null,
     };
     const withA = decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" });
     const withB = decisionIdFromMaterial({ ...base, trustBasis: "sha256:bbbb" });
@@ -509,6 +512,20 @@ describe("assessor registry: F-02 the decision is bound to the registry's conten
     expect(new Set([withA, withB, without]).size).toBe(3);
     // Deterministic: same material, same id.
     expect(decisionIdFromMaterial({ ...base, trustBasis: "sha256:aaaa" })).toBe(withA);
+    // Issue #23: the signed-evidence context is part of the identity, so two
+    // decisions made under different bundles or trust roots cannot collide.
+    const bundleA = decisionIdFromMaterial({
+      ...base,
+      trustBasis: "sha256:aaaa",
+      signedEvidence: '{"bundleDigest":"sha256:one","keyId":"k1"}',
+    });
+    const bundleB = decisionIdFromMaterial({
+      ...base,
+      trustBasis: "sha256:aaaa",
+      signedEvidence: '{"bundleDigest":"sha256:two","keyId":"k1"}',
+    });
+    expect(bundleA).not.toBe(withA);
+    expect(bundleA).not.toBe(bundleB);
   });
 });
 

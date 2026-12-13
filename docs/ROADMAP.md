@@ -52,19 +52,46 @@ visible and auditable; it does not make it true.
 
 Still open here: a **second** assessor with real (even if only locally signed)
 evidence, so a decision visibly depends on *which* assessor vouched rather than
-on one fixed anchor. That needs #23 for the evidence side.
+on one fixed anchor. The evidence side now exists — #23 landed detached Ed25519
+signatures with a pinned trust root — so this is unblocked; what remains is
+wiring a signed assessor verdict through the same verification the target
+evidence already uses.
 
-### 7. Signed evidence bundles
-Sign the target/assessment fixtures (UIA credentials or detached signatures)
-so `needs_review`-derived human verdicts and trusted assessments are
-cryptographically attributable. Natural synergy: Wellknown has signed task
-receipts (`POST /receipts/verify`) — a delegation could reference a receipt as
-evidence.
+### 6b. Runtime task/target registries — **Phase 1 and 2 implemented (Issues #45, #23)**
+The built-in registry is code and the runtime registry is file-loaded through a
+separate path. Phase 1 capped every runtime entry at `needs_review` because its
+evidence was declared, not verified.
 
-### 8. `demo.strict.local_acceptance` profile
-Full UIA §9 Local Acceptance semantics (accepting domain, context scope,
-grounding assessments, temporal basis, lifecycle + applicability policies) as
-an optional stricter profile, exactly as scoped in Issue #5 decision 5.
+Phase 2 landed with #23: a runtime entry may now declare
+`attestation: "detached-signature"`, and the ceiling is lifted only when the
+bundle's signature verifies against a key in the pinned trust root, that key is
+authorized for the scope, and the bundle describes this very target
+(`src/signedBundle.ts`, `src/trustRoots.ts`). A failure keeps the cap and is an
+`error`, never a `rejected`. See `docs/SIGNED-EVIDENCE.md`.
+
+### 7. Signed evidence bundles — **implemented for target evidence (Issue #23)**
+Target evidence can be attested by a detached Ed25519 signature over an RFC 8785
+(JCS) canonical payload; verification, key authorization and target binding are
+three separate outcomes, and only all three together remove the runtime verdict
+ceiling. Keys are pinned in code, never supplied by a registry.
+
+What is **not** done, and should not be read into it:
+
+- a signature says "these bytes were signed by this key". It does not make
+  evidence true, and it does not by itself produce `accepted`;
+- assessor verdicts are not yet signable — that is the remaining half of #6;
+- the key set is static: no rotation, revocation, expiry or multi-signature
+  (`docs/SIGNED-EVIDENCE.md` states this and the operational consequence);
+- Wellknown's keyed task receipts (`POST /receipts/verify`) need network access
+  and remain unused; the core demo is network-free by design.
+
+### 8. `demo.strict.local_acceptance` profile — **implemented (Issue #24)**
+UIA §9 Local Acceptance semantics (accepting domain, context scope, grounding
+assessments, temporal basis, lifecycle + applicability policies) as an optional
+stricter profile, scoped exactly as issue #5 decision 5. The profile's semantics
+are declared as data in the registry, and human review records feed it as
+`LocalAcceptanceRecord`s; they may satisfy an *insufficient* provenance rule and
+never override a failed or errored one.
 
 ### 9. Contract-conformance diffing — implemented (Issue #25)
 Two CB builds (proposed invocation vs reference example) → explain **what

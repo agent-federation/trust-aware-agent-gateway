@@ -68,9 +68,34 @@ function isRequired(check: EvidenceCheck): check is EvidenceCheck & { check: Req
  * never touches `failed`/`error`/`unavailable` — so `failed` still dominates
  * and missing evidence is never positive, for every profile.
  */
+/**
+ * A ceiling imposed on the verdict by something OUTSIDE the evidence checks.
+ *
+ * Issue #45 (invariant I): a runtime-registry target whose evidence is
+ * `attestation: "none"` can never reach `accepted`, whatever the checks say.
+ * This is deliberately a policy input rather than something an evaluator adds
+ * to its own result: the ceiling is applied where the verdict is computed, so a
+ * new adapter or profile cannot bypass it by simply not knowing about it.
+ */
+export interface VerdictCeiling {
+  /**
+   * The strongest verdict still permitted.
+   *
+   * Narrowed to `needs_review` on purpose (audit F-04): `rejected` would let a
+   * ceiling make a verdict STRICTER than the evidence justifies — turning
+   * needs_review into rejected — which contradicts "a ceiling only lowers".
+   * Allowing a ceiling to reject would also mean a trust-configuration cap could
+   * assert a demonstrable violation that was never demonstrated.
+   */
+  readonly maxDecision: "needs_review";
+  /** Why the ceiling applies. Becomes a reason and a limitation of the decision. */
+  readonly reason: string;
+}
+
 export function evaluatePolicy(
   checks: readonly EvidenceCheck[],
   profileEntry?: Pick<PolicyProfileEntry, "policyProfile" | "revision">,
+  ceiling?: VerdictCeiling,
 ): PolicyEvaluation {
   const matched: PolicyRuleOutcome[] = [];
   const unmet: PolicyRuleOutcome[] = [];
@@ -178,7 +203,23 @@ export function evaluatePolicy(
     decision = "accepted";
   }
 
-  if (decision === "needs_review") {
+  // Issue #45: an external ceiling can only lower the verdict, never raise it.
+  // A demonstrable violation still wins (rejected is already below the ceiling),
+  // and a ceiling can never turn needs_review into accepted.
+  let ceilingApplied = false;
+  if (ceiling !== undefined && decision !== "rejected" && decision !== ceiling.maxDecision) {
+    decision = ceiling.maxDecision;
+    ceilingApplied = true;
+  }
+
+  if (ceilingApplied) {
+    reasons.push(`Verdict capped at ${ceiling?.maxDecision ?? ""}: ${ceiling?.reason ?? ""}`);
+    limitations.push(
+      `The strongest verdict this decision could reach was ${ceiling?.maxDecision ?? ""}, independently of the evidence checks: ${ceiling?.reason ?? ""}`,
+    );
+  }
+
+  if (decision === "needs_review" && !ceilingApplied) {
     reasons.push(
       "Human review is required because required evidence is missing, unavailable or unevaluable.",
     );
