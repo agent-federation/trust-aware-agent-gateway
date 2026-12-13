@@ -125,9 +125,28 @@ EvidenceRef = {
   digest,          // exact bytes, urn:hash:sha256:<hex>
   issuer?,         // copied self-declared domain; not authenticated
   native_id?,      // the document's own identifier, copied verbatim
-  temporal_claims? // copied verbatim native timestamps and their names
+  temporal_claims?,// copied verbatim native timestamps and their names
+  provenance       // see below
 }
 ```
+
+**Declared versus verified provenance.** A provenance assertion is `declared` unless the gateway actually checked it. Nothing may be silently promoted.
+
+```text
+provenance = {
+  native:       { declared: { type, version }, verified: boolean },
+  source:       { declared: { artifact, revision }, verified: boolean },
+  adapter:      { id, version, implementation_digest },
+  dependencies: [{ name, version, digest, verified: boolean }],
+  basis:        "declared" | "verified_by_gateway" | "verified_by_independent_verifier"
+}
+```
+
+- `native` and `source` describe the upstream evidence type/version and the artifact revision it came from.
+- `adapter` identifies the running adapter, not the upstream source.
+- `dependencies` lists the upstream pins the adapter was built against; `verified` is true only if they were checked at runtime against the pinned values.
+- **FACT:** the current gateway does not verify CB/UIA checkout revisions against `docs/pins.json` at runtime, so v1 must report `verified: false` and `basis: "declared"` for those assertions. A self-declared version or issuer is never sufficient to establish authenticity or upstream compatibility.
+- An independent verifier may confirm a declared assertion only from evidence it can check itself (for example a recorded revision plus a reproducible digest), and must label the result accordingly.
 
 - The adapter assigns `evidence_type`, `version` and `source`; they are labels, not normative semantics.
 - `digest` identifies exact bytes. `issuer` is self-declared until authenticated by local trust policy.
@@ -149,7 +168,7 @@ trust_policy = {
 - `default: "deny"` is the local default for **issuer trust**, not an authorization decision: an issuer not listed is not trusted, which normally leads to `UNKNOWN`/`needs_review`, never to a positive result.
 - `keys[]` are local trust anchors (key id, algorithm, public key). Key validity and revocation are evaluated as evidence at the applicable time.
 - `claim_types[]` and `evidence_types[]` scope what the issuer may speak to. Trusting an issuer for identity does not trust its assessments.
-- `conflict.default` applies only if the policy profile does not set its own conflict rule; the profile takes precedence.
+- `conflict.default` is a closed enum: `needs_review | rejected` (default `needs_review`). It applies only to required evidence. An unresolved conflict on required evidence can never produce `accepted`. The policy profile's conflict rules take precedence over this default; neither can weaken the constraints in Section 7.4.
 
 The trust policy is local, versioned and hashed into the DecisionRecord. It is never exchanged as evidence.
 
@@ -161,8 +180,8 @@ policy_profile = {
   rules: [{ id, evidence, requirement, predicate,
             on_failed, on_missing, waivable }],
   decision: { outcomes, precedence, unknown },
-  freshness: { per_evidence_type: { max_age, age_basis, on_missing,
-                                    on_stale, on_unavailable } },
+  freshness: { per_evidence_type: { max_age, age_basis,
+                                    on_missing, on_stale, on_unavailable } },
   conflict: { default, per_claim },
   allow_operator_acceptance: false
 }
@@ -176,7 +195,8 @@ policy_profile = {
 - For `optional` rules, `on_failed`/`on_missing` have no effect: optional evidence never changes the outcome except to be recorded as a limitation.
 - `decision.outcomes` is exactly `[accepted, rejected, needs_review]`. `precedence` MUST be exactly `[rejected, needs_review, accepted]` in v1: `accepted` is strictly last, and a demonstrated violation precedes an unknown condition. `unknown` MUST be `needs_review`.
 - `waivable` has no effect while `allow_operator_acceptance` is false (v1).
-- `conflict` in the profile overrides `trust_policy.conflict`.
+- `conflict.default` and every `conflict.per_claim` value are a closed enum: `needs_review | rejected` (default `needs_review`). Aggregation: evaluate per required claim; a claim-specific rule overrides the default for that claim; the strictest resulting outcome wins by `[rejected, needs_review]`. An unresolved conflict on required evidence can never yield `accepted`, and no rule may select one side of a conflict as the winner.
+- `freshness.per_evidence_type.on_missing`, `on_stale`, `on_unavailable` are closed enums with exactly one permitted value for required evidence: `needs_review`. They are ignored for optional evidence. Configuration cannot turn a temporal `UNKNOWN` into `ALLOW` or into `accepted`.
 - Extended predicates and rule composition beyond this vocabulary are an **OPEN QUESTION** requiring a later profile revision.
 
 **Profile validity constraints (normative, not configurable).** A profile is invalid and MUST be rejected at load if it would permit any of the following:
@@ -186,7 +206,10 @@ policy_profile = {
 3. `accepted` outranking `needs_review` or `rejected` in `precedence`.
 4. `needs_review` outranking `rejected` when a required rule is demonstrably violated.
 5. `on_failed: needs_review` (or any non-`rejected` value) for a required rule.
-6. Any `on_missing`/`on_failed` value that weakens 1–5.
+6. `accepted` from an unresolved conflict on required evidence, or a conflict rule that ignores or picks a winner.
+7. Any freshness-policy value other than `needs_review` for required evidence.
+8. Any value outside a closed enum.
+9. Any `on_missing`/`on_failed`/conflict/freshness value that weakens 1–8.
 
 These constraints are invariants of the gateway, not policy choices. A profile that violates them is not a stricter or more permissive profile; it is malformed.
 
@@ -400,6 +423,22 @@ Conjunction: overall `ALLOW` iff all required items allow; `DENY` if any denies;
 - `DENY` means a required temporal predicate was evaluated and is demonstrably false. It is a required-rule violation and MUST yield `rejected`; profile configuration cannot soften it to `needs_review`.
 - The distinction between a proven false predicate and an unestablishable one is fixed by this RFC, not by the profile.
 
+**Normative temporal verdict to outcome mapping** (for required evidence):
+
+| Case | Temporal verdict | Required final outcome |
+|---|---|---|
+| Valid temporal evidence | `ALLOW` | Rule may be `ok`; continue normal policy |
+| Proven expiration (`t_lo >= not_after`) | `DENY` | `rejected` |
+| Proven `not_before` violation (`t_hi < not_before`) | `DENY` | `rejected` |
+| Confirmed revocation effective at `evaluation_time` | `DENY` | `rejected` |
+| Revocation effective only after `evaluation_time` | `ALLOW` for that time | Record the residual; a current answer requires re-evaluation |
+| Missing temporal claims | `UNKNOWN` | `needs_review` |
+| Unavailable revocation source | `UNKNOWN` | `needs_review` |
+| Stale or unverifiable revocation information | `UNKNOWN` | `needs_review` |
+| Clock uncertainty undeclared or outside bounds | `UNKNOWN` | `needs_review` |
+
+For optional evidence, the verdict is recorded as a limitation and never changes the outcome.
+
 ### 8.3 Conservative comparisons
 
 Native claim timestamps are treated as **exact asserted values** (`u_claim = 0`) unless the native document declares its own uncertainty. Local clock uncertainty `[t_lo, t_hi]` is always applied, and claim uncertainty is applied in the worst-case direction. The verdict is conditional on the presented claims being accurate: the RFC guarantees the comparison, not the truth of the claims.
@@ -428,6 +467,22 @@ Native claim timestamps are treated as **exact asserted values** (`u_claim = 0`)
 - A failed read/verify of the log or of the clock is a required-input failure: `UNKNOWN` -> `needs_review`.
 - Rollback protection is best effort within the local account boundary. v1 does **not** protect against a host administrator or a compromised account that can rewrite local storage and set the clock. That principal is outside the threat model.
 - The process monotonic clock is used only for elapsed time within its lifetime; it is not evidence across restarts.
+
+**Clock contract (normative).**
+
+```text
+clock_contract = {
+  source, uncertainty_ms, max_forward_step_ms,
+  health_check, clock_authority
+}
+```
+
+- `clock_basis.health` is `healthy` only if the read succeeds, `|host_time - high_water|` is within `uncertainty_ms + max_forward_step_ms`, and the process monotonic elapsed time agrees with wall time within the same bound. Without a second independent source the status is `unverified` beyond these checks; it is never `independently_trusted`.
+- An admissible forward step is at most `max_forward_step_ms`; a larger jump yields `UNKNOWN` and does not advance the high-water.
+- `clock_authority` is a configured principal, distinct from the evaluation requester, that may append a `clock_correction` record. A correction MUST contain: the reason, evidence digests (unhealthy observations, bound violations), affected record IDs and their prior `clock_trusted` flags, old and new high-water values, and the authorization reference.
+- A correction MUST NOT lower the high-water below the maximum `evaluation_time` of records with `clock_trusted: true`, and MUST NOT edit historical records. It appends a new record; future evaluations use the corrected value with `corrected_from` referencing the prior value. Records in the corrected interval keep `clock_trusted: false`.
+- Replay of a historical decision uses the recorded values and does not apply later corrections to past records.
+- Not provided: protection against the host administrator or a compromised gateway account, an external trusted time authority, or a global time reference. The uncertainty and forward-step configuration are local trust inputs and may be misconfigured (residual).
 
 ### 8.6 Tests
 
@@ -492,6 +547,25 @@ Any decision-bearing acceptance is a later, separately authorized profile with i
 - Experiment A (two configurations of one implementation) is optional and demonstrates policy isolation only, not interoperability.
 - Unit tests, named test IDs and normative prose are not conformance evidence.
 
+### 12.1 Versioned conformance corpus
+
+The normative contract includes a self-contained, versioned corpus (`tagw.conformance/1`) that an independent implementation can execute using only the published RFC and fixtures. It contains:
+
+1. Canonical input evidence (native documents and their exact bytes).
+2. Expected normalized evidence (`EvidenceRef` and normalized statuses).
+3. Expected temporal verdicts, including each case in the Section 8.2 mapping.
+4. Expected policy outcomes, including conflict and freshness cases.
+5. DecisionRecord preimages and expected canonical serializations.
+6. Expected SHA-256 fingerprints and event identifiers, including the Section 7.5.1 vector.
+7. Negative fixtures: malformed profile (each validity constraint), duplicate/conflicting required claims, unknown issuer, unavailable revocation source, stale/unverifiable revocation, invalid temporal evidence, undeclared clock uncertainty.
+
+Rules:
+
+- The corpus is versioned with the contract; a change to normative behavior requires a corpus version change.
+- The independent verifier MUST NOT import private helpers or internal modules of the reference gateway. If it does, it tests internal consistency, not conformance.
+- Expected values are generated from the normative definitions, not from the reference implementation's output alone; a mismatch is a finding against one of them.
+- The corpus lives in the repository (`docs/rfcs/conformance/` or `fixtures/conformance/`) before the RFC is declared ratifiable.
+
 ## 13. Open questions
 
 - Exact freshness policy per evidence type.
@@ -508,7 +582,12 @@ Any decision-bearing acceptance is a later, separately authorized profile with i
 - [ ] Every normative rule maps to a deterministic test.
 - [ ] The component digest fixture vector in Section 7.5.1 is reproduced by an independent implementation.
 - [ ] The native-to-normalized status mapping in Section 9.1 is implemented and tested.
-- [ ] `review_snapshot_digest` is excluded from the semantic fingerprint.
+- [ ] `review_snapshot_digest` is excluded from the semantic fingerprint; a fixture shows that changing only the review snapshot leaves the fingerprint unchanged.
+- [ ] The conflict and freshness policy enums are validated, and negative fixtures prove a profile cannot weaken fail-closed behavior.
+- [ ] The temporal verdict-to-outcome mapping in Section 8.2 is implemented for every listed case.
+- [ ] The clock contract and `clock_correction` authority are documented and tested, including the correction that cannot lower a trusted high-water.
+- [ ] Declared provenance is distinguished from verified provenance; no adapter reports a pin it did not check.
+- [ ] The versioned conformance corpus in Section 12.1 exists and is executable without reference-gateway internals.
 - [ ] Independent verifier scope agreed.
 - [ ] Implementation authorization remains a separate maintainer decision.
 
@@ -534,3 +613,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Rev 7 (retry scope is internal recovery only): comment 7658210626.
 - Documentation requirement (at-least-once client semantics): comment 7658238393.
 - Rev 8 (auditor F-01–F-05): component digest definitions and fixture vector; temporal DENY fixed to `rejected`; native status mapping; review snapshot excluded from the semantic fingerprint; `evaluation_time` described as local policy time, not an independently trusted timestamp.
+- Rev 9 (PR review F-01–F-07): closed enums and validity constraints for conflict and freshness policy; normative temporal verdict-to-outcome table; clock contract with correction authority and limits; declared-versus-verified evidence provenance; audit-only review snapshot separation reaffirmed; versioned conformance corpus requirements.
