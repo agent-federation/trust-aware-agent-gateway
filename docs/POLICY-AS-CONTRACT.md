@@ -126,9 +126,20 @@ held to the same standard as the top level:
   rejected rather than coerced, because a coerced value is a value nobody wrote;
 - `dominance.unestablishable` must be a list, not a scalar.
 
-The lesson generalises: fixing "unknown keys are ignored" at one level does not
-fix it at the next one, and a parser whose strictness is per-branch will have a
-branch that forgot.
+**Round 3** found the same defect a third time — this time in the line classifier:
+a line its regexes did not match was `continue`d, so `future2: yes` or a bare
+sentence vanished.
+
+Three rounds of the same bug made the pattern undeniable: the parser's grammar
+was scattered across `continue` branches, and every branch could forget. The
+parser was rewritten around a single `classifyLine` that returns one of a fixed
+set of shapes — noise, boundary, scalar, block, item, **unrecognised** — and an
+`unrecognised` line inside a policy entry is a problem by construction. There is
+no branch left that can skip, because there is no branch.
+
+The lesson: fixing "unknown keys are ignored" at one level does not fix it at the
+next one. A parser whose strictness is per-branch will have a branch that forgot;
+the only durable fix is a grammar with no soft path at all.
 
 The two validators still do different jobs, and the strictness above is applied
 on both sides where each can see the problem: CB catches internal incoherence in

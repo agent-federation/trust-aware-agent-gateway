@@ -85,58 +85,140 @@ export type PolicyContractOutcome =
   | { readonly kind: "unreadable"; readonly reason: string };
 
 /**
- * Parses the gateway's own YAML policy document.
+ * The policy document's grammar, in ONE place.
  *
- * Deliberately minimal: the document has a fixed, tiny shape that this project
- * owns and checks, and a general-purpose YAML dependency for one hand-written
- * file would add a parser to the trust boundary for no benefit. The CB build is
- * what validates it properly; this reads the fields the cross-check needs.
+ * Three audits found the same defect three times: unknown keys ignored at the top
+ * level, then ignored inside `ceiling`/`dominance`, then ignored again when a
+ * line did not match a per-branch regex. The cause was a hand-written parser whose
+ * grammar lived in scattered `continue` branches — every branch could forget.
  *
- * Anything it does not understand is an error, never a default: a parser that
- * silently skipped a field would let a declaration pass by being unreadable.
+ * This version makes that impossible by construction: a line inside a policy entry
+ * is classified EXACTLY ONCE, and anything that matches no rule becomes a
+ * problem. There is no branch that skips silently, so there is no branch that can
+ * forget.
+ *
+ * The document is a fixed, tiny shape owned by this repository. It is not general
+ * YAML on purpose: a general parser would accept constructs whose meaning nobody
+ * reviewed, and the point here is that the file can only say what it is allowed
+ * to say.
  */
+type LineKind =
+  /** blank or `#` comment */
+  | { readonly kind: "noise" }
+  /** ends the current policy entry: a sibling entry or a new top-level key */
+  | { readonly kind: "boundary" }
+  /** `key: value` */
+  | { readonly kind: "scalar"; readonly key: string; readonly value: string }
+  /** `key:` opening a nested block */
+  | { readonly kind: "block"; readonly key: string }
+  /** `- item` inside a list */
+  | { readonly kind: "item"; readonly value: string }
+  /** nothing the grammar allows */
+  | { readonly kind: "unrecognised"; readonly why: string };
+
+const KEY = "[A-Za-z_][A-Za-z0-9_-]*";
+
+function classifyLine(line: string, context: { readonly entryIndent: number | null }): LineKind {
+  if (line.trim() === "") return { kind: "noise" };
+  const trimmed = line.trim();
+  if (trimmed.startsWith("#")) return { kind: "noise" };
+  const indent = line.length - line.trimStart().length;
+
+  if (indent === 0 && !/^policies:/.test(trimmed)) return { kind: "boundary" };
+  if (context.entryIndent !== null && indent === context.entryIndent && /^-\s/.test(trimmed)) {
+    // A sibling entry inside the list is a boundary only for the entry being read.
+    return { kind: "boundary" };
+  }
+
+  // Order matters: `- profile: demo.strict` starts an ENTRY and carries a value,
+  // while `- contract` is a plain list item. Trying the pair first keeps the two
+  // apart; trying the item first made every entry look like an anonymous item.
+  const entryPair = new RegExp(`^-\\s*(${KEY}):\\s*(.*)$`).exec(trimmed);
+  if (entryPair !== null) {
+    const [, key = "", rawValue = ""] = entryPair;
+    return { kind: "scalar", key, value: rawValue.trim() };
+  }
+
+  const item = /^-\s+(.*)$/.exec(trimmed);
+  if (item !== null) return { kind: "item", value: (item[1] ?? "").trim() };
+
+  const pair = new RegExp(`^(-?)\\s*(${KEY}):\\s*(.*)$`).exec(trimmed);
+  if (pair === null) {
+    // The audit's case: a line that is neither a pair, nor a list item, nor a
+    // comment. Previously each branch `continue`d; now it is a problem.
+    return {
+      kind: "unrecognised",
+      why: `line is not a "key: value" pair, a list item, a comment or an entry boundary: ${JSON.stringify(trimmed)}`,
+    };
+  }
+  const [, dash = "", key = "", rawValue = ""] = pair;
+  if (dash === "-") {
+    // `- key: value` starts an entry; the caller decides whether that is legal.
+    return { kind: "scalar", key, value: rawValue.trim() };
+  }
+  const value = rawValue.trim();
+  return value === "" ? { kind: "block", key } : { kind: "scalar", key, value };
+}
+
+/** Known keys, by location. Anything else is a problem wherever it appears. */
+const ENTRY_SCALARS = new Set(["profile", "revision"]);
+const ENTRY_LISTS = new Set(["required_rules", "status_vocabulary", "optional_evidence"]);
+const ENTRY_BLOCKS = new Set(["dominance", "ceiling"]);
+const CEILING_KEYS = new Set(["allowed", "may_raise", "may_reject"]);
+const DOMINANCE_SCALARS = new Set(["violated", "satisfied"]);
+
+/** An identifier that cannot read as two values when joined by a separator. */
+const PLAIN_IDENTIFIER = /^[A-Za-z0-9_.:-]+$/;
+
 export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPolicy {
   const lines = text.split("\n");
   const problems: string[] = [];
 
-  // Locate the single policy entity under `policies:`.
-  const start = lines.findIndex((line) => /^policies:\s*$/.test(line));
-  if (start === -1) throw new Error("policy document has no `policies:` list");
+  // ---- 1. locate the list and the entry to read --------------------------
+  const listStart = lines.findIndex((line) => /^policies:\s*$/.test(line));
+  if (listStart === -1) throw new Error("policy document has no `policies:` list");
 
-  // A document may declare several profiles (demo.strict and its
-  // local-acceptance variant share one decision rule). Find the requested one;
-  // the FIRST entry is only a fallback when no profile was named.
+  // An entry begins with a list marker, whether or not it carries a `key: value`
+  // on the same line (`- profile: demo.strict`). Both forms are list markers.
+  const isEntryMarker = (line: string): boolean => /^\s*-\s/.test(line);
   const entryStarts: number[] = [];
   let listIndent: number | null = null;
-  for (let index = start + 1; index < lines.length; index += 1) {
+  for (let index = listStart + 1; index < lines.length; index += 1) {
     const line = lines[index];
-    if (line === undefined || line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    if (line === undefined) break;
+    const kind = classifyLine(line, { entryIndent: null });
+    if (kind.kind === "boundary") break;
+    if (kind.kind === "noise" || kind.kind === "unrecognised") continue;
+    if (!isEntryMarker(line)) continue;
     const indent = line.length - line.trimStart().length;
-    // A top-level key ends the list.
-    if (indent === 0) break;
-    // The first list item fixes the depth of an ENTRY. Deeper items are nested
-    // lists inside an entry (`- contract`), not entries — collecting those was
-    // what made a two-profile document look like one.
-    if (/^-\s/.test(line.trim())) {
-      if (listIndent === null) listIndent = indent;
-      if (indent === listIndent) entryStarts.push(index);
-    }
+    if (listIndent === null) listIndent = indent;
+    if (indent === listIndent) entryStarts.push(index);
   }
   if (entryStarts.length === 0) throw new Error("`policies:` declares no entry");
+
+  const entryIndentOf = (lineIndex: number): number => {
+    const line = lines[lineIndex] ?? "";
+    return line.length - line.trimStart().length;
+  };
+
+  /** The `profile:` of the entry beginning at `lineIndex`, or null. */
   const profileOf = (lineIndex: number): string | null => {
-    for (let index = lineIndex; index < lines.length; index += 1) {
+    const first = lines[lineIndex] ?? "";
+    const inline = /^-\s*profile:\s*(\S+)\s*$/.exec(first.trim());
+    if (inline !== null) return inline[1] ?? null;
+    for (let index = lineIndex + 1; index < lines.length; index += 1) {
       const line = lines[index];
       if (line === undefined) break;
-      const match = /^\s*-?\s*profile:\s*(\S+)\s*$/.exec(line);
+      const indent = line.length - line.trimStart().length;
+      if (indent <= entryIndentOf(lineIndex)) break;
+      const match = /^profile:\s*(\S+)\s*$/.exec(line.trim());
       if (match !== null) return match[1] ?? null;
-      // Stop at the next entry.
-      if (index > lineIndex && /^\s*-\s/.test(line)) break;
     }
     return null;
   };
+
   // A profile ID must identify ONE declaration. Two entries under one id means
-  // the document answers "what is this policy?" twice, and any reader that picks
-  // one of them is guessing.
+  // the document answers "what is this policy?" twice.
   const declaredIds = entryStarts.map((lineIndex) => profileOf(lineIndex));
   const duplicated = declaredIds.filter((id, index) => id !== null && declaredIds.indexOf(id) !== index);
   if (duplicated.length > 0) {
@@ -150,190 +232,195 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
       ? entryStarts[0]
       : entryStarts.find((lineIndex) => profileOf(lineIndex) === profile);
   if (chosen === undefined) {
-    const available = entryStarts
-      .map((lineIndex) => profileOf(lineIndex))
-      .filter(Boolean)
-      .join(", ");
+    const available = declaredIds.filter(Boolean).join(", ");
     throw new Error(`the policy document does not declare profile "${profile}" (declares: ${available})`);
   }
-  const firstEntry = chosen;
-  const firstEntryLine = firstEntry === -1 ? undefined : lines[firstEntry];
-  if (firstEntryLine === undefined) throw new Error("`policies:` declares no entry");
+  const entryIndent = entryIndentOf(chosen);
 
-  const entryIndent = firstEntryLine.length - firstEntryLine.trimStart().length;
-  const fieldIndent = entryIndent + 2;
-
-  // Strictness bookkeeping (audit: the parser claimed fail-closed behaviour it
-  // did not implement). Unknown keys, repeated keys and unexpected nesting are
-  // COLLECTED and rejected together, so a typo cannot be silently dropped.
-  const KNOWN_SCALARS = new Set(["profile", "revision"]);
-  const KNOWN_LISTS = new Set(["required_rules", "status_vocabulary", "optional_evidence"]);
-  const KNOWN_BLOCKS = new Set(["dominance", "ceiling"]);
-  const CEILING_KEYS = new Set(["allowed", "may_raise", "may_reject"]);
-  const seenCeilingKeys = new Set<string>();
-  const DOMINANCE_SCALARS = new Set(["violated", "satisfied"]);
-  const seenDominanceKeys = new Set<string>();
-  const seenKeys = new Set<string>();
-  const structuralProblems: string[] = [];
-
+  // ---- 2. read the entry, classifying every line exactly once ------------
   const scalars = new Map<string, string>();
   const lists = new Map<string, string[]>();
-  let currentList: string | null = null;
-  let dominanceViolated: string | null = null;
-  let dominanceSatisfied: string | null = null;
-  const dominanceUnestablishable: string[] = [];
-  let inDominance = false;
-  let inDominanceUnestablishable = false;
+  let block: "dominance" | "ceiling" | null = null;
+  let listKey: string | null = null;
+  let inUnestablishable = false;
+  const seenTop = new Set<string>();
+  const seenNested = new Set<string>();
   let ceilingAllowed: boolean | null = null;
   let ceilingMayRaise: boolean | null = null;
   let ceilingMayReject: boolean | null = null;
-  let inCeiling = false;
+  let dominanceViolated: string | null = null;
+  let dominanceSatisfied: string | null = null;
+  const dominanceUnestablishable: string[] = [];
 
-  for (let index = firstEntry; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (line === undefined || line.trim() === "" || line.trimStart().startsWith("#")) continue;
-    const indent = line.length - line.trimStart().length;
-    const trimmed = line.trim();
-    // Another policy entry begins here: this one has ended. The test is on the
-    // INDENT alone — a nested list item (`- contract`) sits deeper than the
-    // entry marker, while a sibling entry sits at exactly `entryIndent`. Using
-    // `<=` would also stop on the first list item of the current entry.
-    if (index !== firstEntry && indent === entryIndent && /^-\s/.test(trimmed)) break;
-    // A new top-level key outside the list ends the whole document section.
-    if (indent === 0 && !/^policies:/.test(trimmed)) break;
+  const fail = (line: number, why: string): void => {
+    problems.push(`line ${line + 1}: ${why}`);
+  };
 
-    // A deeper line belongs to the block we are inside.
-    //
-    // AUDIT ROUND 2: this branch used to swallow anything syntactically
-    // key-looking and `continue`, so `may_rejct: true` — a typo — vanished, and
-    // so did `may_raise: 'false'`, which silently became `false` because any
-    // non-"true" string was coerced. Both produced `verified` for a document
-    // that said something else. A nested block is now held to the same standard
-    // as the top level: known keys only, no repeats, real booleans only.
-    if (inCeiling && indent > fieldIndent) {
-      const match = /^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/.exec(trimmed);
-      if (match === null) {
-        structuralProblems.push(`ceiling contains an unreadable line: ${JSON.stringify(trimmed)}`);
-        continue;
+  for (let index = chosen; index < lines.length; index += 1) {
+    const raw = lines[index] ?? "";
+    if (index === chosen) {
+      // The entry marker line. `- profile: demo.strict` carries the first field;
+      // a bare `-` carries nothing. Stripping the marker is what makes the rest
+      // of an entry read like ordinary `key: value` lines.
+      const afterMarker = /^-\s*(.*)$/.exec(raw.trim())?.[1]?.trim() ?? "";
+      if (afterMarker !== "") {
+        // `classifyLine` treats a column-0 `key:` as a document-level boundary.
+        // What is left after stripping the marker IS a field, so it is
+        // classified by the field grammar directly — not by the line grammar,
+        // which would call it a boundary and drop the whole entry's `profile`.
+        const fieldPair = new RegExp(`^(${KEY}):\\s*(.*)$`).exec(afterMarker);
+        const first =
+          fieldPair === null
+            ? ({ kind: "unrecognised", why: afterMarker } as const)
+            : {
+                kind: "scalar" as const,
+                key: fieldPair[1] ?? "",
+                value: (fieldPair[2] ?? "").trim(),
+              };
+        if (first.kind === "scalar") {
+          seenTop.add(first.key);
+          if (!ENTRY_SCALARS.has(first.key)) {
+            problems.push(`unknown field "${first.key}" on the entry line`);
+          } else {
+            scalars.set(first.key, first.value);
+          }
+        } else {
+          problems.push(`the entry line is not a "key: value" pair: ${JSON.stringify(raw.trim())}`);
+        }
       }
-      const [, key = "", rawValue = ""] = match;
-      const value = rawValue.trim();
-      if (!CEILING_KEYS.has(key)) {
-        structuralProblems.push(
-          `unknown field "ceiling.${key}" (a misspelt or invented field would otherwise be ignored)`,
-        );
-        continue;
-      }
-      if (seenCeilingKeys.has(key)) {
-        structuralProblems.push(`"ceiling.${key}" is declared more than once`);
-        continue;
-      }
-      seenCeilingKeys.add(key);
-      // Strict booleans: YAML would accept `yes`/`'false'`; a policy document
-      // must say exactly `true` or `false`, because a coerced value is a value
-      // nobody wrote.
-      if (value !== "true" && value !== "false") {
-        structuralProblems.push(
-          `"ceiling.${key}" must be exactly true or false, got ${JSON.stringify(value)}`,
-        );
-        continue;
-      }
-      const parsed = value === "true";
-      if (key === "allowed") ceilingAllowed = parsed;
-      if (key === "may_raise") ceilingMayRaise = parsed;
-      if (key === "may_reject") ceilingMayReject = parsed;
       continue;
     }
-    if (inDominanceUnestablishable && indent > fieldIndent + 2 && trimmed.startsWith("- ")) {
-      dominanceUnestablishable.push(trimmed.slice(2).trim());
+    const kind = classifyLine(raw, { entryIndent });
+
+    if (kind.kind === "noise") continue;
+    if (kind.kind === "boundary" && index !== chosen) break;
+    if (kind.kind === "unrecognised") {
+      // THE RULE THIS PARSER EXISTS FOR: inside a policy entry, a line that is
+      // not part of the grammar makes the document unreadable. No silent skip.
+      fail(index, kind.why);
       continue;
     }
-    if (inDominance && indent > fieldIndent) {
-      const match = /^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/.exec(trimmed);
-      if (match === null) {
-        structuralProblems.push(`dominance contains an unreadable line: ${JSON.stringify(trimmed)}`);
+    if (kind.kind === "item") {
+      if (inUnestablishable) {
+        dominanceUnestablishable.push(kind.value);
         continue;
       }
-      const [, key = "", rawValue = ""] = match;
-      const value = rawValue.trim();
-      if (key === "unestablishable") {
-        if (value !== "") {
-          structuralProblems.push('"dominance.unestablishable" must be a list, not a scalar');
+      if (listKey === null) {
+        fail(index, `list item ${JSON.stringify(kind.value)} appears outside a list`);
+        continue;
+      }
+      lists.get(listKey)?.push(kind.value);
+      continue;
+    }
+
+    // Entry fields sit at `entryIndent + 2`; a field of a nested block sits one
+    // level deeper (`entryIndent + 4`). Comparing against `> entryIndent + 2`
+    // made every ordinary field look nested, which reported each one as an
+    // "unknown field" with an empty key.
+    const indent = raw.length - raw.trimStart().length;
+    const nested = block !== null && indent > entryIndent + 2;
+
+    if (nested) {
+      // ---- nested block reading: dominance / ceiling -------------------
+      if (kind.kind === "block") {
+        // A key with no value inside a block cannot be a nested object here:
+        // `ceiling` holds only booleans and `dominance` only scalars/a list.
+        if (block === "ceiling") {
+          fail(index, `"ceiling.${kind.key}" must be exactly true or false, got no value`);
           continue;
         }
-        if (seenDominanceKeys.has(key)) {
-          structuralProblems.push('"dominance.unestablishable" is declared more than once');
+        if (block === "dominance" && kind.key === "unestablishable") {
+          if (seenNested.has(kind.key)) {
+            fail(index, `"dominance.unestablishable" is declared more than once`);
+            continue;
+          }
+          seenNested.add(kind.key);
+          inUnestablishable = true;
           continue;
         }
-        seenDominanceKeys.add(key);
-        inDominanceUnestablishable = true;
+        fail(index, `unknown nested block "${String(block)}.${kind.key}"`);
         continue;
       }
-      if (!DOMINANCE_SCALARS.has(key)) {
-        structuralProblems.push(
-          `unknown field "dominance.${key}" (a misspelt or invented field would otherwise be ignored)`,
-        );
+      // `scalar` (an `item` would have been handled above)
+      const key = kind.kind === "scalar" ? kind.key : "";
+      const value = kind.kind === "scalar" ? kind.value : "";
+      const allowedKeys = block === "ceiling" ? CEILING_KEYS : DOMINANCE_SCALARS;
+      if (!allowedKeys.has(key)) {
+        fail(index, `unknown field "${String(block)}.${key}"`);
         continue;
       }
-      if (seenDominanceKeys.has(key)) {
-        structuralProblems.push(`"dominance.${key}" is declared more than once`);
+      if (seenNested.has(key)) {
+        fail(index, `"${String(block)}.${key}" is declared more than once`);
         continue;
       }
-      seenDominanceKeys.add(key);
-      if (value === "") {
-        structuralProblems.push(`"dominance.${key}" must have a value`);
-        continue;
-      }
-      if (key === "violated") dominanceViolated = value;
-      if (key === "satisfied") dominanceSatisfied = value;
-      continue;
-    }
-    if (currentList !== null && indent > fieldIndent && trimmed.startsWith("- ")) {
-      lists.get(currentList)?.push(trimmed.slice(2).trim());
-      continue;
-    }
-
-    // A new top-level field ends whatever block we were in.
-    currentList = null;
-    inDominance = false;
-    inDominanceUnestablishable = false;
-    inCeiling = false;
-
-    const entryMatch = /^-\s+([a-z_]+):\s*(.*)$/.exec(trimmed);
-    const fieldMatch = /^([a-z_]+):\s*(.*)$/.exec(trimmed);
-    const match = entryMatch ?? fieldMatch;
-    if (match === null) {
-      if (indent <= entryIndent) break; // end of the policy entry
-      continue;
-    }
-    const [, key = "", rawValue = ""] = match;
-    const value = rawValue.trim();
-    if (seenKeys.has(key)) {
-      structuralProblems.push(
-        `"${key}" is declared more than once; a repeated key makes the document ambiguous`,
-      );
-    }
-    seenKeys.add(key);
-    if (!KNOWN_SCALARS.has(key) && !KNOWN_LISTS.has(key) && !KNOWN_BLOCKS.has(key)) {
-      structuralProblems.push(
-        `unknown field "${key}" (a misspelt or invented field would otherwise be ignored)`,
-      );
-    }
-    if (value === "") {
-      // A block: it is either a list or a nested object.
-      if (key === "dominance") {
-        inDominance = true;
-      } else if (key === "ceiling") {
-        inCeiling = true;
+      seenNested.add(key);
+      if (block === "ceiling") {
+        if (value !== "true" && value !== "false") {
+          fail(index, `"ceiling.${key}" must be exactly true or false, got ${JSON.stringify(value)}`);
+          continue;
+        }
+        const parsed = value === "true";
+        if (key === "allowed") ceilingAllowed = parsed;
+        if (key === "may_raise") ceilingMayRaise = parsed;
+        if (key === "may_reject") ceilingMayReject = parsed;
       } else {
-        currentList = key;
-        lists.set(key, []);
+        if (value === "") {
+          fail(index, `"dominance.${key}" must have a value`);
+          continue;
+        }
+        if (key === "violated") dominanceViolated = value;
+        if (key === "satisfied") dominanceSatisfied = value;
       }
       continue;
     }
-    scalars.set(key, value);
+
+    // ---- top-level field of the entry ----------------------------------
+    block = null;
+    listKey = null;
+    inUnestablishable = false;
+
+    const key = kind.kind === "scalar" || kind.kind === "block" ? kind.key : "";
+    if (seenTop.has(key)) {
+      fail(index, `"${key}" is declared more than once; a repeated key makes the document ambiguous`);
+      continue;
+    }
+    seenTop.add(key);
+
+    if (kind.kind === "block") {
+      // A key with no value opens either a LIST (`required_rules:`) or a nested
+      // OBJECT (`ceiling:`). They are told apart by what follows, not by the key
+      // name — listing every list key here is how one got forgotten.
+      if (ENTRY_LISTS.has(key)) {
+        listKey = key;
+        lists.set(key, []);
+        continue;
+      }
+      if (!ENTRY_BLOCKS.has(key)) {
+        fail(index, `unknown block "${key}"`);
+        continue;
+      }
+      block = key === "ceiling" ? "ceiling" : "dominance";
+      continue;
+    }
+    // `scalar`
+    if (ENTRY_LISTS.has(key)) {
+      fail(index, `"${key}" must be a list, not a scalar`);
+      continue;
+    }
+    if (!ENTRY_SCALARS.has(key)) {
+      fail(index, `unknown field "${key}"`);
+      continue;
+    }
+    // Only a `scalar` carries a value; reaching here as anything else is a
+    // grammar bug, which must not silently store an empty string.
+    if (kind.kind !== "scalar") {
+      fail(index, `unexpected construct for "${key}"`);
+      continue;
+    }
+    scalars.set(key, kind.value);
   }
 
+  // ---- 3. required values ------------------------------------------------
   const required = (key: string): string => {
     const value = scalars.get(key);
     if (value === undefined || value === "") problems.push(`missing "${key}"`);
@@ -344,7 +431,6 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
     if (value === undefined || value.length === 0) problems.push(`missing or empty "${key}"`);
     return value ?? [];
   };
-
   const declaredProfile = required("profile");
   const revision = required("revision");
   const requiredRules = requiredList("required_rules");
@@ -357,17 +443,19 @@ export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPol
   if (ceilingMayRaise === null) problems.push('missing "ceiling.may_raise"');
   if (ceilingMayReject === null) problems.push('missing "ceiling.may_reject"');
 
-  problems.push(...structuralProblems);
-
-  // A value carrying a comma (or other separator) is what makes an array
-  // comparison collapsible; refusing it here is the second fence.
-  if (lists.get("required_rules") !== undefined)
-    assertPlainIdentifiers(lists.get("required_rules") ?? [], "required_rules");
-  if (lists.get("status_vocabulary") !== undefined) {
-    assertPlainIdentifiers(lists.get("status_vocabulary") ?? [], "status_vocabulary");
-  }
-  if (lists.get("optional_evidence") !== undefined) {
-    assertPlainIdentifiers(lists.get("optional_evidence") ?? [], "optional_evidence");
+  // The audit round-1 fence: an identifier must not be able to read as two.
+  for (const [field, values] of [
+    ["required_rules", requiredRules],
+    ["status_vocabulary", statusVocabulary],
+    ["optional_evidence", optionalEvidence],
+    ["dominance.unestablishable", dominanceUnestablishable],
+  ] as const) {
+    const bad = values.filter((value) => !PLAIN_IDENTIFIER.test(value));
+    if (bad.length > 0) {
+      problems.push(
+        `${field} contains values that are not plain identifiers: ${bad.map((v) => JSON.stringify(v)).join(", ")}`,
+      );
+    }
   }
 
   if (problems.length > 0) {
@@ -436,21 +524,6 @@ function sameSet(left: readonly string[], right: readonly string[]): boolean {
 
 /** Renders a set for a diagnostic; brackets keep the boundaries visible. */
 const showSet = (values: readonly string[]): string => `[${[...values].sort().join(", ")}]`;
-
-/**
- * Rejects a value that cannot be part of a declared identifier.
- *
- * A comma inside a rule name is the audit's collision vector; whitespace and
- * brackets are the same class of problem (an identifier that reads as two).
- */
-function assertPlainIdentifiers(values: readonly string[], field: string): void {
-  const bad = values.filter((value) => !/^[A-Za-z0-9_.:-]+$/.test(value));
-  if (bad.length > 0) {
-    throw new Error(
-      `${field} contains values that are not plain identifiers: ${bad.map((v) => JSON.stringify(v)).join(", ")}`,
-    );
-  }
-}
 
 /** Compares a declaration against the enforcement, field by field. */
 export function compareDeclaredToEnforced(declared: DeclaredPolicy, enforced: EnforcedPolicy): string[] {

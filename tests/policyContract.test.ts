@@ -597,3 +597,61 @@ describe("#26 audit 2: a malformed ceiling is unreadable, never silently trimmed
     120_000,
   );
 });
+
+// ---- audit round 3 on #61: a line the grammar does not know is fatal ------
+
+describe("#26 audit 3: no line inside a policy entry is silently skipped", () => {
+  /**
+   * The third round of the same defect. Rounds 1 and 2 fixed the top level and
+   * then the nested blocks; this one was the line classifier itself — anything
+   * its regexes did not match was `continue`d. The parser is now built around a
+   * single `classifyLine`, so there is no branch left that can skip.
+   */
+  const withExtraLine = (line: string): string =>
+    declaredText().replace("    revision: v0.1", `    revision: v0.1\n${line}`);
+
+  const rejected: [string, string][] = [
+    ["a key containing a digit", "    future2: yes"],
+    ["a key containing a hyphen", "    future-field: yes"],
+    ["a key containing capitals", "    FutureField: yes"],
+    ["a bare sentence", "    just some words"],
+    ["a stray list item", "    - orphan"],
+    ["an over-indented scalar", "      deeper: 1"],
+  ];
+
+  for (const [label, line] of rejected) {
+    test(`${label} makes the document unreadable`, () => {
+      expect(() => parseDeclaredPolicy(withExtraLine(line), "demo.strict")).toThrow(/not understandable/);
+    });
+  }
+
+  test("a comment and a blank line are still noise, not errors", () => {
+    // Strictness must not turn ordinary formatting into a failure.
+    const withNoise = declaredText().replace(
+      "    revision: v0.1",
+      "    revision: v0.1\n\n    # a comment\n      # an indented comment",
+    );
+    expect(() => parseDeclaredPolicy(withNoise, "demo.strict")).not.toThrow();
+  });
+
+  integrationTest(
+    "a line the grammar does not know caps the decision",
+    async () => {
+      const original = declaredText();
+      try {
+        writeFileSync(
+          POLICY_PATH,
+          original.replace("    revision: v0.1", "    revision: v0.1\n    future2: yes"),
+        );
+        const result = await evaluateDelegation(request(), config());
+        expect(result.policyContract?.status).toBe("unreadable");
+        expect(result.policyContract?.differences?.[0]).toContain("future2");
+        expect(result.decision).toBe("needs_review");
+        expect(result.decision).not.toBe("rejected");
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
+});
