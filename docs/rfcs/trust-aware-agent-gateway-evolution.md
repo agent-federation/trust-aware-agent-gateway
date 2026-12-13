@@ -712,18 +712,56 @@ key_verdict = {
 }
 result = "valid" | "revoked" | "expired" | "not_yet_valid" | "unknown"
 
-trust_config_snapshot = {
+trust_snapshot_body = {
   schema: "tagw.trust-config-snapshot/1",
   policy_version, entries: [verifier_trust_entry],
-  effective_from, effective_until, issued_by, snapshot_digest
+  effective_from, effective_until,
+  issued_by: { domain, principal, key_id },
+  issued_at, previous_snapshot_digest
 }
-revocation_snapshot = {
+trust_snapshot_digest =
+  H(DS("tagw.trust-config-snapshot.v1") || JCS(trust_snapshot_body))
+trust_snapshot_attestation = {
+  key_id, algorithm: "Ed25519",
+  signed_payload_type: "application/vnd.tagw.trust-snapshot.v1+json",
+  signature                       // over PAE(payload_type, JCS(body))
+}
+
+revocation_snapshot_body = {
   schema: "tagw.revocation-snapshot/1",
-  source_id, as_of, head_digest, availability,
-  entries: [{ subject_id, subject_kind, status, effective_at, reason }],
-  snapshot_digest
+  source_id, as_of,
+  journal_head: { seq, digest },
+  previous_head_digest,
+  completeness: { first_seq, last_seq, entry_digests_root },
+  entries: [{ journal_seq, subject_id, subject_kind, status,
+              effective_at, reason }],
+  issued_by: { domain, principal, key_id },
+  issued_at
+}
+revocation_snapshot_digest =
+  H(DS("tagw.revocation-snapshot.v1") || JCS(revocation_snapshot_body))
+revocation_snapshot_attestation = {
+  key_id, algorithm: "Ed25519",
+  signed_payload_type: "application/vnd.tagw.revocation-snapshot.v1+json",
+  signature
+}
+
+snapshot_authority = {
+  authority_id, domain, key_id, public_key, algorithm,
+  scopes: ["trust-config", "revocation"],
+  not_before, not_after, revocation_refs[]
+}
+journal_head_statement = {
+  source_id, as_of, seq, digest,
+  signed_by: { domain, key_id }, signature
 }
 ```
+
+  **Digest preimages.** `snapshot_digest` is not part of its own preimage: each digest is computed over the named `*_body` only, with the domain tags shown. The attestation is also excluded from the body digest. A body digest therefore proves byte identity of the body, nothing more.
+
+  **Snapshot authentication (separate from content-addressing).** Each snapshot requires a valid `*_snapshot_attestation` over the exact PAE input, signed by a key resolved through a local `snapshot_authority` entry whose `scopes` include the relevant publication type and whose validity interval covers the attestation time. The issuer fields are checked against that authority; a self-declared `issued_by` with a valid self-computed digest is not authentic. If the authority entry, key or attestation cannot be verified, the corresponding `key_verdict` result is `unknown`.
+
+  **Revocation completeness.** The revocation source maintains an append-only journal identified by `source_id` and a head. A `revocation_snapshot` is usable only if: its `journal_head` equals an authenticated `journal_head_statement` (signature by the source authority, verified against the local trust entry); its `completeness` range covers `1..journal_head.seq` contiguously (or provides a Merkle range proof whose root equals the journal's `entry_digests_root`); and every entry digest recomputes. Absence of a revocation is evidence only when the snapshot is authenticated and complete. An incomplete, unauthenticated or unavailable snapshot yields `unknown`, never `valid`.
 
   `evaluation_time` is the frozen policy time of the correction evaluation, as defined in Section 8.1; it is recorded in the DecisionRecord and reused verbatim for replay. It is not the ledger read time or the process time. `key_verdict` is outside the signed report body and is included in the basis digest.
 
@@ -786,6 +824,10 @@ revocation_snapshot = {
 | 42 | `key_verdict` missing from the basis body | `not_applied` / `correction_unverifiable` (basis digest mismatch) |
 | 43 | `key_verdict` altered after `basis_digest` was computed | `not_applied` / `correction_unverifiable` (basis does not resolve) |
 | 44 | Historical trust/revocation snapshot unavailable, so `historical` would be `valid` only by trusting the field | `not_applied` / `correction_unverifiable` |
+| 45 | Trust snapshot has a valid self-computed digest but no valid attestation from an authorized snapshot authority | `not_applied` / `correction_unverifiable` (`historical = unknown`) |
+| 46 | Trust snapshot is signed by a key whose authority is not scoped for `trust-config` | `not_applied` / `correction_unverifiable` |
+| 47 | Revocation snapshot `journal_head` does not match the authenticated journal-head statement | `not_applied` / `correction_unverifiable` |
+| 48 | Revocation snapshot is authenticated but incomplete (entries do not cover `1..head.seq`) | `not_applied` / `correction_unverifiable` |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -963,3 +1005,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38â
 - Rev 19 (review report authentication residual): removed the obsolete `pin-revision-match` alternative for report authentication; `local-signature` is the only permitted method; key-validity and revocation applicable-time semantics defined with historical versus current verdicts; three key-lifecycle fixtures added.
 - Rev 20 (review report authentication and basis reuse residual): exact Ed25519 signature input defined via DSSE PAE; `report_authentication_invalid` added to the closed reason enum with explicit classification precedence; `policy_time` replaced by the defined `evaluation_time`; `key_verdict` structure for historical/current results specified; verifier trust-entry authorization mapping formalized; basis reuse now requires revalidation of current trust; eight further fixtures added.
 - Rev 21 (review verifier authorization and key-verdict reproducibility): `report_type` is a signed field checked against `allowed_report_types`; `key_verdict` is a mandatory member of the verifier-report basis body and therefore of the basis digest; historical/current trust and revocation snapshots with required fields, availability and time rules are defined; `correction_unverifiable` wording no longer conflates proven authentication failure with unavailable inputs; the ambiguous fixture is split and five further fixtures are added.
+- Rev 22 (review snapshot authenticity F-20): snapshot digest preimages and domain tags defined over bodies excluding their own digest and attestation; snapshot authority entries and Ed25519 attestations over exact PAE inputs defined; authenticated journal-head statement and completeness proof required before an absent revocation counts as evidence; four further fixtures added.
