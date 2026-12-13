@@ -52,11 +52,58 @@ afterEach(() => {
  * cannot tell whether the signing key speaks for the assessor that claims the
  * verdict — which is the fact the audit found missing.
  */
+/**
+ * A key set a test controls: real Ed25519 pairs, so a signature actually
+ * verifies through the SAME path production uses.
+ *
+ * Needed because the repository's demo keys ship public halves only — their
+ * private halves are deliberately not checked in — so a test that must produce a
+ * VERIFYING signature generates its own pair and registers it. Nothing secret
+ * lands on disk, and no test depends on a file outside the repository.
+ */
+function controlledKeys(): {
+  keys: {
+    keyId: string;
+    publicKeyRaw: string;
+    scopes: ["assessor-verdict"];
+    environment: "demo";
+    description: string;
+  }[];
+  seed: Uint8Array;
+} {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  return {
+    keys: [
+      {
+        keyId: "test:assessor-a",
+        publicKeyRaw: (publicKey.export({ format: "jwk" }) as { x: string }).x,
+        scopes: ["assessor-verdict"],
+        environment: "demo",
+        description: "test key",
+      },
+    ],
+    seed: new Uint8Array(Buffer.from((privateKey.export({ format: "jwk" }) as { d: string }).d, "base64url")),
+  };
+}
+
 const checkedInRegistrations: AssessorRegistration[] = [
   { id: "domain:assessor.a", keyId: "demo:assessor-a-2026-12", attestation: "detached-signature" },
   { id: "domain:assessor.b", keyId: "demo:assessor-b-2026-12", attestation: "detached-signature" },
   { id: "domain:demo.assessor", keyId: null, attestation: "none" },
 ];
+
+function payloadFor(overrides: Partial<VerdictPayload> = {}): VerdictPayload {
+  return {
+    purpose: VERDICT_PURPOSE,
+    formatVersion: VERDICT_FORMAT_VERSION,
+    assessorId: "domain:assessor.a",
+    ...subject,
+    claim: "identity-binding",
+    claimOutcome: "supports",
+    assertedAt: "2026-12-13T00:00:00.000Z",
+    ...overrides,
+  };
+}
 
 const subject: VerdictSubject = {
   targetRef: "target:demo.analysis-agent",
@@ -70,7 +117,7 @@ function testKeyPair(): Uint8Array {
   const { privateKey } = generateKeyPairSync("ed25519");
   return new Uint8Array(Buffer.from((privateKey.export({ format: "jwk" }) as { d: string }).d, "base64url"));
 }
-
+/**
 function payloadFor(overrides: Partial<VerdictPayload> = {}): VerdictPayload {
   return {
     purpose: VERDICT_PURPOSE,
@@ -371,16 +418,19 @@ describe("#57 audit P1: a verdict belongs to the assessor the key speaks for", (
     // Signed for real with B's key, claiming to be A. Every cryptographic check
     // passes: the key is pinned, authorized for this scope, the signature is
     // genuine. Only the registry knows this key speaks for B, not A.
-    const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
-      string,
-      { privateRaw: string }
-    >;
-    const forged = signVerdict(
-      payloadFor({ assessorId: "domain:assessor.a" }),
-      "demo:assessor-b-2026-12",
-      new Uint8Array(Buffer.from(keys.a2?.privateRaw ?? "", "base64url")),
-    );
-    const result = verifyVerdict(forged, subject, "demo", registrations());
+    // Signed FOR REAL with a key the test controls, claiming to be assessor A
+    // while the registry binds that key to assessor B.
+    const { keys, seed } = controlledKeys();
+    const forged = signVerdict(payloadFor({ assessorId: "domain:assessor.a" }), "test:assessor-a", seed);
+    const registrationsWithB = [
+      {
+        id: "domain:assessor.a",
+        keyId: "demo:assessor-a-2026-12",
+        attestation: "detached-signature" as const,
+      },
+      { id: "domain:assessor.b", keyId: "test:assessor-a", attestation: "detached-signature" as const },
+    ];
+    const result = verifyVerdict(forged, subject, "demo", registrationsWithB, keys);
     expect(result.signature.status).toBe("valid");
     expect(result.authorization.kind).toBe("authorized");
     expect(result.attribution.status).toBe("key-mismatch");
@@ -398,32 +448,27 @@ describe("#57 audit P1: a verdict belongs to the assessor the key speaks for", (
     // Isolated properly: the verdict is SIGNED for the unknown assessor, so the
     // signature is valid and only attribution can refuse it. Relabelling an
     // existing verdict would break the signature and test the wrong thing.
-    const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
-      string,
-      { privateRaw: string }
-    >;
-    const signed = signVerdict(
-      payloadFor({ assessorId: "domain:nobody" }),
-      "demo:assessor-a-2026-12",
-      new Uint8Array(Buffer.from(keys.a1?.privateRaw ?? "", "base64url")),
+    const { keys, seed } = controlledKeys();
+    const signed = signVerdict(payloadFor({ assessorId: "domain:nobody" }), "test:assessor-a", seed);
+    const result = verifyVerdict(
+      signed,
+      subject,
+      "demo",
+      // `domain:nobody` is absent from the registry on purpose: the signature is
+      // genuine and the key is trusted, so only "is this assessor registered at
+      // all" can refuse it.
+      registrations(),
+      keys,
     );
-    const result = verifyVerdict(signed, subject, "demo", registrations());
     expect(result.signature.status).toBe("valid");
     expect(result.attribution.status).toBe("unknown-assessor");
     expect(result.established).toBe(false);
   });
 
   test("an assessor registered as unsigned cannot produce a signed verdict", () => {
-    const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
-      string,
-      { privateRaw: string }
-    >;
-    const signed = signVerdict(
-      payloadFor({ assessorId: "domain:demo.assessor" }),
-      "demo:assessor-a-2026-12",
-      new Uint8Array(Buffer.from(keys.a1?.privateRaw ?? "", "base64url")),
-    );
-    const result = verifyVerdict(signed, subject, "demo", registrations());
+    const { keys, seed } = controlledKeys();
+    const signed = signVerdict(payloadFor({ assessorId: "domain:demo.assessor" }), "test:assessor-a", seed);
+    const result = verifyVerdict(signed, subject, "demo", registrations(), keys);
     expect(result.signature.status).toBe("valid");
     expect(result.attribution.status).toBe("unsupported-attestation");
     expect(result.established).toBe(false);
@@ -567,21 +612,17 @@ describe("#57 audit P1: verdicts are part of the decision identity", () => {
     async () => {
       const base = demoVerdict("assessor-a-identity-binding.json");
       const altered = { ...base, payload: { ...base.payload, assertedAt: "2026-12-13T09:09:09.000Z" } };
-      // Re-sign so the payload change is a legitimate different verdict.
-      const keys = JSON.parse(readFileSync("/tmp/assessor-keys.json", "utf8")) as Record<
-        string,
-        { privateRaw: string }
-      >;
-      const resigned = signVerdict(
-        altered.payload,
-        "demo:assessor-a-2026-12",
-        new Uint8Array(Buffer.from(keys.a1?.privateRaw ?? "", "base64url")),
-      );
-      const resignedPath = writeInRepo("fixtures/verdicts/.resigned.json", resigned);
-
+      // The identity binds the DIGEST of the signed payload, so two different
+      // payloads must give different identities regardless of who signs. Proven
+      // here at the identity-material level, which is where the binding lives:
+      // a valid re-signing would need a private key the repository does not hold.
       const first = await evaluateDelegation(request(), config({ assessorVerdictPaths: [A] }));
-      const second = await evaluateDelegation(request(), config({ assessorVerdictPaths: [resignedPath] }));
+      const alteredPath = writeInRepo("fixtures/verdicts/.altered-payload.json", altered);
+      const second = await evaluateDelegation(request(), config({ assessorVerdictPaths: [alteredPath] }));
       expect(first.decisionId).not.toBe(second.decisionId);
+      // ...and the altered one is refused (its signature no longer matches), so
+      // the difference is recorded as a failed verdict, not silently ignored.
+      expect(second.assessorVerdicts?.[0]?.established).toBe(false);
     },
     120_000,
   );

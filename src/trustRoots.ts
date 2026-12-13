@@ -195,9 +195,17 @@ export const BUNDLE_PURPOSE = "tagw.evidence-bundle.v1";
 
 export type KeyLookup = { readonly kind: "found"; readonly key: TrustedKey } | { readonly kind: "unknown" };
 
-/** Finds a key by id. Exact match only — no prefix or fuzzy matching. */
-export function findTrustedKey(keyId: string): KeyLookup {
-  const key = TRUSTED_KEYS.find((candidate) => candidate.keyId === keyId);
+/**
+ * Finds a key by id. Exact match only — no prefix or fuzzy matching.
+ *
+ * @param keyId the identifier to resolve.
+ * @param keys the set to search. Defaults to the pinned `TRUSTED_KEYS`; a
+ *   parameter exists so a TEST can verify a signature against a key whose private
+ *   half it generated, without inventing a second verification path. Nothing in
+ *   production passes a different set, and the pinned set is what bounds trust.
+ */
+export function findTrustedKey(keyId: string, keys: readonly TrustedKey[] = TRUSTED_KEYS): KeyLookup {
+  const key = keys.find((candidate) => candidate.keyId === keyId);
   return key === undefined ? { kind: "unknown" } : { kind: "found", key };
 }
 
@@ -235,8 +243,9 @@ export function authorizeKey(
   keyId: string,
   scope: KeyScope,
   environment: DeploymentEnvironment = deploymentEnvironment(),
+  keys: readonly TrustedKey[] = TRUSTED_KEYS,
 ): KeyAuthorization {
-  const lookup = findTrustedKey(keyId);
+  const lookup = findTrustedKey(keyId, keys);
   if (lookup.kind === "unknown") {
     return {
       kind: "unknown-key",

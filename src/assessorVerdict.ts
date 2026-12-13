@@ -396,6 +396,10 @@ export function verifyVerdict(
   subject: VerdictSubject | null,
   environment: DeploymentEnvironment = deploymentEnvironment(),
   registrations: readonly AssessorRegistration[] | null = null,
+  // Test seam: a key set whose private halves the test controls. Production
+  // always uses the pinned set — this only lets a test prove a signature
+  // verifies without committing a secret.
+  keys: readonly TrustedKey[] | undefined = undefined,
 ): VerdictVerification {
   let bytes: Uint8Array;
   let payloadDigest: string;
@@ -412,7 +416,7 @@ export function verifyVerdict(
       payloadDigest: `unresolvable: ${reason}`,
       verdictDigest: sha256Hex(JSON.stringify(verdict)),
       signature: { status: "invalid", reason: `payload is not canonicalisable: ${reason}` },
-      authorization: authorizeKey(verdict.keyId, "assessor-verdict", environment),
+      authorization: authorizeKey(verdict.keyId, "assessor-verdict", environment, keys),
       attribution: attributeAssessor(verdict.payload.assessorId, verdict.keyId, registrations),
       subjectBinding: "not-checked",
       established: false,
@@ -429,7 +433,7 @@ export function verifyVerdict(
       signature: verdict.signature,
     }),
   );
-  const authorization = authorizeKey(verdict.keyId, "assessor-verdict", environment);
+  const authorization = authorizeKey(verdict.keyId, "assessor-verdict", environment, keys);
   const key: TrustedKey | null = authorization.kind === "unknown-key" ? null : authorization.key;
   const signature = verifySignature(verdict, bytes, key);
   const attribution = attributeAssessor(verdict.payload.assessorId, verdict.keyId, registrations);
