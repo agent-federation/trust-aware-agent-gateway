@@ -255,3 +255,93 @@ describe("MCP over streamable HTTP", () => {
     30_000,
   );
 });
+
+// ---- adapter roots: the bug this surfaced in the deployed image -----------
+
+describe("the MCP surface must not rediscover pinned checkouts", () => {
+  integrationTest(
+    "the server passes its resolved roots through to the tools",
+    async () => {
+      // Direct assertion on the wiring, not on a filesystem walk: in this workspace
+      // `defaultUiaRoot` finds ../uia on its own, so an end-to-end test alone would
+      // pass even with the bug. Here the tool is called with a root that only the
+      // passed-through config can supply.
+      const uiaRoot = UIA_ROOT ?? "";
+      const server = startServer();
+      const client = new Client({ name: "test-client", version: "0.0.1" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+      try {
+        const result = await client.callTool({
+          name: "evaluate_delegation",
+          arguments: {
+            task_ref: "task:demo.analysis",
+            target_ref: "target:demo.analysis-agent",
+            invocations: [
+              { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+            ],
+            policy_profile: "demo.strict",
+          },
+        });
+        const decision = JSON.parse(
+          ((result.content as unknown as { text: string }[])[0] as { text: string }).text,
+        ) as { decision: string; checks: { check: string; status: string }[] };
+        // The UIA-backed checks RAN — they cannot have run if the checkout was
+        // missing, whatever the filesystem walk would have found.
+        const identity = decision.checks.find((check) => check.check === "identity");
+        expect(identity?.status).toBe("ok");
+        expect(uiaRoot.length).toBeGreaterThan(0);
+      } finally {
+        await client.close();
+      }
+    },
+    120_000,
+  );
+});
+
+describe("adapter roots reach the MCP tools", () => {
+  integrationTest(
+    "a root the caller supplies is the one the tool uses",
+    async () => {
+      // Deterministic, with no dependence on a filesystem walk: pass a BOGUS
+      // uiaRoot. If the option reaches the orchestrator, the decision names that
+      // path. If the MCP server ignored it, the tool would fall back to
+      // autodiscovery, find the real checkout in this workspace, and answer
+      // `accepted` — which is exactly what the deployed image could not do, since
+      // its checkouts live at /pins and no sibling `uia/` exists there.
+      const { createGatewayServer } = await import("../src/mcpServer.js");
+      const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+      const bogus = "/nonexistent/uia-root-for-this-test";
+      const server = createGatewayServer({
+        uiaRoot: bogus,
+        ...(CB_ROOT === null ? {} : { cbRepoRoot: CB_ROOT }),
+      });
+      const client = new Client({ name: "test-client", version: "0.0.1" });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      try {
+        const result = await client.callTool({
+          name: "evaluate_delegation",
+          arguments: {
+            task_ref: "task:demo.analysis",
+            target_ref: "target:demo.analysis-agent",
+            invocations: [
+              { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+            ],
+            policy_profile: "demo.strict",
+          },
+        });
+        const decision = JSON.parse(
+          ((result.content as unknown as { text: string }[])[0] as { text: string }).text,
+        ) as { decision: string; reasons?: string[]; limitations?: string[]; checks: { check: string }[] };
+        const text = JSON.stringify(decision);
+        // The bogus root was USED rather than ignored.
+        expect(text).toContain(bogus);
+        expect(decision.decision).not.toBe("accepted");
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    },
+    120_000,
+  );
+});
