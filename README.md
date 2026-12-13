@@ -15,7 +15,7 @@ invokes the target agent, and never collapses evidence into a trust score.
 
 ## What it does
 
-One MCP tool, `evaluate_delegation`, runs the full pipeline:
+`evaluate_delegation` runs the full pipeline:
 
 1. resolves local `task_ref` / `target_ref` / policy references from checked-in
    registries (no dynamic discovery in the evaluation path);
@@ -263,7 +263,7 @@ no runtime-behavior claims).
 ## Run as an MCP server
 
 ```bash
-bun run start        # stdio MCP server exposing evaluate_delegation
+bun run start        # stdio MCP server exposing evaluate_delegation and discover_agents
 ```
 
 The tool surface is `evaluate_delegation` plus the read-only `discover_agents`
