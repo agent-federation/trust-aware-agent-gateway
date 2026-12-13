@@ -7,11 +7,56 @@ domains and an explicit local policy, returning `accepted`, `rejected` or
 `needs_review` with source-labelled evidence. It never issues authority, never
 invokes the target agent, and never collapses evidence into a trust score.
 
-- Issue #1 — Hackathon Project Brief v0.3
-- Issue #2 — MVP Architecture v0.3 (Frozen Policy)
-- Issue #5 — Implementation Authorization, Slices 1–3
-- Issue #9 — Implementation Authorization, Slices 4–6
-- Issue #19 — CI: full suite with pinned CB/UIA checkouts, dispatch-only live smoke
+**The one-sentence version:** instead of asking *"do I trust this agent?"* — a
+question that invites a score nobody can audit — the gateway asks *"can this
+specific delegation be justified from evidence I actually hold?"*, and when the
+answer is no it says **which** evidence was missing and **why**.
+
+### In 30 seconds
+
+| | |
+|---|---|
+| **Try it** | <https://gateway.zae.life> — three scenario buttons, each running a real Contract Builder build in the container |
+| **Call it** | MCP at `POST https://gateway.zae.life/mcp` (`evaluate_delegation`, `discover_agents`) |
+| **Run it** | `bun install --frozen-lockfile && bun run demo` → ends `DEMO PASS` |
+| **Read the argument** | [Decisions](#decisions-frozen-demostrict-v0), then [What the gateway does not claim](#what-the-gateway-does-not-claim) |
+| **Working on it** | [`AGENTS.md`](AGENTS.md) — invariants, commands, gotchas |
+
+### How to read this README
+
+This document is long because the product **is** the reasoning. Three paths:
+
+- **Just want to see it work** → [In 30 seconds](#in-30-seconds), then
+  [Hosted demo](#hosted-demo-for-judges).
+- **Deciding whether to trust it** → [Decisions](#decisions-frozen-demostrict-v0),
+  [Trust basis](#trust-basis-read-this),
+  [What the gateway does not claim](#what-the-gateway-does-not-claim).
+- **Changing the code** → [`AGENTS.md`](AGENTS.md) first, then
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the as-built map.
+
+A note on scope: several sections describe behaviour that exists **because a
+review found it missing**, and the text says so. Where something is deliberately
+absent, it is listed under [What the gateway does not claim](#what-the-gateway-does-not-claim)
+rather than left to be discovered.
+
+### Where the design came from
+
+Every feature lands against an authorizing issue, and the reasoning lives there
+rather than in the code. The load-bearing ones:
+
+| Issue | What it fixed in the design |
+|---|---|
+| #1, #2 | Hackathon brief; MVP architecture with the frozen policy |
+| #5, #9 | Implementation authorization for slices 1–6 |
+| #19 | CI with pinned CB/UIA checkouts, dispatch-only live smoke |
+| #22 | Who may vouch is **data**, not code (assessor registry) |
+| #23 | Detached Ed25519 signatures for target evidence |
+| #25 | Conformance diffing: `rejected` becomes actionable |
+| #45 | Runtime registries load through a separate, capped path |
+| #57 | Signed assessor verdicts; two assessors, disagreement unresolved |
+
+The full list is `gh issue list`. [docs/ROADMAP.md](docs/ROADMAP.md) says what is
+done and what is deliberately not.
 
 ## What it does
 
@@ -51,14 +96,32 @@ bun install --frozen-lockfile
 bun run demo
 ```
 
-Expected output ends with `DEMO PASS` and demonstrates all three outcomes:
+Expected output ends with
+`DEMO PASS: all seven scenarios demonstrated (five decisions + two assessor-verdict scenarios)`.
+
+The five decision scenarios:
 
 - **accepted** — valid contract input, matching identity binding, trusted
   assessment proof;
 - **rejected** — real CB diagnostics: the invocation payload kind does not
   match the task input kind;
 - **needs_review** — assessment evidence removed; a fixture-backed Wellknown
-  observation is recorded as supplementary while provenance stays insufficient.
+  observation is recorded as supplementary while provenance stays insufficient;
+- **`demo.strict.local_acceptance` upgrade** — an operator review record (fed
+  through the real UIA boundary validator) turns an insufficient provenance into
+  `ok`;
+- **the same record revoked** — the real UIA lifecycle moves it back to
+  `needs_review`.
+
+And two assessor-verdict scenarios (Issue #57), which assert rather than print —
+a scenario that only logs cannot fail:
+
+- **two supporting verdicts** — assessor A and assessor B each sign supporting
+  statements; both signatures verify, both are attributed, both are established;
+- **the two contradict each other** — A signs `supports` and B signs
+  `contradicts` on the same claim about the same target. Both verify, the
+  decision reports `state: established`, `winner: none`, and says in
+  `limitations` that it does not decide which assessor is authoritative.
 
 ## Hosted demo (for judges)
 
@@ -78,7 +141,8 @@ What a visitor can do:
 - **Three scenario buttons** — accepted, rejected, needs_review. Each sends a
   bounded request built from the checked-in fixtures to `POST /api/evaluate`,
   which runs the **real** Contract Builder CLI and the **real** UIA library from
-  the pinned revisions inside the container/session.
+  the pinned revisions inside the container/session. (The page shows the three
+  decision scenarios; the assessor-verdict scenarios run in `bun run demo`.)
 - **Read the verdict** — large and colour-coded (green / red / amber).
   `needs_review` is presented as a meaningful outcome with an explicit
   **"Why a human is needed"** box naming the check that could not be established
@@ -88,21 +152,28 @@ What a visitor can do:
   the evidence references and the upstream diagnostics verbatim.
 - **Read the policy** — which required rules matched and which are unmet, plus
   the reasons, the limitations and any registry resolution errors.
-- **Reproduce it** — the decision id (a sha256 over the request, checks and
-  decision), the pinned sources, the assessor registry the decision was made
-  against and the assessors it allowed to vouch (`domain:demo.assessor`, marked
-  as a **local demo anchor**), and the evaluation instant.
+- **Reproduce it** — the decision id (a sha256 over the request, checks, the
+  verdicts considered and the decision), the pinned sources, the assessor
+  registry the decision was made against and the assessors it allowed to vouch
+  (`domain:demo.assessor`, `domain:assessor.a`, `domain:assessor.b`), and the
+  evaluation instant.
 - **Watch the audit trail** — the page shows the JSONL ledger and recomputes its
   verdict on every request: `chain VERIFIED` when every record's digest and
   `prevDigest` link check out, `chain BROKEN` (with the first bad record) after
   any edit, deletion or reordering.
 
 Boundary, visible on the page: no target agent is invoked, no authority is
-issued, and the core demo is network-free — the Wellknown observation comes from
-`fixtures/wellknown/observations.json`, and live Wellknown stays opt-in for the
-MCP tool and the manual smoke job. The server **refuses to start** with
-`GATEWAY_WELLKNOWN_LIVE=1` rather than quietly accepting a network dependence
-it was not designed to have.
+issued, and the **three delegation scenarios are network-free** — the Wellknown
+observation comes from `fixtures/wellknown/observations.json`.
+
+Live Wellknown is a *separate* feature (Issue #54), behind two switches on
+purpose: `GATEWAY_WELLKNOWN_LIVE=1` enables the `/api/live-candidates` route, and
+`GATEWAY_WELLKNOWN_LIVE_ACK=1` acknowledges what it is. The server **refuses to
+start** with the first and not the second, because reading a live index next to
+network-free scenarios is a decision someone should make deliberately, not a
+default. See [docs/LIVE-DISCOVERY.md](docs/LIVE-DISCOVERY.md) — the live index is
+an *index*, not evaluation evidence, and the page keeps declared and observed
+facts apart.
 
 ### Run it locally
 
@@ -470,20 +541,37 @@ bytes it pins, not whatever currently sits at the reviewed path.
   cannot be reproduced against a different trust configuration, even one whose
   id list is identical. The digest covers the schema version too, so identical
   entries under a future v2 schema are not the same trust configuration.
-- The one registered assessor, `domain:demo.assessor`, is a **local demo
-  anchor** with unsigned fixture evidence. Trusting it is a demo assumption
-  recorded in that file, not a protocol or global trust decision.
+- Three assessors are registered, and only one of them signs. `domain:demo.assessor`
+  is a **local demo anchor** with unsigned fixture evidence — trusting it is a
+  demo assumption recorded in that file, not a protocol or global trust decision.
+  `domain:assessor.a` and `domain:assessor.b` sign **verdicts** with separate
+  Ed25519 keys pinned in `src/trustRoots.ts` (Issue #57). All of this is a demo
+  assumption still: there are three entries, not a trust system.
 - **Self-attestation is refused at load time.** The gateway's own domain
   (`domain:demo.gateway`) and every registered target's participant id can never
   appear in the registry; a file that names one fails to load rather than
   half-working. An unreadable registry fails closed: provenance becomes an
   `error` check and the decision is `needs_review`, never a silent fallback to a
   built-in anchor.
-- Adding a real assessor is not just an id in a JSON file: an entry whose
-  assessments are unsigned says `attestation: "none"`, and a signed one must
-  name its key. Signature verification exists (#23) and is used for **target
-  evidence**; assessor verdicts are not yet wired through it, so the registry
-  still records that claim rather than proving it.
+- Adding a real assessor is not just an id in a JSON file. An entry whose
+  assessments are unsigned says `attestation: "none"` and names no key; a signed
+  one declares `attestation: "detached-signature"` and names a **`keyId`**.
+  That `keyId` is only a *reference into the pinned trust root*: the registry can
+  never supply a public key, because a registry that could certify itself is the
+  bypass #45 and #23 both forbid.
+- A signed assessor verdict is verified on **four** separate facts, and all four
+  must hold: the signature is valid; the key is authorized for the
+  `assessor-verdict` scope; the key is **attributed** to the assessor that claims
+  the verdict (the signature alone cannot tell assessor A from B if B's key
+  signed it); and the verdict's subject matches the target being evaluated.
+  Each outcome is reported separately, and a failure is a **limitation on the
+  decision**, never a `failed` check and never a finding about the target.
+- **A verified verdict does not make the claim true.** It removes one limitation
+  ("this assessment is unsigned, so nobody is accountable for it") and nothing
+  else. When two assessors contradict each other, both are reported, the decision
+  says `winner: "none"`, and the gateway resolves nothing — deriving authority
+  from an assertion is precisely what this project does not do. Details:
+  [docs/SIGNED-EVIDENCE.md](docs/SIGNED-EVIDENCE.md).
 - `demo.strict` v0 configures no UIA `conflictPredicate`: contested status is
   unreachable by design. Introducing one requires a documented, domain-specific
   contradiction rule.
@@ -502,7 +590,27 @@ bytes it pins, not whatever currently sits at the reviewed path.
   runtime behavior.
 - Wellknown `live`, ranking and `record_control_verified` (control of record,
   not runtime identity) are observations, not identity, safety or authorization.
-- No target agent is invoked; no Wellknown network calls in the core demo.
+- **A signature is not truth.** A verified evidence bundle, and a verified
+  assessor verdict, establish *who asserted what* — that the bytes were signed by
+  a key that belongs to the party claimed, and that the statement is about this
+  target. They say nothing about whether the claim is correct. Both documents say
+  so in their own text.
+- **Three pinned keys are not a trust system.** The assessor entries, their trust
+  bases and their key bindings are demo assumptions checked into this repository.
+  Nothing here is a global or protocol trust decision, and no mechanism ranks one
+  assessor above another — deliberately, because ranking would make "who vouched"
+  into "who wins".
+- **No revocation, rotation or expiry.** The key set is static for the build. A
+  compromised key is compromised until a release removes it.
+- **No trusted time.** Timestamps in signed statements are validated for *form*
+  (strict ISO 8601 UTC) and nothing more; a future timestamp is allowed, because
+  refusing one would only punish clock skew without establishing anything. A
+  verdict cannot be judged "stale".
+- **No runtime behaviour claims.** Contract Builder checks declared documents;
+  UIA checks declared identity and lineage. Neither observes what an agent does
+  when it runs.
+- No target agent is invoked; no Wellknown network calls in the core demo (live
+  discovery is a separate, explicitly acknowledged route).
 
 ## Audit trail
 
@@ -524,7 +632,7 @@ trust token.
 
 | Path | Contents |
 |---|---|
-| `src/types.ts` | evidence status vocabulary |
+| `src/types.ts` | evidence status vocabulary (frozen) |
 | `src/policy.ts` | frozen `demo.strict` decision function |
 | `src/registry.ts` | local task/target/policy registries, trust constants |
 | `src/evidence.ts` | normalized evidence check constructors |
@@ -535,10 +643,21 @@ trust token.
 | `src/adapters/wellknownAdapter.ts` | Wellknown fixture adapter |
 | `src/orchestrator.ts` | `evaluateDelegation` pipeline |
 | `src/mcpServer.ts` | MCP server (`evaluate_delegation`, `discover_agents`) |
+| `src/canonical.ts` | RFC 8785 (JCS) canonicalisation — what signatures cover |
+| `src/signedBundle.ts` | #23: detached Ed25519 evidence bundles |
+| `src/assessorVerdict.ts` | #57: signed assessor verdicts (4 independent facts) |
+| `src/trustRoots.ts` | pinned public keys and the key-authorisation policy |
+| `src/pathGuard.ts` | byte-exact reads confined to the repository |
+| `src/liveDiscovery.ts` | #54: opt-in live Wellknown candidates (not evidence) |
+| `src/assessors.ts` | assessor registry: who may vouch, and with which key |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
 | `fixtures/wellknown/observations.json` | pinned Wellknown fixture bundle |
+| `fixtures/assessors.json` | the assessor registry (data, not code) |
+| `fixtures/verdicts/*.json` | signed assessor verdicts used by the demo |
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
+| `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
+| `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
 | `docs/pins.json` | machine-readable dependency pins |
 | `docs/deployment.md` | hosted demo: why serverful, rebuild/redeploy, proxy gotchas, ledger lifecycle |
