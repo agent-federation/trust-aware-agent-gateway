@@ -1,0 +1,218 @@
+{
+  "id": "binding-attestation-001",
+  "kind": "binding-attestation-cases",
+  "note": "Test-only Ed25519 key. Signature input is PAE(payloadType, JCS(body)).",
+  "payloadType": "application/vnd.tagw.binding-attestation.v1+json",
+  "publicKeyDer": "MCowBQYDK2VwAyEAqrtL7VaT3bUdasnPRuqFdAvI5yobOSxS4fFeqQhWqo8=",
+  "cases": [
+    {
+      "id": "BA01",
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "signature": "28tgRHG7naPQn+5izuQrMMFXmU5AVhl7GICyMqcN+d39DupGSkNB9RVT94yviQXuD4a7EwktiYy+mPXhTbkODA==",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "expected": {
+        "status": "verified"
+      }
+    },
+    {
+      "id": "BA02",
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "signature": "28tgRHG7naPQn+5izuQrMMFXmU5AVhl7GICyMqcN+d39DupGSkNB9RVT94yviQXuD4a7EwktiYy+mPXhTbkODA==",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:other"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "expected": {
+        "status": "unverifiable",
+        "reason": "adapter-not-authorized"
+      }
+    },
+    {
+      "id": "BA03",
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "signature": "J4gJuDmVc1VU2FnJKhE8SuwZTyx3XgV1BO1sbfaMP4jNw/tGrwVWax4RLwv4RNCTVjPMRuZdrv03kLdS+PyUCQ==",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "expected": {
+        "status": "unverifiable",
+        "reason": "signature"
+      }
+    },
+    {
+      "id": "BA04",
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000003"
+      },
+      "signature": "28tgRHG7naPQn+5izuQrMMFXmU5AVhl7GICyMqcN+d39DupGSkNB9RVT94yviQXuD4a7EwktiYy+mPXhTbkODA==",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "expected": {
+        "status": "unverifiable",
+        "reason": "signature"
+      }
+    },
+    {
+      "id": "BA05",
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "signature": "28tgRHG7naPQn+5izuQrMMFXmU5AVhl7GICyMqcN+d39DupGSkNB9RVT94yviQXuD4a7EwktiYy+mPXhTbkODA==",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2026-12-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "expected": {
+        "status": "unverifiable",
+        "reason": "key-invalid-at-issuance"
+      }
+    },
+    {
+      "id": "BA06",
+      "body": {
+        "schema": "tagw.auth-basis/binding-attestation/1",
+        "evidence_digest": "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+        "subject_kind": "adapter",
+        "subject_id": "adapter:demo",
+        "subject_revision": "0.1.0",
+        "subject_artifact_digest": "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451",
+        "bound_native_ids": [
+          "idv:demo@1"
+        ],
+        "protocol_version": "1",
+        "attester_id": "attester:demo",
+        "attester_domain": "domain:demo",
+        "issued_at": "2026-12-12T22:00:00Z",
+        "nonce": "00000000-0000-4000-8000-000000000002"
+      },
+      "signature": "28tgRHG7naPQn+5izuQrMMFXmU5AVhl7GICyMqcN+d39DupGSkNB9RVT94yviQXuD4a7EwktiYy+mPXhTbkODA==",
+      "authority": {
+        "attester_id": "attester:demo",
+        "domain": "domain:demo",
+        "adapter_ids": [
+          "adapter:demo"
+        ],
+        "not_before": "2026-12-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z"
+      },
+      "evaluation_time": "2026-12-21T00:00:00Z",
+      "expected": {
+        "status": "unverifiable",
+        "reason": "key-revoked"
+      }
+    }
+  ]
+}

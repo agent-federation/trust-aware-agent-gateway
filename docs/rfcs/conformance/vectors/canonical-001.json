@@ -21,7 +21,7 @@
     },
     {
       "id": "U04",
-      "value": 9007199254740992,
+      "rawValue": "9007199254740992",
       "expected": { "error": "unsafe-integer" }
     },
     {

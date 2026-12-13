@@ -40,9 +40,12 @@ Expected output ends with `PASS tagw.conformance/1`.
 
 ## Coverage and limitations
 
-Covered: canonical primitives and digest vectors, fingerprint/event identity,
-temporal verdict-to-outcome mapping, policy outcome precedence, and profile
-validity constraints.
+Covered: strict JSON text validation, canonical primitives and digest vectors,
+fingerprint/event identity, temporal verdict-to-outcome mapping, policy outcome
+precedence, profile validity constraints, PAE framing with multibyte UTF-8
+lengths, and executable binding-attestation verification (valid signature,
+unauthorized adapter, wrong signature, mutated body, key invalid at issuance,
+current revocation).
 
 Not yet covered: full `EvidenceRef` normalization fixtures, complete
 DecisionRecord serialization vectors, human-review correction/witness

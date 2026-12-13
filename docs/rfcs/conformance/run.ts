@@ -7,7 +7,7 @@
 //
 // Run: bun docs/rfcs/conformance/run.ts
 
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -85,7 +85,109 @@ function pae(payloadType: string, payload: string): Buffer {
   ]);
 }
 
-// ------------------------------------------------------------ fingerprint
+// ------------------------------------------------- strict JSON pre-validation
+
+/**
+ * Validates the raw JSON text before JSON.parse: duplicate object keys are
+ * rejected, and number tokens must be plain integers (no fraction, no
+ * exponent) within the I-JSON safe range.
+ */
+function strictJson(text: string): void {
+  let index = 0;
+  const skipWhitespace = () => {
+    while (index < text.length && " \t\n\r".includes(text[index] as string)) index += 1;
+  };
+  const parseString = (): string => {
+    const start = index;
+    index += 1;
+    while (index < text.length && text[index] !== '"') {
+      if (text[index] === "\\") index += 1;
+      index += 1;
+    }
+    if (index >= text.length) throw new Error("unterminated-string");
+    index += 1;
+    return JSON.parse(text.slice(start, index)) as string;
+  };
+  const parseNumber = () => {
+    const match = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/.exec(text.slice(index));
+    if (match === null) throw new Error("invalid-number");
+    if (match[2] !== undefined || match[3] !== undefined) throw new Error("non-integer-number");
+    const value = Number(match[0]);
+    if (!Number.isSafeInteger(value)) throw new Error("unsafe-integer");
+    index += match[0].length;
+  };
+  const parseValue = (): void => {
+    skipWhitespace();
+    const char = text[index];
+    if (char === "{") {
+      index += 1;
+      skipWhitespace();
+      const keys = new Set<string>();
+      if (text[index] === "}") {
+        index += 1;
+        return;
+      }
+      for (;;) {
+        skipWhitespace();
+        if (text[index] !== '"') throw new Error("expected-object-key");
+        const key = parseString();
+        if (keys.has(key)) throw new Error("duplicate-key");
+        keys.add(key);
+        skipWhitespace();
+        if (text[index] !== ":") throw new Error("expected-colon");
+        index += 1;
+        parseValue();
+        skipWhitespace();
+        if (text[index] === ",") {
+          index += 1;
+          continue;
+        }
+        if (text[index] === "}") {
+          index += 1;
+          return;
+        }
+        throw new Error("expected-object-separator");
+      }
+    }
+    if (char === "[") {
+      index += 1;
+      skipWhitespace();
+      if (text[index] === "]") {
+        index += 1;
+        return;
+      }
+      for (;;) {
+        parseValue();
+        skipWhitespace();
+        if (text[index] === ",") {
+          index += 1;
+          continue;
+        }
+        if (text[index] === "]") {
+          index += 1;
+          return;
+        }
+        throw new Error("expected-array-separator");
+      }
+    }
+    if (char === '"') {
+      parseString();
+      return;
+    }
+    for (const literal of ["true", "false", "null"]) {
+      if (text.startsWith(literal, index)) {
+        index += literal.length;
+        return;
+      }
+    }
+    parseNumber();
+  };
+  parseValue();
+  skipWhitespace();
+  if (index !== text.length) throw new Error("trailing-content");
+}
+
+// -------------------------------------------------------------- fingerprints
 
 interface FingerprintInput {
   request: Record<string, unknown>;
@@ -264,7 +366,9 @@ function expect(label: string, actual: unknown, expected: unknown): void {
 }
 
 for (const relative of MANIFEST.vectors) {
-  const vector = JSON.parse(readFileSync(path.join(ROOT, relative), "utf8")) as any;
+  const text = readFileSync(path.join(ROOT, relative), "utf8");
+  strictJson(text);
+  const vector = JSON.parse(text) as any;
   switch (vector.kind) {
     case "fingerprint-vector": {
       const actual = fingerprintValues(vector.input);
@@ -307,10 +411,61 @@ for (const relative of MANIFEST.vectors) {
       for (const c of vector.cases) {
         let actual: { canonical?: string; error?: string };
         try {
-          actual = { canonical: jcs(c.value) };
+          actual = { canonical: jcs(c.rawValue !== undefined ? JSON.parse(c.rawValue) : c.value) };
         } catch (error) {
           actual = { error: error instanceof Error ? error.message : String(error) };
         }
+        expect(`${vector.id}.${c.id}`, actual, c.expected);
+      }
+      break;
+    }
+    case "strict-json-cases": {
+      for (const c of vector.cases) {
+        let actual: { ok?: true; error?: string };
+        try {
+          strictJson(c.rawText);
+          actual = { ok: true };
+        } catch (error) {
+          actual = { error: error instanceof Error ? error.message : String(error) };
+        }
+        expect(`${vector.id}.${c.id}`, actual, c.expected);
+      }
+      break;
+    }
+    case "pae-cases": {
+      for (const c of vector.cases) {
+        expect(`${vector.id}.${c.id}`, pae(c.payloadType, c.payload).toString("hex"), c.expectedHex);
+      }
+      break;
+    }
+    case "binding-attestation-cases": {
+      const publicKey = createPublicKey({
+        key: Buffer.from(vector.publicKeyDer, "base64"),
+        format: "der",
+        type: "spki",
+      });
+      for (const c of vector.cases) {
+        const canonical = jcs(c.body);
+        let actual: { status: string; reason?: string };
+        const signatureValid = verifySignature(
+          null,
+          pae(vector.payloadType, canonical),
+          publicKey,
+          Buffer.from(c.signature, "base64"),
+        );
+        const authority = c.authority;
+        const issuedAt = c.body.issued_at;
+        const evaluationTime = c.evaluation_time;
+        if (!signatureValid) actual = { status: "unverifiable", reason: "signature" };
+        else if (c.body.attester_id !== authority.attester_id || c.body.attester_domain !== authority.domain)
+          actual = { status: "unverifiable", reason: "attester-identity" };
+        else if (!authority.adapter_ids.includes(c.body.subject_id))
+          actual = { status: "unverifiable", reason: "adapter-not-authorized" };
+        else if (!(authority.not_before <= issuedAt && issuedAt < authority.not_after))
+          actual = { status: "unverifiable", reason: "key-invalid-at-issuance" };
+        else if (authority.revoked_at !== undefined && authority.revoked_at <= evaluationTime)
+          actual = { status: "unverifiable", reason: "key-revoked" };
+        else actual = { status: "verified" };
         expect(`${vector.id}.${c.id}`, actual, c.expected);
       }
       break;

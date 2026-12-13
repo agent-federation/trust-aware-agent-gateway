@@ -10,6 +10,9 @@
     "vectors/record-digest-001.json",
     "vectors/temporal-001.json",
     "vectors/policy-001.json",
-    "vectors/profile-validity-001.json"
+    "vectors/profile-validity-001.json",
+    "vectors/strict-json-001.json",
+    "vectors/pae-001.json",
+    "vectors/binding-attestation-001.json"
   ]
 }
