@@ -672,6 +672,7 @@ trust token.
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
 | `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
+| `docs/POLICY-AS-CONTRACT.md` | the gateway checks its own policy declaration |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
 | `docs/pins.json` | machine-readable dependency pins |
 | `docs/deployment.md` | hosted demo: why serverful, rebuild/redeploy, proxy gotchas, ledger lifecycle |

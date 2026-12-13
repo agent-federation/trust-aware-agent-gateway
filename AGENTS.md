@@ -109,11 +109,12 @@ This list is the part of this file most likely to be wrong. **`gh issue list` an
 `gh pr list` are the source of truth**; treat everything below as orientation
 and check it before acting on it.
 
-- Done and closed: #23 (signed evidence bundles), #45 (runtime registries),
-  #50, #54 (live Wellknown + MCP over HTTP), #57 (signed assessor verdicts,
-  two assessors).
-- Tier-3, not started: #26 (policy profiles as declared CB projects), #27
-  (multi-target comparison).
+- Done and closed: #23, #26 (policy-as-contract), #45, #50, #54, #57,
+  #62 (trust-config snapshots), #63 (policy parser = CB's parser), #74
+  (repository invariants as tests).
+- Tier-3, not started: #27 (multi-target comparison — note: the maintainer does
+  not recommend it as written, because ranking risks collapsing evidence into a
+  score, which the project's invariants forbid).
 - #28 (UIA CORE-002/003 surfacing) is **blocked upstream** — nothing to do until
   the canonical UIA library grows those modules.
 - RFC #29 (Two-Domain Trust Federation) — discussion only, **NOT AUTHORIZED**.
@@ -141,6 +142,12 @@ code they were meant to guard, each for a different reason:
 
 A test that cannot fail is worse than no test: it converts an unverified claim
 into an apparent guarantee.
+
+Some of these rules are now **checked rather than remembered**
+(`tests/repositoryInvariants.test.ts`, Issue #74): no committed private keys, real
+pins, every `src` module referenced by a test, no test registering a product path
+for deletion, and a closed docs graph. That file also lists what it deliberately
+does NOT check — read it before assuming coverage.
 
 Corollary for tests that touch the filesystem: a test may **not** own a file the
 product depends on. `afterEach` cleanup deletes what a test registered, and a
