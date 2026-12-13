@@ -134,13 +134,17 @@ EvidenceRef = {
 
 ```text
 provenance = {
-  native:       { declared: { type, version }, verified: boolean },
-  source:       { declared: { artifact, revision }, verified: boolean },
-  adapter:      { id, version, implementation_digest },
-  dependencies: [{ name, version, digest, verified: boolean }],
-  basis:        "declared" | "verified_by_gateway" | "verified_by_independent_verifier"
+  native:       { declared: { type, version }, verified: boolean, basis },
+  source:       { declared: { artifact, revision }, verified: boolean, basis },
+  adapter:      { id, version, implementation_digest,
+                  verified: boolean, basis },
+  dependencies: [{ name, version, digest, verified: boolean, basis }]
 }
+basis = "declared" | "verified_by_gateway" | "verified_by_independent_verifier"
 ```
+
+- `basis` is per assertion, not global: mixed states are represented directly.
+- `adapter.verified` is true only if the loaded module's implementation digest was checked against the declared one. v1 does not do that, so it is `declared`.
 
 - `native` and `source` describe the upstream evidence type/version and the artifact revision it came from.
 - `adapter` identifies the running adapter, not the upstream source.
@@ -168,7 +172,7 @@ trust_policy = {
 - `default: "deny"` is the local default for **issuer trust**, not an authorization decision: an issuer not listed is not trusted, which normally leads to `UNKNOWN`/`needs_review`, never to a positive result.
 - `keys[]` are local trust anchors (key id, algorithm, public key). Key validity and revocation are evaluated as evidence at the applicable time.
 - `claim_types[]` and `evidence_types[]` scope what the issuer may speak to. Trusting an issuer for identity does not trust its assessments.
-- `conflict.default` is a closed enum: `needs_review | rejected` (default `needs_review`). It applies only to required evidence. An unresolved conflict on required evidence can never produce `accepted`. The policy profile's conflict rules take precedence over this default; neither can weaken the constraints in Section 7.4.
+- `conflict.default` is exactly `needs_review` in v1. An unresolved conflict on required evidence can never produce `accepted`, and it is not itself a demonstrable violation of the underlying evidence predicate. A domain that wants to reject on conflict must declare an explicit rule with predicate `no_conflict` and `on_failed: rejected`; that rule's failure is the demonstrable violation. The policy profile's conflict rules take precedence over this default; neither can weaken the constraints in Section 7.4.
 
 The trust policy is local, versioned and hashed into the DecisionRecord. It is never exchanged as evidence.
 
@@ -195,7 +199,7 @@ policy_profile = {
 - For `optional` rules, `on_failed`/`on_missing` have no effect: optional evidence never changes the outcome except to be recorded as a limitation.
 - `decision.outcomes` is exactly `[accepted, rejected, needs_review]`. `precedence` MUST be exactly `[rejected, needs_review, accepted]` in v1: `accepted` is strictly last, and a demonstrated violation precedes an unknown condition. `unknown` MUST be `needs_review`.
 - `waivable` has no effect while `allow_operator_acceptance` is false (v1).
-- `conflict.default` and every `conflict.per_claim` value are a closed enum: `needs_review | rejected` (default `needs_review`). Aggregation: evaluate per required claim; a claim-specific rule overrides the default for that claim; the strictest resulting outcome wins by `[rejected, needs_review]`. An unresolved conflict on required evidence can never yield `accepted`, and no rule may select one side of a conflict as the winner.
+- `conflict.default` and every `conflict.per_claim` value are exactly `needs_review` in v1. Aggregation: evaluate per required claim; any unresolved conflict yields `needs_review` unless an explicit `no_conflict` rule independently establishes a demonstrable violation (then `rejected`). A conflict rule never selects one side as the winner and never yields `accepted`.
 - `freshness.per_evidence_type.on_missing`, `on_stale`, `on_unavailable` are closed enums with exactly one permitted value for required evidence: `needs_review`. They are ignored for optional evidence. Configuration cannot turn a temporal `UNKNOWN` into `ALLOW` or into `accepted`.
 - Extended predicates and rule composition beyond this vocabulary are an **OPEN QUESTION** requiring a later profile revision.
 
@@ -206,7 +210,7 @@ policy_profile = {
 3. `accepted` outranking `needs_review` or `rejected` in `precedence`.
 4. `needs_review` outranking `rejected` when a required rule is demonstrably violated.
 5. `on_failed: needs_review` (or any non-`rejected` value) for a required rule.
-6. `accepted` from an unresolved conflict on required evidence, or a conflict rule that ignores or picks a winner.
+6. `accepted` from an unresolved conflict on required evidence, a conflict rule that ignores or picks a winner, or a conflict-policy value other than `needs_review` (rejection on conflict requires an explicit `no_conflict` rule).
 7. Any freshness-policy value other than `needs_review` for required evidence.
 8. Any value outside a closed enum.
 9. Any `on_missing`/`on_failed`/conflict/freshness value that weakens 1–8.
@@ -477,10 +481,36 @@ clock_contract = {
 }
 ```
 
-- `clock_basis.health` is `healthy` only if the read succeeds, `|host_time - high_water|` is within `uncertainty_ms + max_forward_step_ms`, and the process monotonic elapsed time agrees with wall time within the same bound. Without a second independent source the status is `unverified` beyond these checks; it is never `independently_trusted`.
+- `clock_basis.health` is derived from the **previous clock observation**, not from the high-water directly:
+
+```text
+expected_now = last_host_time + (monotonic_now - last_monotonic)
+deviation_ms = host_now - expected_now
+healthy                     iff -uncertainty_ms <= deviation_ms <= max_forward_step_ms
+rollback_suspected          iff deviation_ms < -uncertainty_ms
+forward_jump_suspected      iff deviation_ms > max_forward_step_ms
+```
+
+  Within one process this distinguishes ordinary elapsed time from a clock jump: elapsed time is already accounted for by the monotonic term, so it does not appear as deviation. `clock_adjustment_ms = deviation_ms` is recorded. Any `rollback_suspected` or `forward_jump_suspected` yields `UNKNOWN` and does not advance the high-water.
+
+  At restart there is no monotonic continuity, so a forward difference from the high-water cannot be distinguished from ordinary downtime. The status is then `unverified_after_restart`: time-sensitive required evidence is `UNKNOWN` unless the local policy explicitly accepts an unverified clock, and that acceptance is recorded. A backward difference below `high_water - uncertainty_ms` is a rollback and is `UNKNOWN` regardless of policy.
 - An admissible forward step is at most `max_forward_step_ms`; a larger jump yields `UNKNOWN` and does not advance the high-water.
-- `clock_authority` is a configured principal, distinct from the evaluation requester, that may append a `clock_correction` record. A correction MUST contain: the reason, evidence digests (unhealthy observations, bound violations), affected record IDs and their prior `clock_trusted` flags, old and new high-water values, and the authorization reference.
-- A correction MUST NOT lower the high-water below the maximum `evaluation_time` of records with `clock_trusted: true`, and MUST NOT edit historical records. It appends a new record; future evaluations use the corrected value with `corrected_from` referencing the prior value. Records in the corrected interval keep `clock_trusted: false`.
+- `clock_authority` is a configured principal, distinct from the evaluation requester, that may append a `clock_correction` record. A correction MUST contain: `correction_id`, `correction_seq`, the reason, evidence digests (unhealthy observations, bound violations), `covered_record_ids`, old and new high-water values, and the authorization reference.
+- Corrections are an **overlay**, never a mutation of history:
+
+```text
+base_trusted(r)      = r.clock_trusted           // as committed
+overlay_trusted(r)   = false if any correction covers r, else base_trusted(r)
+clock_epoch_base     = max(new_value of applied corrections)   // 0 if none
+effective_high_water = max(clock_epoch_base,
+                           max(evaluation_time(r) for overlay_trusted(r)))
+```
+
+  - A correction can only invalidate records, never resurrect them: no operation sets `overlay_trusted` back to true.
+  - A correction MUST NOT lower the effective value below the maximum `evaluation_time` of records that remain trusted and are not covered. It may lower the effective value only when no trusted record above `new_value` remains.
+  - Corrections are ordered by `correction_seq` and are idempotent by `correction_id`; conflicting corrections fail closed.
+  - Historical DecisionRecords keep their original `evaluation_time`, `clock_trusted` field and fingerprint. The overlay applies only to future evaluations; replay uses the original recorded values.
+  - The overlay is recomputable from the committed log, so it is auditable and reproducible.
 - Replay of a historical decision uses the recorded values and does not apply later corrections to past records.
 - Not provided: protection against the host administrator or a compromised gateway account, an external trusted time authority, or a global time reference. The uncertainty and forward-step configuration are local trust inputs and may be misconfigured (residual).
 
@@ -587,7 +617,10 @@ Rules:
 - [ ] The temporal verdict-to-outcome mapping in Section 8.2 is implemented for every listed case.
 - [ ] The clock contract and `clock_correction` authority are documented and tested, including the correction that cannot lower a trusted high-water.
 - [ ] Declared provenance is distinguished from verified provenance; no adapter reports a pin it did not check.
-- [ ] The versioned conformance corpus in Section 12.1 exists and is executable without reference-gateway internals.
+- [ ] The versioned conformance corpus in Section 12.1 exists in the repository and is executable without reference-gateway internals. **This is a ratification blocker until it exists.**
+- [ ] Clock health is derived from the previous observation (not the high-water), restart semantics are tested, and a correction overlay cannot resurrect or silently lower a trusted high-water.
+- [ ] Conflict policy is restricted to `needs_review`; rejection on conflict requires an explicit `no_conflict` rule.
+- [ ] Provenance records per-assertion basis, including adapter identity, and represents mixed verification states without a global flag.
 - [ ] Independent verifier scope agreed.
 - [ ] Implementation authorization remains a separate maintainer decision.
 
@@ -614,3 +647,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38�
 - Documentation requirement (at-least-once client semantics): comment 7658238393.
 - Rev 8 (auditor F-01–F-05): component digest definitions and fixture vector; temporal DENY fixed to `rejected`; native status mapping; review snapshot excluded from the semantic fingerprint; `evaluation_time` described as local policy time, not an independently trusted timestamp.
 - Rev 9 (PR review F-01–F-07): closed enums and validity constraints for conflict and freshness policy; normative temporal verdict-to-outcome table; clock contract with correction authority and limits; declared-versus-verified evidence provenance; audit-only review snapshot separation reaffirmed; versioned conformance corpus requirements.
+- Rev 10 (second-round review F-08–F-11): conflict policy restricted to `needs_review` (rejection on conflict requires an explicit `no_conflict` rule); clock health measured against the previous observation with restart semantics; clock-correction overlay defined; provenance schema made per-assertion consistent, including adapter identity.
