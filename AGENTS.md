@@ -103,15 +103,46 @@ ends in `DEMO PASS` if you touched the pipeline, policy, adapters or fixtures.
 - Commit messages: Conventional Commits; PR titles reference the issue
   (`feat(policy): Issue 24 — …`).
 
-## Current open threads (as of 2026-12-12)
+## Current open threads
 
-- Submission pins are done (PR #41); issue #21 still needs the video and slides
-  (deadline 2026-12-13 16:00 UTC).
-- Closed: #35 (pinned-checkout scoping rule lives in ci.yml comments and in
-  "Pinned upstreams — gotchas" below), #38 (server-side structured logging with
-  correlation ids, PR #42), #22/#24 (assessor registry, local_acceptance
-  profile — PRs #40/#39).
-- Tier-2 backlog: #23 signed evidence bundles.
-- RFC #29 (Two-Domain Trust Federation) — discussion only, NOT AUTHORIZED.
+This list is the part of this file most likely to be wrong. **`gh issue list` and
+`gh pr list` are the source of truth**; treat everything below as orientation
+and check it before acting on it.
 
-Check `gh issue list` / `gh pr list` before starting work; this list rots.
+- Done and closed: #23 (signed evidence bundles), #45 (runtime registries),
+  #50, #54 (live Wellknown + MCP over HTTP), #57 (signed assessor verdicts,
+  two assessors).
+- Tier-3, not started: #26 (policy profiles as declared CB projects), #27
+  (multi-target comparison).
+- #28 (UIA CORE-002/003 surfacing) is **blocked upstream** — nothing to do until
+  the canonical UIA library grows those modules.
+- RFC #29 (Two-Domain Trust Federation) — discussion only, **NOT AUTHORIZED**.
+- #21 (submission: video, slides) is owned by a separate session.
+
+## Regression tests: prove they fail first
+
+A test written for a bug is **not** a regression test until it has been seen
+failing against the broken code. Two ways to check, both cheap:
+
+1. reintroduce the defect (`git stash` the fix, or a one-line edit), run the
+   test, watch it fail for the *right* reason, then restore;
+2. ask what the test would do if the fix were absent — if the answer is "pass",
+   it tests something else.
+
+This is not theoretical here. In one session, three tests passed against the
+code they were meant to guard, each for a different reason:
+
+- the assertion matched a detail the bug also produced (a digest that was
+  computed, just from the wrong bytes);
+- the test relied on a filesystem walk that happened to find the right thing in
+  a dev workspace and would not have found it in the image;
+- the test exercised one error message's text instead of the state it meant to
+  bind, so a different malformed input slipped through.
+
+A test that cannot fail is worse than no test: it converts an unverified claim
+into an apparent guarantee.
+
+Corollary for tests that touch the filesystem: a test may **not** own a file the
+product depends on. `afterEach` cleanup deletes what a test registered, and a
+test that registers `fixtures/assessors.json` deletes the real registry. Write
+to a temporary path and assert the real file is untouched.
