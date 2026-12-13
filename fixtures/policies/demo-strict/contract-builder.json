@@ -1,0 +1,50 @@
+{
+  "manifestVersion": "0.1",
+  "project": {
+    "id": "demo-strict-policy",
+    "title": "demo.strict gateway policy, declared",
+    "revision": "0.1.0"
+  },
+  "profile": {
+    "id": "demo-strict-policy",
+    "version": "0.1.0",
+    "source": "./profile"
+  },
+  "inputs": [
+    {
+      "path": "policy.yml",
+      "format": "yaml",
+      "schema": "policy:document",
+      "entities": [
+        {
+          "kind": "policy",
+          "pointer": "/policies"
+        }
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "id": "SRC-DEMO-STRICT-POLICY",
+      "path": "source.md",
+      "adapter": "markdown",
+      "identity": {
+        "document": "DEMO-STRICT-POLICY",
+        "revision": "0.1.0"
+      }
+    }
+  ],
+  "render": [
+    {
+      "renderer": "demo-strict-policy",
+      "template": "profile:renderer.ts",
+      "outputs": {
+        "draft": "output/DEMO-STRICT-POLICY.draft.md",
+        "release": "output/DEMO-STRICT-POLICY.md"
+      }
+    }
+  ],
+  "output": {
+    "root": "."
+  }
+}

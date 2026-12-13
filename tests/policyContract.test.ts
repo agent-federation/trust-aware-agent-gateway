@@ -1,0 +1,329 @@
+// Policy-as-contract (Issue #26): the gateway checks its own policy.
+//
+// The invariant these tests protect is the one the feature exists for: a policy
+// DECLARATION that disagrees with the policy ENFORCEMENT must be caught, and
+// catching it must never turn into a finding about the target.
+//
+// Two halves, tested separately because they can only see different things:
+//   - the CB side validates the document's internal coherence (integration);
+//   - this module cross-checks the document against the code (pure).
+// A test that ran only the CB build would pass on a declaration that is
+// internally perfect and factually wrong.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { defaultCbRepoRoot } from "../src/adapters/cbAdapter.js";
+import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
+import { evaluateDelegation } from "../src/orchestrator.js";
+import { POLICY_PROFILE, POLICY_REVISION, REQUIRED_CHECKS } from "../src/policy.js";
+import {
+  checkPolicyContract,
+  compareDeclaredToEnforced,
+  declaredPolicyDigest,
+  type EnforcedPolicy,
+  POLICY_DOCUMENT,
+  POLICY_FIXTURE,
+  parseDeclaredPolicy,
+} from "../src/policyContract.js";
+import { EVIDENCE_STATUSES, isUnestablishableStatus } from "../src/types.js";
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const CB_ROOT = process.env.GATEWAY_CB_ROOT ?? defaultCbRepoRoot(REPO_ROOT);
+const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
+const INTEGRATION = CB_ROOT !== null && UIA_ROOT !== null;
+const integrationTest = INTEGRATION ? test : test.skip;
+
+const POLICY_PATH = path.join(REPO_ROOT, POLICY_FIXTURE, POLICY_DOCUMENT);
+const declaredText = (): string => readFileSync(POLICY_PATH, "utf8");
+
+const temporaryPaths: string[] = [];
+afterEach(() => {
+  while (temporaryPaths.length > 0) {
+    const target = temporaryPaths.pop();
+    // Only ever a file this test created; the real policy document is restored
+    // in `finally` by the test that edits it.
+    if (target !== undefined) rmSync(target, { force: true });
+  }
+});
+
+/** The policy the code actually enforces, built from the code's own constants. */
+function enforcedPolicy(overrides: Partial<EnforcedPolicy> = {}): EnforcedPolicy {
+  return {
+    profile: POLICY_PROFILE,
+    revision: POLICY_REVISION,
+    requiredRules: REQUIRED_CHECKS,
+    statusVocabulary: EVIDENCE_STATUSES,
+    dominance: {
+      violated: "failed",
+      unestablishable: EVIDENCE_STATUSES.filter(
+        (status) => status !== "ok" && status !== "failed" && isUnestablishableStatus(status),
+      ).concat("not_requested"),
+      satisfied: "ok",
+    },
+    optionalEvidence: ["discovery_observation"],
+    ...overrides,
+  };
+}
+
+function request() {
+  return {
+    taskRef: "task:demo.analysis",
+    targetRef: "target:demo.analysis-agent",
+    invocations: [
+      { id: "INVOKE-001", payload_kind: "dataset-ref", relations: { target_task: "TASK-ANALYSIS" } },
+    ],
+    policyProfile: "demo.strict",
+  };
+}
+
+function config() {
+  return {
+    now: 1_700_000_000_000,
+    ...(CB_ROOT === null ? {} : { cbRepoRoot: CB_ROOT }),
+    ...(UIA_ROOT === null ? {} : { uiaRoot: UIA_ROOT }),
+  };
+}
+
+// ---- the declaration matches the enforcement -----------------------------
+
+describe("#26: the checked-in policy describes what the gateway enforces", () => {
+  test("it parses into the declared shape", () => {
+    const declared = parseDeclaredPolicy(declaredText());
+    expect(declared.profile).toBe(POLICY_PROFILE);
+    expect(declared.revision).toBe(POLICY_REVISION);
+    expect([...declared.requiredRules].sort()).toEqual([...REQUIRED_CHECKS].sort());
+    // The dominance relation must cover the whole status vocabulary: a status
+    // the policy names but does not classify is evidence with no answer.
+    const covered = new Set([
+      declared.dominance.violated,
+      declared.dominance.satisfied,
+      ...declared.dominance.unestablishable,
+    ]);
+    for (const status of declared.statusVocabulary) {
+      expect(covered.has(status), status).toBe(true);
+    }
+  });
+
+  test("the cross-check verifies it against the code", () => {
+    const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy());
+    expect(outcome.kind).toBe("verified");
+    if (outcome.kind === "verified") {
+      expect(outcome.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(outcome.revision).toBe(POLICY_REVISION);
+    }
+  });
+
+  test("the digest is stable across reads", () => {
+    const first = parseDeclaredPolicy(declaredText());
+    const second = parseDeclaredPolicy(declaredText());
+    expect(declaredPolicyDigest(first)).toBe(declaredPolicyDigest(second));
+  });
+});
+
+// ---- drift between declaration and code is CAUGHT ------------------------
+
+describe("#26: a declaration that drifts from the code is refused", () => {
+  test("an extra required rule in the CODE is caught", () => {
+    // The direction that will actually happen: someone adds a rule to the
+    // decision function and forgets the policy document.
+    const outcome = checkPolicyContract(
+      REPO_ROOT,
+      enforcedPolicy({ requiredRules: [...REQUIRED_CHECKS, "cost"] }),
+    );
+    expect(outcome.kind).toBe("mismatched");
+    if (outcome.kind === "mismatched") {
+      expect(outcome.differences.join(" ")).toContain("required_rules");
+      expect(outcome.differences.join(" ")).toContain("cost");
+    }
+  });
+
+  test("a removed required rule is caught", () => {
+    const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy({ requiredRules: ["contract"] }));
+    expect(outcome.kind).toBe("mismatched");
+  });
+
+  test("a revision bump in the code is caught", () => {
+    const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy({ revision: "v9.9" }));
+    expect(outcome.kind).toBe("mismatched");
+    if (outcome.kind === "mismatched") {
+      expect(outcome.differences.join(" ")).toContain("revision");
+    }
+  });
+
+  test("a changed dominance relation is caught", () => {
+    const enforced = enforcedPolicy();
+    const outcome = checkPolicyContract(
+      REPO_ROOT,
+      enforcedPolicy({ dominance: { ...enforced.dominance, violated: "error" } }),
+    );
+    expect(outcome.kind).toBe("mismatched");
+    if (outcome.kind === "mismatched") {
+      expect(outcome.differences.join(" ")).toContain("dominance.violated");
+    }
+  });
+
+  test("a changed status vocabulary is caught", () => {
+    const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy({ statusVocabulary: ["ok", "failed"] }));
+    expect(outcome.kind).toBe("mismatched");
+  });
+
+  test("a changed optional-evidence set is caught", () => {
+    const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy({ optionalEvidence: [] }));
+    expect(outcome.kind).toBe("mismatched");
+    if (outcome.kind === "mismatched") {
+      expect(outcome.differences.join(" ")).toContain("optional_evidence");
+    }
+  });
+
+  test("a declaration that lets a ceiling reject is refused", () => {
+    // Not a drift from this code — a policy the gateway refuses to implement.
+    const text = declaredText().replace("      may_reject: false", "      may_reject: true");
+    const declared = parseDeclaredPolicy(text);
+    const differences = compareDeclaredToEnforced(declared, enforcedPolicy());
+    expect(differences.join(" ")).toContain("ceiling");
+  });
+
+  test("an unreadable declaration is reported, not thrown", () => {
+    const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy(), {
+      read: () => {
+        throw new Error("simulated read failure");
+      },
+    });
+    expect(outcome.kind).toBe("unreadable");
+  });
+
+  test("a document with a missing section is unreadable, never defaulted", () => {
+    // A parser that skipped an unfamiliar field would let a declaration pass by
+    // being incomplete. Missing is an error.
+    const text = declaredText().replace(/^ {4}required_rules:\n(?: {6}- \w+\n)+/m, "");
+    expect(() => parseDeclaredPolicy(text)).toThrow(/required_rules/);
+  });
+});
+
+// ---- the decision says which policy it was computed under ----------------
+
+describe("#26: the decision binds the policy it was computed under", () => {
+  integrationTest(
+    "a verified policy is reported and changes nothing else",
+    async () => {
+      const result = await evaluateDelegation(request(), config());
+      expect(result.decision).toBe("accepted");
+      expect(result.policyContract?.status).toBe("verified");
+      expect(result.policyContract?.revision).toBe(POLICY_REVISION);
+      expect(result.policyContract?.digest).toMatch(/^sha256:/);
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "the policy digest is part of the decision id",
+    async () => {
+      // The audit lesson applied: a test that only asserts "the id did not
+      // change" passes with the feature REMOVED — it was in this file in the
+      // first draft. This one must fail without the digest, so it asserts the
+      // id moves when the declared policy moves.
+      const original = declaredText();
+      try {
+        const before = await evaluateDelegation(request(), config());
+        expect(before.policyContract?.status).toBe("verified");
+
+        // A comment is not part of the canonical declaration: the id binds the
+        // POLICY, not the file bytes.
+        writeFileSync(POLICY_PATH, `${original}\n# a comment added by a test\n`);
+        const commented = await evaluateDelegation(request(), config());
+        expect(commented.decisionId).toBe(before.decisionId);
+
+        // A declared field that disagrees with the code changes BOTH the digest
+        // and the cross-check outcome, so the id must move.
+        writeFileSync(POLICY_PATH, original.replace("    revision: v0.1", "    revision: v0.1-alt"));
+        const drifted = await evaluateDelegation(request(), config());
+        expect(drifted.policyContract?.status).toBe("mismatched");
+        expect(drifted.decisionId).not.toBe(before.decisionId);
+
+        // Restoring the document restores the id: the binding is deterministic.
+        writeFileSync(POLICY_PATH, original);
+        const restored = await evaluateDelegation(request(), config());
+        expect(restored.decisionId).toBe(before.decisionId);
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
+
+  integrationTest(
+    "a declaration that disagrees with the code caps the verdict, never rejects",
+    async () => {
+      const original = declaredText();
+      try {
+        // Break the declaration: claim a rule nobody enforces. The CB build fails
+        // (internally fine, factually wrong is caught by the cross-check).
+        writeFileSync(
+          POLICY_PATH,
+          original.replace("      - provenance\n", "      - provenance\n      - cost\n"),
+        );
+        const result = await evaluateDelegation(request(), config());
+
+        expect(result.decision).toBe("needs_review");
+        // Never `rejected`: a broken declaration is the gateway's own problem.
+        expect(result.decision).not.toBe("rejected");
+        expect(result.policyContract?.status).toBe("mismatched");
+        expect(result.policyContract?.differences?.join(" ")).toContain("required_rules");
+        // The cap arrives through the policy's CEILING channel, not as a pushed
+        // `provenance` check: the policy ignores a duplicate required check by
+        // design, so a pushed one would be dropped silently.
+        expect(result.reasons.join(" ")).toContain("does not describe its enforced policy");
+        expect(result.limitations.join(" ")).toContain("could reach was needs_review");
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
+
+  integrationTest("the real policy document is untouched by these tests", async () => {
+    // The same rule the assessor-registry test had to learn: a test may not own
+    // a file the product depends on.
+    const declared = parseDeclaredPolicy(declaredText());
+    expect(declared.revision).toBe(POLICY_REVISION);
+    expect([...declared.requiredRules].sort()).toEqual([...REQUIRED_CHECKS].sort());
+  });
+});
+
+// ---- the digest, isolated from the ceiling ------------------------------
+
+describe("#26: the policy digest binds the decision independently of the outcome", () => {
+  test("two declarations that BOTH verify still produce different identities", () => {
+    // The first version of this test compared a verified decision against a
+    // MISMATCHED one and asserted the ids differ. That passes with the digest
+    // removed, because the mismatched case also changes the ceiling, the reason
+    // and the limitation — the digest was never what made them differ. Isolating
+    // it needs two documents that the cross-check judges identically, so only
+    // the declaration itself can move the identity.
+    const text = readFileSync(path.join(REPO_ROOT, POLICY_FIXTURE, POLICY_DOCUMENT), "utf8");
+    const declared = parseDeclaredPolicy(text);
+    const reordered = parseDeclaredPolicy(
+      text.replace(
+        "      - contract\n      - identity\n      - provenance",
+        "      - identity\n      - contract\n      - provenance",
+      ),
+    );
+
+    // Both describe the same policy: the cross-check sorts before comparing.
+    expect(compareDeclaredToEnforced(reordered, enforcedPolicy())).toEqual([]);
+    expect(compareDeclaredToEnforced(declared, enforcedPolicy())).toEqual([]);
+
+    // ...and the digest still distinguishes the documents, because it covers the
+    // declaration as written. This is the binding the ceiling cannot provide.
+    expect(declaredPolicyDigest(reordered)).not.toBe(declaredPolicyDigest(declared));
+  });
+
+  test("the digest ignores formatting that carries no meaning", () => {
+    const text = readFileSync(path.join(REPO_ROOT, POLICY_FIXTURE, POLICY_DOCUMENT), "utf8");
+    const withComments = text.replace("policies:", "# a leading comment\n# another one\n\npolicies:");
+    expect(declaredPolicyDigest(parseDeclaredPolicy(withComments))).toBe(
+      declaredPolicyDigest(parseDeclaredPolicy(text)),
+    );
+  });
+});

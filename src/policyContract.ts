@@ -1,0 +1,342 @@
+// Policy-as-contract (Issue #26): the gateway checks its own policy.
+//
+// The claim of this project is "verify the input before you decide". Until this
+// module existed, that stopped at the rulebook: `src/policy.ts` judged every
+// delegation and nothing judged it.
+//
+// Two halves, each honest about what it can see:
+//
+//   CB build (fixtures/policies/demo-strict)  -> the declared document is
+//       well-formed and internally coherent. The profile validator can only see
+//       the document; it has no channel to code constants, and inventing one
+//       would let the declaration agree with itself.
+//
+//   this module                              -> the declared document describes
+//       the policy that is ACTUALLY enforced. Here both are visible, so the
+//       comparison is real rather than decorative.
+//
+// What this is NOT: a second implementation of the decision. The decision stays
+// in `src/policy.ts`; this only compares a declaration against it. Re-deriving
+// the algorithm here would create two copies and no guarantee they agree, which
+// is the trap the issue's own warning describes.
+
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { canonicalizeToString } from "./canonical.js";
+
+/** The declared policy document the gateway ships and checks. */
+export const POLICY_FIXTURE = "fixtures/policies/demo-strict";
+export const POLICY_DOCUMENT = "policy.yml";
+
+/** One declared policy, as parsed from `policy.yml`. */
+export interface DeclaredPolicy {
+  readonly profile: string;
+  readonly revision: string;
+  readonly requiredRules: readonly string[];
+  readonly statusVocabulary: readonly string[];
+  readonly dominance: {
+    readonly violated: string;
+    readonly unestablishable: readonly string[];
+    readonly satisfied: string;
+  };
+  readonly optionalEvidence: readonly string[];
+  readonly ceiling: { readonly allowed: boolean; readonly mayRaise: boolean; readonly mayReject: boolean };
+}
+
+/** What the code actually enforces, as reported by the caller. */
+export interface EnforcedPolicy {
+  readonly profile: string;
+  readonly revision: string;
+  readonly requiredRules: readonly string[];
+  readonly statusVocabulary: readonly string[];
+  readonly dominance: {
+    readonly violated: string;
+    readonly unestablishable: readonly string[];
+    readonly satisfied: string;
+  };
+  readonly optionalEvidence: readonly string[];
+}
+
+export type PolicyContractOutcome =
+  /** The declaration matches the enforcement. */
+  | { readonly kind: "verified"; readonly digest: string; readonly revision: string }
+  /** The declaration is readable but disagrees with the code. */
+  | {
+      readonly kind: "mismatched";
+      readonly digest: string;
+      readonly revision: string;
+      readonly differences: readonly string[];
+    }
+  /** The declaration could not be read or understood at all. */
+  | { readonly kind: "unreadable"; readonly reason: string };
+
+/**
+ * Parses the gateway's own YAML policy document.
+ *
+ * Deliberately minimal: the document has a fixed, tiny shape that this project
+ * owns and checks, and a general-purpose YAML dependency for one hand-written
+ * file would add a parser to the trust boundary for no benefit. The CB build is
+ * what validates it properly; this reads the fields the cross-check needs.
+ *
+ * Anything it does not understand is an error, never a default: a parser that
+ * silently skipped a field would let a declaration pass by being unreadable.
+ */
+export function parseDeclaredPolicy(text: string): DeclaredPolicy {
+  const lines = text.split("\n");
+  const problems: string[] = [];
+
+  // Locate the single policy entity under `policies:`.
+  const start = lines.findIndex((line) => /^policies:\s*$/.test(line));
+  if (start === -1) throw new Error("policy document has no `policies:` list");
+  const firstEntry = lines.findIndex((line, index) => index > start && /^\s*-\s/.test(line));
+  const firstEntryLine = firstEntry === -1 ? undefined : lines[firstEntry];
+  if (firstEntryLine === undefined) throw new Error("`policies:` declares no entry");
+
+  const entryIndent = firstEntryLine.length - firstEntryLine.trimStart().length;
+  const fieldIndent = entryIndent + 2;
+
+  const scalars = new Map<string, string>();
+  const lists = new Map<string, string[]>();
+  let currentList: string | null = null;
+  let dominanceViolated: string | null = null;
+  let dominanceSatisfied: string | null = null;
+  const dominanceUnestablishable: string[] = [];
+  let inDominance = false;
+  let inDominanceUnestablishable = false;
+  let ceilingAllowed: boolean | null = null;
+  let ceilingMayRaise: boolean | null = null;
+  let ceilingMayReject: boolean | null = null;
+  let inCeiling = false;
+
+  for (let index = firstEntry; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line === undefined || line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    const trimmed = line.trim();
+
+    // A deeper line belongs to the block we are inside.
+    if (inCeiling && indent > fieldIndent) {
+      const match = /^([a-z_]+):\s*(\S+)\s*$/.exec(trimmed);
+      if (match !== null) {
+        const [, key, value] = match;
+        if (key === "allowed") ceilingAllowed = value === "true";
+        if (key === "may_raise") ceilingMayRaise = value === "true";
+        if (key === "may_reject") ceilingMayReject = value === "true";
+      }
+      continue;
+    }
+    if (inDominanceUnestablishable && indent > fieldIndent + 2 && trimmed.startsWith("- ")) {
+      dominanceUnestablishable.push(trimmed.slice(2).trim());
+      continue;
+    }
+    if (inDominance && indent > fieldIndent) {
+      const match = /^(violated|satisfied):\s*(\S+)\s*$/.exec(trimmed);
+      if (match !== null) {
+        if (match[1] === "violated") dominanceViolated = match[2] ?? null;
+        if (match[1] === "satisfied") dominanceSatisfied = match[2] ?? null;
+        continue;
+      }
+      if (/^unestablishable:\s*$/.test(trimmed)) {
+        inDominanceUnestablishable = true;
+        continue;
+      }
+    }
+    if (currentList !== null && indent > fieldIndent && trimmed.startsWith("- ")) {
+      lists.get(currentList)?.push(trimmed.slice(2).trim());
+      continue;
+    }
+
+    // A new top-level field ends whatever block we were in.
+    currentList = null;
+    inDominance = false;
+    inDominanceUnestablishable = false;
+    inCeiling = false;
+
+    const entryMatch = /^-\s+([a-z_]+):\s*(.*)$/.exec(trimmed);
+    const fieldMatch = /^([a-z_]+):\s*(.*)$/.exec(trimmed);
+    const match = entryMatch ?? fieldMatch;
+    if (match === null) {
+      if (indent <= entryIndent) break; // end of the policy entry
+      continue;
+    }
+    const [, key = "", rawValue = ""] = match;
+    const value = rawValue.trim();
+    if (value === "") {
+      // A block: it is either a list or a nested object.
+      if (key === "dominance") {
+        inDominance = true;
+      } else if (key === "ceiling") {
+        inCeiling = true;
+      } else {
+        currentList = key;
+        lists.set(key, []);
+      }
+      continue;
+    }
+    scalars.set(key, value);
+  }
+
+  const required = (key: string): string => {
+    const value = scalars.get(key);
+    if (value === undefined || value === "") problems.push(`missing "${key}"`);
+    return value ?? "";
+  };
+  const requiredList = (key: string): string[] => {
+    const value = lists.get(key);
+    if (value === undefined || value.length === 0) problems.push(`missing or empty "${key}"`);
+    return value ?? [];
+  };
+
+  const profile = required("profile");
+  const revision = required("revision");
+  const requiredRules = requiredList("required_rules");
+  const statusVocabulary = requiredList("status_vocabulary");
+  const optionalEvidence = lists.get("optional_evidence") ?? [];
+  if (dominanceViolated === null) problems.push('missing "dominance.violated"');
+  if (dominanceSatisfied === null) problems.push('missing "dominance.satisfied"');
+  if (dominanceUnestablishable.length === 0) problems.push('missing or empty "dominance.unestablishable"');
+  if (ceilingAllowed === null) problems.push('missing "ceiling.allowed"');
+  if (ceilingMayRaise === null) problems.push('missing "ceiling.may_raise"');
+  if (ceilingMayReject === null) problems.push('missing "ceiling.may_reject"');
+
+  if (problems.length > 0) {
+    throw new Error(`policy document is not understandable: ${problems.join("; ")}`);
+  }
+
+  return {
+    profile,
+    revision,
+    requiredRules,
+    statusVocabulary,
+    dominance: {
+      violated: dominanceViolated as string,
+      unestablishable: dominanceUnestablishable,
+      satisfied: dominanceSatisfied as string,
+    },
+    optionalEvidence,
+    ceiling: {
+      allowed: ceilingAllowed as boolean,
+      mayRaise: ceilingMayRaise as boolean,
+      mayReject: ceilingMayReject as boolean,
+    },
+  };
+}
+
+/** Canonical digest of a declaration: what changes when the policy text changes. */
+export function declaredPolicyDigest(declared: DeclaredPolicy): string {
+  return `sha256:${new Bun.CryptoHasher("sha256")
+    .update(
+      canonicalizeToString({
+        profile: declared.profile,
+        revision: declared.revision,
+        requiredRules: [...declared.requiredRules],
+        statusVocabulary: [...declared.statusVocabulary],
+        dominance: {
+          violated: declared.dominance.violated,
+          unestablishable: [...declared.dominance.unestablishable],
+          satisfied: declared.dominance.satisfied,
+        },
+        optionalEvidence: [...declared.optionalEvidence],
+        ceiling: {
+          allowed: declared.ceiling.allowed,
+          mayRaise: declared.ceiling.mayRaise,
+          mayReject: declared.ceiling.mayReject,
+        },
+      }),
+    )
+    .digest("hex")}`;
+}
+
+const sorted = (values: readonly string[]): string[] => [...values].sort();
+
+/** Compares a declaration against the enforcement, field by field. */
+export function compareDeclaredToEnforced(declared: DeclaredPolicy, enforced: EnforcedPolicy): string[] {
+  const differences: string[] = [];
+  if (declared.profile !== enforced.profile) {
+    differences.push(`profile: declared "${declared.profile}", enforced "${enforced.profile}"`);
+  }
+  if (declared.revision !== enforced.revision) {
+    differences.push(`revision: declared "${declared.revision}", enforced "${enforced.revision}"`);
+  }
+  const declaredRules = sorted(declared.requiredRules);
+  const enforcedRules = sorted(enforced.requiredRules);
+  if (declaredRules.join(",") !== enforcedRules.join(",")) {
+    differences.push(
+      `required_rules: declared [${declaredRules.join(", ")}], enforced [${enforcedRules.join(", ")}]`,
+    );
+  }
+  const declaredStatuses = sorted(declared.statusVocabulary);
+  const enforcedStatuses = sorted(enforced.statusVocabulary);
+  if (declaredStatuses.join(",") !== enforcedStatuses.join(",")) {
+    differences.push(
+      `status_vocabulary: declared [${declaredStatuses.join(", ")}], enforced [${enforcedStatuses.join(", ")}]`,
+    );
+  }
+  if (declared.dominance.violated !== enforced.dominance.violated) {
+    differences.push(
+      `dominance.violated: declared "${declared.dominance.violated}", enforced "${enforced.dominance.violated}"`,
+    );
+  }
+  if (declared.dominance.satisfied !== enforced.dominance.satisfied) {
+    differences.push(
+      `dominance.satisfied: declared "${declared.dominance.satisfied}", enforced "${enforced.dominance.satisfied}"`,
+    );
+  }
+  const declaredUnestablishable = sorted(declared.dominance.unestablishable);
+  const enforcedUnestablishable = sorted(enforced.dominance.unestablishable);
+  if (declaredUnestablishable.join(",") !== enforcedUnestablishable.join(",")) {
+    differences.push(
+      `dominance.unestablishable: declared [${declaredUnestablishable.join(", ")}], enforced [${enforcedUnestablishable.join(", ")}]`,
+    );
+  }
+  const declaredOptional = sorted(declared.optionalEvidence);
+  const enforcedOptional = sorted(enforced.optionalEvidence);
+  if (declaredOptional.join(",") !== enforcedOptional.join(",")) {
+    differences.push(
+      `optional_evidence: declared [${declaredOptional.join(", ")}], enforced [${enforcedOptional.join(", ")}]`,
+    );
+  }
+  // A ceiling that could raise a verdict or reject is not a policy the gateway
+  // implements at all, whatever the code currently does.
+  if (declared.ceiling.mayRaise || declared.ceiling.mayReject) {
+    differences.push("ceiling: declared as able to raise a verdict or reject; a ceiling may only lower");
+  }
+  return differences;
+}
+
+/**
+ * Reads and cross-checks the gateway's declared policy.
+ *
+ * Never throws: an unreadable or disagreeing declaration is a reported outcome,
+ * because the caller has to turn it into an `error` check and a capped verdict,
+ * not a crash.
+ */
+export function checkPolicyContract(
+  repoRoot: string,
+  enforced: EnforcedPolicy,
+  /**
+   * Test seam: how the document text is obtained. Production reads the pinned
+   * file; a test supplies a broken read to prove the fail-closed path without
+   * depending on file permissions.
+   */
+  options: { readonly read?: () => string } = {},
+): PolicyContractOutcome {
+  let declared: DeclaredPolicy;
+  try {
+    const text =
+      options.read?.() ?? readFileSync(path.join(repoRoot, POLICY_FIXTURE, POLICY_DOCUMENT), "utf8");
+    declared = parseDeclaredPolicy(text);
+  } catch (error) {
+    return {
+      kind: "unreadable",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const digest = declaredPolicyDigest(declared);
+  const differences = compareDeclaredToEnforced(declared, enforced);
+  if (differences.length > 0) {
+    return { kind: "mismatched", digest, revision: declared.revision, differences };
+  }
+  return { kind: "verified", digest, revision: declared.revision };
+}

@@ -1,0 +1,34 @@
+{
+  "id": "demo-strict-policy",
+  "version": "0.1.0",
+  "entityKinds": {
+    "policy": {
+      "schema": "policy:profile",
+      "identity": "profile"
+    }
+  },
+  "schemas": {
+    "policy:profile": "schemas/policy.schema.json",
+    "policy:document": "schemas/policy-document.schema.json"
+  },
+  "documents": [
+    {
+      "key": "policy",
+      "input": "policy.yml"
+    }
+  ],
+  "relations": [],
+  "view": "view.ts",
+  "validator": "validator.ts",
+  "files": [
+    "profile.json",
+    "catalog.json",
+    "renderer.ts",
+    "schemas/policy-document.schema.json",
+    "schemas/policy.schema.json",
+    "view.ts",
+    "validator.ts"
+  ],
+  "dependencies": {},
+  "diagnostics": "catalog.json"
+}

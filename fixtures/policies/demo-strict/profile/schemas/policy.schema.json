@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "policy:profile",
+  "title": "A declared gateway policy profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "revision",
+    "required_rules",
+    "status_vocabulary",
+    "dominance",
+    "optional_evidence",
+    "ceiling"
+  ],
+  "properties": {
+    "profile": { "type": "string", "minLength": 1 },
+    "revision": { "type": "string", "minLength": 1 },
+    "required_rules": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "status_vocabulary": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "dominance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["violated", "unestablishable", "satisfied"],
+      "properties": {
+        "violated": { "type": "string", "minLength": 1 },
+        "unestablishable": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "satisfied": { "type": "string", "minLength": 1 }
+      }
+    },
+    "optional_evidence": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "ceiling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowed", "may_raise", "may_reject"],
+      "properties": {
+        "allowed": { "type": "boolean" },
+        "may_raise": { "type": "boolean" },
+        "may_reject": { "type": "boolean" }
+      }
+    }
+  }
+}

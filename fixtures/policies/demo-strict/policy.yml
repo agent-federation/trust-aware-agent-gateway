@@ -1,0 +1,60 @@
+# The `demo.strict` policy, declared.
+#
+# This is the policy as a document. `src/policy.ts` remains the ONLY
+# implementation of the decision — this declares what that implementation is
+# supposed to be, and the Contract Builder project around it refuses a document
+# that disagrees with the code (see profile/validator.ts).
+#
+# Why declare it: the gateway's claim is "verify the input before you decide".
+# Until this project existed, that stopped at its own rulebook — the policy
+# judging every delegation was the one artifact in the pipeline nobody checked.
+policies:
+  - profile: demo.strict
+    revision: v0.1
+
+    # The rules every delegation must satisfy.
+    #
+    # Order is presentation only: the decision does not depend on it, because a
+    # demonstrable violation dominates an unestablishable rule (see `dominance`).
+    required_rules:
+      - contract
+      - identity
+      - provenance
+
+    # The evidence status vocabulary this policy is defined over. Not a
+    # preference: a policy using a status the pipeline cannot produce would be
+    # describing a different system. The cross-check in src/policyContract.ts
+    # compares it against src/types.ts.
+    status_vocabulary:
+      - ok
+      - failed
+      - insufficient
+      - unavailable
+      - error
+      - not_requested
+      - unknown
+
+    # How statuses combine into a decision: `failed` > unestablishable > `ok`.
+    # `accepted` requires EVERY required rule to be `ok` — the absence of a
+    # `failed` is not enough.
+    dominance:
+      violated: failed
+      unestablishable:
+        - insufficient
+        - unavailable
+        - error
+        - unknown
+        - not_requested
+      satisfied: ok
+
+    # Optional evidence never participates in the decision, whatever it says.
+    optional_evidence:
+      - discovery_observation
+
+    # A ceiling may only LOWER a verdict, and may never produce `rejected` —
+    # that would let a trust-configuration cap assert a violation nobody
+    # demonstrated. Declared here so the constraint is visible in the policy.
+    ceiling:
+      allowed: true
+      may_raise: false
+      may_reject: false
