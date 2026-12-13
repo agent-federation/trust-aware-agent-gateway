@@ -277,12 +277,12 @@ describe("demo server: POST /api/evaluate transport", () => {
     expect(options.auditLedgerPath).toBeString();
   });
 
-  test("passes the pinned evaluation instant and paths, never client values", async () => {
+  test("passes the injected clock and paths, never client values", async () => {
     type EvalConfig = Parameters<NonNullable<DemoServerDeps["evaluate"]>>[1];
     // Assigned inside an async callback, so TS would narrow it to null.
     const capture: { value: EvalConfig | null } = { value: null };
     const { handler, options } = handlerWith(
-      {},
+      { now: DEMO_NOW },
       {
         evaluate: async (_request: DelegationRequest, config: EvalConfig) => {
           capture.value = config;
@@ -294,10 +294,33 @@ describe("demo server: POST /api/evaluate transport", () => {
     // Persistence is not passed to the evaluator: the server appends the
     // decision itself, after it has proven the decision returnable (finding F-02).
     expect("auditLedgerPath" in (capture.value ?? {})).toBe(false);
+    // An EXPLICIT clock injection is honoured verbatim (deterministic tests).
     expect(capture.value?.now).toBe(DEMO_NOW);
     expect(capture.value?.cbRepoRoot).toBe(OPTIONS.cbRepoRoot);
     expect(capture.value?.uiaRoot).toBe(OPTIONS.uiaRoot);
     expect(options.auditLedgerPath).toBeString();
+  });
+
+  test("the runtime clock is the real clock when no clock is injected", async () => {
+    // The demo's pinned instant is a SCENARIO time, not a runtime default: a
+    // 2026-issued trust snapshot must not be judged against November 2023.
+    type EvalConfig = Parameters<NonNullable<DemoServerDeps["evaluate"]>>[1];
+    const capture: { value: EvalConfig | null } = { value: null };
+    const before = Date.now();
+    const { handler } = handlerWith(
+      {},
+      {
+        evaluate: async (_request: DelegationRequest, config: EvalConfig) => {
+          capture.value = config;
+          return stubDecision();
+        },
+      },
+    );
+    await handler(evaluateBody(DEMO_SCENARIOS[0].request));
+    const captured = capture.value?.now ?? 0;
+    expect(captured).toBeGreaterThanOrEqual(before);
+    expect(captured).toBeLessThanOrEqual(Date.now());
+    expect(captured).not.toBe(DEMO_NOW);
   });
 
   test("refuses bodies over the cap without reading them all", async () => {

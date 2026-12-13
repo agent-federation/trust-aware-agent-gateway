@@ -1101,3 +1101,77 @@ describe("#62 the decision, not just the trust helper, is bound to the snapshot"
     120_000,
   );
 });
+
+// ---- runtime clock vs the demo scenario clock (F-01) ---------------------
+
+describe("#62 trust freshness follows the runtime instant, not the demo scenario clock", () => {
+  const REAL_NOW_MS = Date.now();
+  const REAL_NOW = new Date(REAL_NOW_MS).toISOString();
+  const aroundNow = {
+    issued_at: new Date(REAL_NOW_MS - 3_600_000).toISOString(),
+    expires_at: new Date(REAL_NOW_MS + 3_600_000).toISOString(),
+  };
+
+  test("a snapshot issued now is accepted at the real instant and refused at the 2023 demo instant", () => {
+    const snapshot = signed({
+      ...aroundNow,
+      keys: [keyEntry({ notBefore: aroundNow.issued_at, notAfter: aroundNow.expires_at })],
+    });
+    expect(verify(snapshot, EMPTY_TRUST_SNAPSHOT_HEAD, REAL_NOW).ok).toBe(true);
+    const atDemo = verify(snapshot, EMPTY_TRUST_SNAPSHOT_HEAD, NOW);
+    expect(atDemo.ok).toBe(false);
+    if (atDemo.ok) return;
+    // Judging a 2026 document against the pinned 2023 scenario instant is
+    // exactly the frozen-clock bug: it reads as "from the future".
+    expect(atDemo.code).toBe("ERR_TRUST_SNAPSHOT_INVALID");
+    expect(atDemo.detail).toContain("not valid before");
+  });
+
+  test("a key whose notBefore is in the future at the demo instant is active at the real instant", () => {
+    const futureKey = keyEntry({
+      keyId: "demo:2026-key",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      notAfter: "2030-01-01T00:00:00.000Z",
+    });
+    // The snapshot itself is valid at both instants; only the key window moves.
+    const snapshot = signed({ keys: [keyEntry({ keyId: "demo:always-key" }), futureKey] });
+    const atReal = verify(snapshot, EMPTY_TRUST_SNAPSHOT_HEAD, REAL_NOW);
+    expect(atReal.ok && atReal.keys.map((key) => key.keyId)).toEqual([
+      "demo:always-key",
+      "demo:2026-key",
+    ]);
+    const atDemo = verify(snapshot, EMPTY_TRUST_SNAPSHOT_HEAD, NOW);
+    expect(atDemo.ok && atDemo.keys.map((key) => key.keyId)).toEqual(["demo:always-key"]);
+  });
+
+  test("the server judges the active snapshot at the real clock unless a clock is injected", async () => {
+    const dir = tempDirInsideRepo();
+    const snapshotPath = path.join(dir, "trust-snapshot.json");
+    const current = signed({
+      ...aroundNow,
+      keys: [keyEntry({ notBefore: aroundNow.issued_at, notAfter: aroundNow.expires_at })],
+    });
+    writeFileSync(snapshotPath, `${JSON.stringify(current, null, 2)}\n`);
+    const options = {
+      cbRepoRoot: "/nonexistent",
+      uiaRoot: "/nonexistent",
+      auditLedgerPath: path.join(dir, "audit.jsonl"),
+      trustSnapshotPath: path.relative(REPO_ROOT, snapshotPath),
+      trustSnapshotAuthorityKeys: [AUTHORITY],
+    };
+    const viewOf = async (handler: ReturnType<typeof createHandler>) =>
+      (await (await handler(new Request("http://localhost:8080/api/trust-snapshot"))).json()) as {
+        status: string;
+        epoch: number;
+        code?: string;
+      };
+
+    // No injected clock: the real instant, where the 2026 document is current.
+    expect(await viewOf(createHandler(options))).toMatchObject({ status: "active", epoch: 1 });
+    // Injected clock preserved: the same document at the pinned demo instant is
+    // future-dated, and that is reported rather than silently accepted.
+    const pinned = await viewOf(createHandler({ ...options, now: DEMO_NOW_MS }));
+    expect(pinned.status).toBe("invalid");
+    expect(pinned.code).toBe("ERR_TRUST_SNAPSHOT_INVALID");
+  });
+});

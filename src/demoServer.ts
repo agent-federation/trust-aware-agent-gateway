@@ -720,7 +720,18 @@ export function createHandler(
       new FileAuditLedger(target).append(decision);
     });
   const logger = deps.logger ?? defaultLogger;
-  const evaluationNow = options.now ?? DEMO_NOW;
+  /**
+   * The runtime clock.
+   *
+   * `options.now` is an EXPLICIT clock injection for deterministic tests (and
+   * the pinned CLI demo driver); without it the real clock is used. It
+   * deliberately does NOT default to DEMO_NOW: DEMO_NOW is the demo's SCENARIO
+   * instant (the Wellknown fixture and the reproducible `bun run demo`), not the
+   * instant operational trust is judged at. Defaulting to it made a legitimately
+   * issued 2026 snapshot look future-dated and silently filtered out keys whose
+   * notBefore is in 2026.
+   */
+  const runtimeNow = (): number => options.now ?? Date.now();
   const trustSource = options.trustSnapshotPath ?? DEFAULT_TRUST_SNAPSHOT_PATH;
 
   // Issue #62: the rollback floor comes from the append-only ledger, so a
@@ -804,11 +815,14 @@ export function createHandler(
       return null;
     }
     inFlight += 1;
-    // Captured at admission: a hot reload that lands while this evaluation is
-    // running must not change the snapshot it was evaluated under.
+    // One instant, captured at admission, is the evaluation instant for
+    // everything downstream: admission, snapshot freshness and key windows.
+    const admittedAt = runtimeNow();
+    // Captured at admission too: a hot reload that lands while this evaluation
+    // is running must not change the snapshot it was evaluated under.
     const trustAtAdmission = activeTrust;
     const evaluation = evaluate(request, {
-      now: evaluationNow,
+      now: admittedAt,
       cbRepoRoot: options.cbRepoRoot,
       uiaRoot: options.uiaRoot,
       trustSnapshotRuntime: trustAtAdmission,
@@ -991,7 +1005,7 @@ export function createHandler(
 
   /** The active trust configuration as an operator (or the page) can read it. */
   function trustSnapshotView(): Record<string, unknown> {
-    const verification = resolveTrustSnapshot(activeTrust, new Date(evaluationNow).toISOString());
+    const verification = resolveTrustSnapshot(activeTrust, new Date(runtimeNow()).toISOString());
     const base = { source: activeTrust.source, head: activeTrust.head };
     return verification.ok
       ? {
@@ -1052,7 +1066,10 @@ export function createHandler(
     }
 
     const candidate: TrustSnapshotRuntime = { ...activeTrust, snapshot, loadProblem: null };
-    const verification = resolveTrustSnapshot(candidate, new Date(evaluationNow).toISOString());
+    // The request's instant, read once: the reload is judged at the time it
+    // arrives, not at the demo's pinned scenario time.
+    const requestInstant = new Date(runtimeNow()).toISOString();
+    const verification = resolveTrustSnapshot(candidate, requestInstant);
     if (!verification.ok) {
       safeLog(logger, {
         requestId,
