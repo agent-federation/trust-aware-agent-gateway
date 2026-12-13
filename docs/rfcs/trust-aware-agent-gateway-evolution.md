@@ -731,10 +731,9 @@ revocation_snapshot_body = {
   schema: "tagw.revocation-snapshot/1",
   source_id, as_of,
   journal_head: { seq, digest },
-  previous_head_digest,
-  completeness: { first_seq, last_seq, entry_digests_root },
-  entries: [{ journal_seq, subject_id, subject_kind, status,
-              effective_at, reason }],
+  completeness: { mode: "contiguous", first_seq: 1,
+                  last_seq, entry_count },
+  entries: [journal_entry_body],
   issued_by: { domain, principal, key_id },
   issued_at
 }
@@ -746,14 +745,40 @@ revocation_snapshot_attestation = {
   signature
 }
 
+journal_entry_body = {
+  schema: "tagw.revocation-journal-entry/1",
+  source_id, journal_seq,
+  subject_id, subject_kind, status, effective_at, reason,
+  previous_entry_digest
+}
+journal_entry_digest =
+  H(DS("tagw.revocation-journal-entry.v1") || JCS(journal_entry_body))
+journal_genesis_digest =
+  H(DS("tagw.revocation-journal-genesis.v1") || JCS({ source_id }))
+// head(0) = { seq: 0, digest: journal_genesis_digest }
+// head(n) = { seq: n, digest: journal_entry_digest(entry n) }
+// entry n.previous_entry_digest MUST equal head(n-1).digest
+
 snapshot_authority = {
   authority_id, domain, key_id, public_key, algorithm,
   scopes: ["trust-config", "revocation"],
   not_before, not_after, revocation_refs[]
 }
-journal_head_statement = {
-  source_id, as_of, seq, digest,
-  signed_by: { domain, key_id }, signature
+revocation_source_authority = {
+  source_id, domain, key_id, public_key, algorithm,
+  not_before, not_after, revocation_refs[]
+}
+journal_head_statement_body = {
+  schema: "tagw.revocation-journal-head/1",
+  source_id, seq, digest, as_of, issued_at
+}
+journal_head_statement_digest =
+  H(DS("tagw.revocation-journal-head.v1") ||
+    JCS(journal_head_statement_body))
+journal_head_statement_authentication = {
+  key_id, algorithm: "Ed25519",
+  signed_payload_type: "application/vnd.tagw.revocation-journal-head.v1+json",
+  signature   // over PAE(payload_type, JCS(journal_head_statement_body))
 }
 ```
 
@@ -761,7 +786,14 @@ journal_head_statement = {
 
   **Snapshot authentication (separate from content-addressing).** Each snapshot requires a valid `*_snapshot_attestation` over the exact PAE input, signed by a key resolved through a local `snapshot_authority` entry whose `scopes` include the relevant publication type and whose validity interval covers the attestation time. The issuer fields are checked against that authority; a self-declared `issued_by` with a valid self-computed digest is not authentic. If the authority entry, key or attestation cannot be verified, the corresponding `key_verdict` result is `unknown`.
 
-  **Revocation completeness.** The revocation source maintains an append-only journal identified by `source_id` and a head. A `revocation_snapshot` is usable only if: its `journal_head` equals an authenticated `journal_head_statement` (signature by the source authority, verified against the local trust entry); its `completeness` range covers `1..journal_head.seq` contiguously (or provides a Merkle range proof whose root equals the journal's `entry_digests_root`); and every entry digest recomputes. Absence of a revocation is evidence only when the snapshot is authenticated and complete. An incomplete, unauthenticated or unavailable snapshot yields `unknown`, never `valid`.
+  **Revocation journal and completeness.** The journal is an append-only chain: entry `n` binds `previous_entry_digest = head(n-1).digest`, and `head(n).digest = journal_entry_digest(entry n)`. A `revocation_snapshot` is usable only if:
+  1. its `journal_head` equals an authenticated `journal_head_statement`, whose signature verifies under a `revocation_source_authority` entry matching `source_id`, with the exact PAE input above;
+  2. its entries are exactly `journal_seq = 1..journal_head.seq`, each once, with recomputed digests and a chain from `journal_genesis_digest` to `journal_head.digest`;
+  3. `completeness = {mode: "contiguous", first_seq: 1, last_seq: journal_head.seq, entry_count: journal_head.seq}`.
+
+  A Merkle range-proof mode is **not defined in v1** and is deferred (OQ-52). An implementation MUST use contiguous mode or fail closed. Absence of a revocation is evidence only when the snapshot is authenticated and complete. An incomplete, unauthenticated or unavailable snapshot yields `unknown`, never `valid`.
+
+  **Trust snapshot chain.** `previous_snapshot_digest` is required except for the genesis snapshot. The relying domain maintains a monotonic `trust_snapshot_head_digest` in protected configuration. A trust snapshot is selectable for time `t` only if: it is on the chain from genesis to the protected head, `effective_from <= t < effective_until`, and exactly one such snapshot exists. A snapshot not on that chain is rejected as rollback (`trust_snapshot_rollback`), even if correctly signed. Two different signed snapshots with overlapping effective intervals are equivocation and yield `unknown` (`trust_snapshot_equivocation`), never a silent choice. `head` advancement requires an authorized snapshot attestation and is recorded.
 
   `evaluation_time` is the frozen policy time of the correction evaluation, as defined in Section 8.1; it is recorded in the DecisionRecord and reused verbatim for replay. It is not the ledger read time or the process time. `key_verdict` is outside the signed report body and is included in the basis digest.
 
@@ -828,6 +860,14 @@ journal_head_statement = {
 | 46 | Trust snapshot is signed by a key whose authority is not scoped for `trust-config` | `not_applied` / `correction_unverifiable` |
 | 47 | Revocation snapshot `journal_head` does not match the authenticated journal-head statement | `not_applied` / `correction_unverifiable` |
 | 48 | Revocation snapshot is authenticated but incomplete (entries do not cover `1..head.seq`) | `not_applied` / `correction_unverifiable` |
+| 49 | Journal entry missing from the contiguous range | `not_applied` / `correction_unverifiable` |
+| 50 | Journal entries reordered | `not_applied` / `correction_unverifiable` |
+| 51 | One journal entry digest substituted | `not_applied` / `correction_unverifiable` |
+| 52 | `previous_entry_digest` does not match the prior head | `not_applied` / `correction_unverifiable` |
+| 53 | Journal-head statement signed by a key not authorized for that `source_id` | `not_applied` / `correction_unverifiable` |
+| 54 | Merkle range mode requested (not defined in v1) | `not_applied` / `correction_unverifiable` |
+| 55 | Trust snapshot is validly signed but not on the chain to the protected head (rollback) | `not_applied` / `correction_unverifiable` (`trust_snapshot_rollback`) |
+| 56 | Two validly signed trust snapshots with overlapping effective intervals (equivocation) | `not_applied` / `correction_unverifiable` (`trust_snapshot_equivocation`) |
 
 - Fixture (witness later invalidated): r1 10:00 trusted; r3 13:00 committed healthy; r4 10:20 trusted witness. Correction C1 covers r4 using E0 (proof r4 is defective), base 10:10: effective = max(10:10, 13:00) = 13:00. Correction C2 tries to cover r3 using r4 as witness: at C2's sequence, r4 is already covered by C1, so the witness is not trusted and C2 is rejected as `witness_not_trusted`; effective stays 13:00. A witness ordered earlier than the covered record cannot be used regardless of its trust status.
 
@@ -1006,3 +1046,4 @@ The shared-ledger and archive-profile findings (F-35, F-36 recoverability, F-38â
 - Rev 20 (review report authentication and basis reuse residual): exact Ed25519 signature input defined via DSSE PAE; `report_authentication_invalid` added to the closed reason enum with explicit classification precedence; `policy_time` replaced by the defined `evaluation_time`; `key_verdict` structure for historical/current results specified; verifier trust-entry authorization mapping formalized; basis reuse now requires revalidation of current trust; eight further fixtures added.
 - Rev 21 (review verifier authorization and key-verdict reproducibility): `report_type` is a signed field checked against `allowed_report_types`; `key_verdict` is a mandatory member of the verifier-report basis body and therefore of the basis digest; historical/current trust and revocation snapshots with required fields, availability and time rules are defined; `correction_unverifiable` wording no longer conflates proven authentication failure with unavailable inputs; the ambiguous fixture is split and five further fixtures are added.
 - Rev 22 (review snapshot authenticity F-20): snapshot digest preimages and domain tags defined over bodies excluding their own digest and attestation; snapshot authority entries and Ed25519 attestations over exact PAE inputs defined; authenticated journal-head statement and completeness proof required before an absent revocation counts as evidence; four further fixtures added.
+- Rev 23 (review completeness proof F-21): revocation journal entry body and digest, genesis and head chaining defined; journal-head statement body, digest and PAE input defined; `revocation_source_authority` trust mapping added; completeness restricted to fully specified contiguous mode (Merkle range deferred as OQ-52); trust snapshot chain, rollback and equivocation rules added; eight further fixtures added.
