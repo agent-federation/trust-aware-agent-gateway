@@ -81,14 +81,57 @@ export type PolicyContractOutcome =
  * Anything it does not understand is an error, never a default: a parser that
  * silently skipped a field would let a declaration pass by being unreadable.
  */
-export function parseDeclaredPolicy(text: string): DeclaredPolicy {
+export function parseDeclaredPolicy(text: string, profile?: string): DeclaredPolicy {
   const lines = text.split("\n");
   const problems: string[] = [];
 
   // Locate the single policy entity under `policies:`.
   const start = lines.findIndex((line) => /^policies:\s*$/.test(line));
   if (start === -1) throw new Error("policy document has no `policies:` list");
-  const firstEntry = lines.findIndex((line, index) => index > start && /^\s*-\s/.test(line));
+
+  // A document may declare several profiles (demo.strict and its
+  // local-acceptance variant share one decision rule). Find the requested one;
+  // the FIRST entry is only a fallback when no profile was named.
+  const entryStarts: number[] = [];
+  let listIndent: number | null = null;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line === undefined || line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    // A top-level key ends the list.
+    if (indent === 0) break;
+    // The first list item fixes the depth of an ENTRY. Deeper items are nested
+    // lists inside an entry (`- contract`), not entries — collecting those was
+    // what made a two-profile document look like one.
+    if (/^-\s/.test(line.trim())) {
+      if (listIndent === null) listIndent = indent;
+      if (indent === listIndent) entryStarts.push(index);
+    }
+  }
+  if (entryStarts.length === 0) throw new Error("`policies:` declares no entry");
+  const profileOf = (lineIndex: number): string | null => {
+    for (let index = lineIndex; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line === undefined) break;
+      const match = /^\s*-?\s*profile:\s*(\S+)\s*$/.exec(line);
+      if (match !== null) return match[1] ?? null;
+      // Stop at the next entry.
+      if (index > lineIndex && /^\s*-\s/.test(line)) break;
+    }
+    return null;
+  };
+  const chosen =
+    profile === undefined
+      ? entryStarts[0]
+      : entryStarts.find((lineIndex) => profileOf(lineIndex) === profile);
+  if (chosen === undefined) {
+    const available = entryStarts
+      .map((lineIndex) => profileOf(lineIndex))
+      .filter(Boolean)
+      .join(", ");
+    throw new Error(`the policy document does not declare profile "${profile}" (declares: ${available})`);
+  }
+  const firstEntry = chosen;
   const firstEntryLine = firstEntry === -1 ? undefined : lines[firstEntry];
   if (firstEntryLine === undefined) throw new Error("`policies:` declares no entry");
 
@@ -113,6 +156,13 @@ export function parseDeclaredPolicy(text: string): DeclaredPolicy {
     if (line === undefined || line.trim() === "" || line.trimStart().startsWith("#")) continue;
     const indent = line.length - line.trimStart().length;
     const trimmed = line.trim();
+    // Another policy entry begins here: this one has ended. The test is on the
+    // INDENT alone — a nested list item (`- contract`) sits deeper than the
+    // entry marker, while a sibling entry sits at exactly `entryIndent`. Using
+    // `<=` would also stop on the first list item of the current entry.
+    if (index !== firstEntry && indent === entryIndent && /^-\s/.test(trimmed)) break;
+    // A new top-level key outside the list ends the whole document section.
+    if (indent === 0 && !/^policies:/.test(trimmed)) break;
 
     // A deeper line belongs to the block we are inside.
     if (inCeiling && indent > fieldIndent) {
@@ -187,7 +237,7 @@ export function parseDeclaredPolicy(text: string): DeclaredPolicy {
     return value ?? [];
   };
 
-  const profile = required("profile");
+  const declaredProfile = required("profile");
   const revision = required("revision");
   const requiredRules = requiredList("required_rules");
   const statusVocabulary = requiredList("status_vocabulary");
@@ -204,7 +254,7 @@ export function parseDeclaredPolicy(text: string): DeclaredPolicy {
   }
 
   return {
-    profile,
+    profile: declaredProfile,
     revision,
     requiredRules,
     statusVocabulary,
@@ -325,7 +375,10 @@ export function checkPolicyContract(
   try {
     const text =
       options.read?.() ?? readFileSync(path.join(repoRoot, POLICY_FIXTURE, POLICY_DOCUMENT), "utf8");
-    declared = parseDeclaredPolicy(text);
+    // Look up the profile being evaluated, not simply the first in the file:
+    // the document declares several, and checking the wrong one would verify
+    // the wrong policy.
+    declared = parseDeclaredPolicy(text, enforced.profile);
   } catch (error) {
     return {
       kind: "unreadable",

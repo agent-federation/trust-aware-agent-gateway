@@ -114,6 +114,26 @@ describe("#26: the checked-in policy describes what the gateway enforces", () =>
     }
   });
 
+  test("BOTH registered profiles are declared and verified", () => {
+    // A document declaring only `demo.strict` would leave every
+    // `demo.strict.local_acceptance` evaluation unverified — and, because the
+    // cross-check fail-closes, cap all of them at needs_review. That is exactly
+    // what four existing tests caught when this was first written.
+    for (const profile of ["demo.strict", "demo.strict.local_acceptance"]) {
+      const declared = parseDeclaredPolicy(declaredText(), profile);
+      expect(declared.profile, profile).toBe(profile);
+      const outcome = checkPolicyContract(REPO_ROOT, enforcedPolicy({ profile }));
+      expect(outcome.kind, profile).toBe("verified");
+    }
+  });
+
+  test("asking for a profile the document omits is an error, not a fallback", () => {
+    // Falling back to the first entry would silently verify the WRONG policy.
+    expect(() => parseDeclaredPolicy(declaredText(), "demo.strict.nonexistent")).toThrow(
+      /does not declare profile/,
+    );
+  });
+
   test("the digest is stable across reads", () => {
     const first = parseDeclaredPolicy(declaredText());
     const second = parseDeclaredPolicy(declaredText());
@@ -294,6 +314,43 @@ describe("#26: the decision binds the policy it was computed under", () => {
 // ---- the digest, isolated from the ceiling ------------------------------
 
 describe("#26: the policy digest binds the decision independently of the outcome", () => {
+  integrationTest(
+    "reordering ONLY the required rules changes the decision id",
+    async () => {
+      // End-to-end isolation of the DIGEST inside `decisionId`:
+      //  - the cross-check sorts before comparing, so the outcome stays `verified`;
+      //  - the ceiling therefore does not change;
+      //  - no reason or limitation changes;
+      // so the ONLY thing that can move the id is the declaration digest.
+      // With the digest removed from the id material, this test fails.
+      const original = declaredText();
+      try {
+        const before = await evaluateDelegation(request(), config());
+        expect(before.policyContract?.status).toBe("verified");
+
+        writeFileSync(
+          POLICY_PATH,
+          original.replace(
+            "      - contract\n      - identity\n      - provenance",
+            "      - identity\n      - contract\n      - provenance",
+          ),
+        );
+        const reordered = await evaluateDelegation(request(), config());
+
+        // Same policy, same check outcome, same decision — different document.
+        expect(reordered.policyContract?.status).toBe("verified");
+        expect(reordered.decision).toBe(before.decision);
+        expect(reordered.checks).toEqual(before.checks);
+        expect(reordered.policyContract?.digest).not.toBe(before.policyContract?.digest);
+        // The id follows the document it was computed under.
+        expect(reordered.decisionId).not.toBe(before.decisionId);
+      } finally {
+        writeFileSync(POLICY_PATH, original);
+      }
+    },
+    120_000,
+  );
+
   test("two declarations that BOTH verify still produce different identities", () => {
     // The first version of this test compared a verified decision against a
     // MISMATCHED one and asserted the ids differ. That passes with the digest
