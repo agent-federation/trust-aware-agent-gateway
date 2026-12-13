@@ -326,8 +326,8 @@ export interface TrustHeadRead {
   readonly epoch: number;
   readonly digest: string | null;
   /**
-   * Set when two records claim the same epoch with different digests. The head
-   * is then unusable: accepting either would be picking a side of an
+   * Set when the ledger holds more than one digest for ANY epoch. The head is
+   * then unusable: accepting a digest would be picking a side of an
    * equivocation. Callers must fail closed.
    */
   readonly problem: string | null;
@@ -338,25 +338,39 @@ export interface TrustHeadRead {
 /**
  * Extracts the trust head from ledger records (already in append order).
  *
- * The highest epoch wins. An epoch seen twice with different digests is
- * equivocation and is reported as a problem rather than resolved.
+ * The highest epoch wins. Equivocation is judged over the WHOLE history, not
+ * only against the current maximum: an epoch that was seen with two different
+ * digests stays a conflict even after a higher epoch arrives. Otherwise
+ * `1 -> A, 2 -> C, 1 -> B` would hide the epoch-1 fork behind the epoch-2 head.
+ *
+ * A repeat of the same (epoch, digest) pair is idempotent and not a conflict.
  */
 export function trustSnapshotHeadOf(records: readonly LedgerRecord[]): TrustHeadRead {
+  // epoch -> every digest ever recorded for it.
+  const digestsByEpoch = new Map<number, Set<string>>();
   let head: { epoch: number; digest: string } | null = null;
-  let problem: string | null = null;
   for (const record of records) {
     const epoch = record.trustSnapshotEpoch;
     const digest = record.trustSnapshotDigest;
     if (typeof epoch !== "number" || typeof digest !== "string") continue;
     if (!Number.isSafeInteger(epoch) || epoch < 1) continue;
-    if (head === null || epoch > head.epoch) {
-      head = { epoch, digest };
-      continue;
-    }
-    if (epoch === head.epoch && digest !== head.digest) {
-      problem = `the ledger records two different trust snapshots at epoch ${String(epoch)} (${head.digest} and ${digest}); refusing to choose one`;
-    }
+    const digests = digestsByEpoch.get(epoch) ?? new Set<string>();
+    digests.add(digest);
+    digestsByEpoch.set(epoch, digests);
+    if (head === null || epoch > head.epoch) head = { epoch, digest };
   }
+  const conflicts = [...digestsByEpoch.entries()]
+    .filter(([, digests]) => digests.size > 1)
+    .map(([epoch]) => epoch)
+    .sort((left, right) => left - right);
+  const problem =
+    conflicts.length === 0
+      ? null
+      : `the ledger records more than one trust snapshot digest at epoch(s) ${conflicts.join(", ")}${
+          conflicts.includes(head?.epoch ?? -1)
+            ? "; the accepted head itself is ambiguous"
+            : " (historical epochs below the accepted head)"
+        }; refusing to choose one`;
   return { epoch: head?.epoch ?? 0, digest: head?.digest ?? null, problem, warning: null };
 }
 
@@ -366,6 +380,14 @@ export function trustSnapshotHeadOf(records: readonly LedgerRecord[]): TrustHead
  * A broken chain does not erase the head: only the verified prefix is trusted,
  * and the break is reported as a warning. An equivocation is a problem, because
  * there is no honest value to return.
+ *
+ * LIMITATION: the chain is unanchored. `verifyChain` detects edits, deletions
+ * and reorderings INSIDE the records it is given, but any valid prefix of the
+ * file is itself a valid chain: truncating the newest records at a record
+ * boundary is not detectable from the file alone. The recovered head is
+ * therefore only as fresh as the ledger file; detecting a truncated-but-valid
+ * prefix would need an external anchor (a pinned head digest), which this MVP
+ * does not have.
  */
 export function readTrustSnapshotHeadFromLedger(ledgerPath: string): TrustHeadRead {
   let records: readonly LedgerRecord[];

@@ -920,7 +920,74 @@ describe("#62 the persisted head is read from the ledger, equivocation is not re
       reason: "hot-reload",
     });
     const read = readTrustSnapshotHeadFromLedger(ledgerPath);
-    expect(read.problem).toContain("epoch 2");
+    expect(read.problem).toContain("epoch(s) 2");
+    expect(read.problem).toContain("accepted head itself is ambiguous");
+  });
+
+  test("a conflict at a LOWER epoch is not hidden by a higher accepted epoch", () => {
+    // The vector from the adversarial review: 1 -> A, 2 -> C, 1 -> B.
+    // Comparing each record only against the current maximum would miss it.
+    const dir = tempDirInsideRepo();
+    const ledgerPath = path.join(dir, "audit.jsonl");
+    const ledger = new FileAuditLedger(ledgerPath);
+    for (const entry of [
+      { digest: "sha256:aaaa", epoch: 1 },
+      { digest: "sha256:cccc", epoch: 2 },
+      { digest: "sha256:bbbb", epoch: 1 },
+    ]) {
+      ledger.appendTrustSnapshot({ ...entry, issuedAt: NOW, expiresAt: null, reason: "hot-reload" });
+    }
+    const read = readTrustSnapshotHeadFromLedger(ledgerPath);
+    // The head is still the highest epoch...
+    expect(read).toMatchObject({ epoch: 2, digest: "sha256:cccc" });
+    // ...but the historical fork is reported, and callers must fail closed.
+    expect(read.problem).toContain("epoch(s) 1");
+    expect(read.problem).toContain("historical");
+  });
+
+  test("an idempotent repeat of the same epoch and digest is not a conflict", () => {
+    const dir = tempDirInsideRepo();
+    const ledgerPath = path.join(dir, "audit.jsonl");
+    const ledger = new FileAuditLedger(ledgerPath);
+    for (let repeat = 0; repeat < 2; repeat += 1) {
+      ledger.appendTrustSnapshot({
+        digest: "sha256:one",
+        epoch: 1,
+        issuedAt: NOW,
+        expiresAt: null,
+        reason: "hot-reload",
+      });
+    }
+    expect(readTrustSnapshotHeadFromLedger(ledgerPath)).toMatchObject({
+      epoch: 1,
+      digest: "sha256:one",
+      problem: null,
+    });
+  });
+
+  test("a truncated ledger is a valid prefix: the head reads lower (documented limitation)", () => {
+    // The chain is unanchored: deleting records from the END leaves a valid
+    // chain, so it cannot be detected from the file alone. Asserted so the
+    // limitation is visible rather than assumed away.
+    const dir = tempDirInsideRepo();
+    const ledgerPath = path.join(dir, "audit.jsonl");
+    const ledger = new FileAuditLedger(ledgerPath);
+    ledger.appendTrustSnapshot({ digest: "sha256:one", epoch: 1, issuedAt: NOW, expiresAt: null, reason: "startup" });
+    ledger.appendTrustSnapshot({
+      digest: "sha256:two",
+      epoch: 2,
+      issuedAt: NOW,
+      expiresAt: null,
+      reason: "hot-reload",
+    });
+    const firstLine = readFileSync(ledgerPath, "utf8").split("\n")[0] ?? "";
+    writeFileSync(ledgerPath, `${firstLine}\n`);
+    expect(readTrustSnapshotHeadFromLedger(ledgerPath)).toMatchObject({
+      epoch: 1,
+      digest: "sha256:one",
+      problem: null,
+      warning: null,
+    });
   });
 
   test("a broken chain keeps only the verified prefix as the head", () => {
