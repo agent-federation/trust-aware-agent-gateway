@@ -320,6 +320,13 @@ export type ChainVerdict =
   | {
       readonly valid: false;
       readonly records: number;
+      /**
+       * ARRAY INDEX of the first bad record. This is what a caller must slice
+       * with; `firstBadSeq` is the record's own declared sequence number and is
+       * untrusted (a forged record can claim any seq).
+       */
+      readonly firstBadIndex: number;
+      /** The bad record's declared seq, for reporting only. Never an index. */
       readonly firstBadSeq: number;
       readonly reason:
         | "seq-mismatch"
@@ -339,13 +346,20 @@ export function verifyChain(records: readonly ChainedRecord[]): ChainVerdict {
     const record = records[index];
     if (record === undefined) break;
     if (record.seq !== index) {
-      return { valid: false, records: records.length, firstBadSeq: record.seq, reason: "seq-mismatch" };
+      return {
+        valid: false,
+        records: records.length,
+        firstBadIndex: index,
+        firstBadSeq: record.seq,
+        reason: "seq-mismatch",
+      };
     }
     const { digest, ...body } = record;
     if (body.prevDigest !== prevDigest) {
       return {
         valid: false,
         records: records.length,
+        firstBadIndex: index,
         firstBadSeq: record.seq,
         reason: "prev-digest-mismatch",
       };
@@ -354,6 +368,7 @@ export function verifyChain(records: readonly ChainedRecord[]): ChainVerdict {
       return {
         valid: false,
         records: records.length,
+        firstBadIndex: index,
         firstBadSeq: record.seq,
         reason: "record-digest-mismatch",
       };
@@ -476,8 +491,11 @@ export function readTrustSnapshotHeadFromLedger(ledgerPath: string): TrustHeadRe
   const base = verdict.valid
     ? trustSnapshotHeadOf(records)
     : {
-        ...trustSnapshotHeadOf(records.slice(0, verdict.firstBadSeq)),
-        warning: `the audit ledger chain is broken (${verdict.reason} at seq ${String(verdict.firstBadSeq)}); only the verified prefix is trusted for the trust head`,
+        // SLICE BY INDEX, never by the record's declared seq: a forged record
+        // can claim seq 99 at index 1, and `slice(0, 99)` would put it inside the
+        // "verified" prefix.
+        ...trustSnapshotHeadOf(records.slice(0, verdict.firstBadIndex)),
+        warning: `the audit ledger chain is broken (${verdict.reason} at index ${String(verdict.firstBadIndex)}, seq ${String(verdict.firstBadSeq)}); only the verified prefix is trusted for the trust head`,
       };
   if (prefix.unparsableLine === null) return base;
   const torn = `the audit ledger has an unparsable record at line ${String(prefix.unparsableLine)} (a torn append?); only the parseable prefix is trusted for the trust head`;

@@ -138,6 +138,7 @@ describe("verifyChain (tamper detection)", () => {
     expect(verdict.valid).toBe(false);
     if (!verdict.valid) {
       expect(verdict.reason).toBe("record-digest-mismatch");
+      expect(verdict.firstBadIndex).toBe(1);
       expect(verdict.firstBadSeq).toBe(1);
     }
   });
@@ -146,7 +147,12 @@ describe("verifyChain (tamper detection)", () => {
     const records: AuditRecord[] = chained(3).filter((record) => record.seq !== 1);
     const verdict = verifyChain(records);
     expect(verdict.valid).toBe(false);
-    if (!verdict.valid) expect(verdict.reason).toBe("seq-mismatch");
+    if (!verdict.valid) {
+      expect(verdict.reason).toBe("seq-mismatch");
+      // The INDEX is what callers may slice with; the declared seq is not.
+      expect(verdict.firstBadIndex).toBe(1);
+      expect(verdict.firstBadSeq).toBe(2);
+    }
   });
 
   test("a reordered chain breaks prevDigest links", () => {

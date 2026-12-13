@@ -1244,3 +1244,93 @@ describe("#62 a new snapshot epoch gets a fresh validity window", () => {
     expect(verify(rotated, headOf(genesis), new Date(generationNow).toISOString()).ok).toBe(true);
   });
 });
+
+// ---- chain error prefixing (F-05) ----------------------------------------
+
+describe("#62 only the verified prefix feeds the recovered head", () => {
+  function writeLines(ledgerPath: string, lines: readonly string[]): void {
+    writeFileSync(ledgerPath, `${lines.join("\n")}\n`);
+  }
+
+  test("a forged seq never enters the trusted prefix (F-05)", () => {
+    const dir = tempDirInsideRepo();
+    const ledgerPath = path.join(dir, "audit.jsonl");
+    new FileAuditLedger(ledgerPath).appendTrustSnapshot({
+      digest: "sha256:one",
+      epoch: 1,
+      issuedAt: NOW,
+      expiresAt: null,
+      reason: "startup",
+    });
+    const [validLine] = readFileSync(ledgerPath, "utf8").trim().split("\n");
+    const forged = JSON.parse(validLine ?? "{}") as Record<string, unknown>;
+    delete forged.digest;
+    // The record claims seq 99 (and a higher epoch) while sitting at index 1.
+    forged.seq = 99;
+    forged.trustSnapshotEpoch = 99;
+    forged.trustSnapshotDigest = "sha256:evil";
+    writeLines(ledgerPath, [validLine ?? "", JSON.stringify(forged)]);
+
+    const read = readTrustSnapshotHeadFromLedger(ledgerPath);
+    // Slicing by the DECLARED seq would have taken slice(0, 99) and trusted it.
+    expect(read).toMatchObject({ epoch: 1, digest: "sha256:one" });
+    expect(read.epoch).not.toBe(99);
+    expect(read.warning).toContain("seq-mismatch");
+  });
+
+  test("a prev-digest break stops at its index too", () => {
+    const dir = tempDirInsideRepo();
+    const ledgerPath = path.join(dir, "audit.jsonl");
+    new FileAuditLedger(ledgerPath).appendTrustSnapshot({
+      digest: "sha256:one",
+      epoch: 1,
+      issuedAt: NOW,
+      expiresAt: null,
+      reason: "startup",
+    });
+    const [validLine] = readFileSync(ledgerPath, "utf8").trim().split("\n");
+    const broken = {
+      ledgerVersion: "audit:gateway:trust-snapshot:v1",
+      seq: 1,
+      prevDigest: "sha256:wrong",
+      digest: "sha256:whatever",
+      recordedAt: NOW,
+      trustSnapshotDigest: "sha256:evil",
+      trustSnapshotEpoch: 99,
+      trustSnapshotIssuedAt: NOW,
+      trustSnapshotExpiresAt: null,
+      reason: "hot-reload",
+    };
+    writeLines(ledgerPath, [validLine ?? "", JSON.stringify(broken)]);
+    const read = readTrustSnapshotHeadFromLedger(ledgerPath);
+    expect(read).toMatchObject({ epoch: 1, digest: "sha256:one" });
+    expect(read.warning).toContain("prev-digest-mismatch");
+  });
+
+  test("a tampered record digest stops at its index too", () => {
+    const dir = tempDirInsideRepo();
+    const ledgerPath = path.join(dir, "audit.jsonl");
+    const ledger = new FileAuditLedger(ledgerPath);
+    ledger.appendTrustSnapshot({
+      digest: "sha256:one",
+      epoch: 1,
+      issuedAt: NOW,
+      expiresAt: null,
+      reason: "startup",
+    });
+    ledger.appendTrustSnapshot({
+      digest: "sha256:two",
+      epoch: 2,
+      issuedAt: NOW,
+      expiresAt: null,
+      reason: "hot-reload",
+    });
+    const lines = readFileSync(ledgerPath, "utf8").trim().split("\n");
+    const tampered = JSON.parse(lines[1] ?? "{}") as Record<string, unknown>;
+    tampered.trustSnapshotEpoch = 99;
+    writeLines(ledgerPath, [lines[0] ?? "", JSON.stringify(tampered)]);
+    const read = readTrustSnapshotHeadFromLedger(ledgerPath);
+    expect(read).toMatchObject({ epoch: 1, digest: "sha256:one" });
+    expect(read.warning).toContain("record-digest-mismatch");
+  });
+});
