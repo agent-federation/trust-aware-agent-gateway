@@ -691,3 +691,5 @@ trust token.
 Apache-2.0. Contract Builder and UIA are Apache-2.0 projects used as pinned
 dependencies; their license notices remain in their repositories, and no code
 or fixtures were copied into this repository.
+
+Protocol alignment (CP-002.4.0): [docs/CP-002.4.0-protocol-alignment.md](docs/CP-002.4.0-protocol-alignment.md).
