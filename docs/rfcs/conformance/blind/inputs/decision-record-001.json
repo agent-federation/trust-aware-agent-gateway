@@ -1,0 +1,179 @@
+{
+  "id": "decision-record-001",
+  "kind": "decision-record-cases",
+  "note": "Completeness and canonical serialization of the local DecisionRecord. It is not a federation envelope.",
+  "cases": [
+    {
+      "id": "DR01",
+      "record": {
+        "schema": "tagw.decision-record/1",
+        "decision_fingerprint": "urn:hash:sha256:b1a2893db4d5b1520edd1b2f178ffb9105be37d0fc8bd03796c901428b373654",
+        "evaluation_event_id": "urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83",
+        "request": {
+          "task_ref": "task:demo.analysis",
+          "target_ref": "target:demo.analysis-agent",
+          "invocation_digest": "urn:hash:sha256:60bbdfe432754c3b18c1f8fe5707acf7a6829bea0e58ccf7f36e26581c166a70",
+          "policy_profile": {
+            "id": "demo.strict",
+            "revision": "v1",
+            "digest": "urn:hash:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        "evidence": [
+          {
+            "evidence_type": "uia.continuity-assessment",
+            "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "source_revision": "agent-federation/uia@ffe2e91",
+            "issuer": "domain:demo.assessor",
+            "native_id": "as-1"
+          }
+        ],
+        "inputs_manifest_digest": "urn:hash:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "trust_policy_digest": "urn:hash:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "temporal": {
+          "evaluation_time": "2026-12-12T22:00:00Z",
+          "clock_basis": {
+            "source": "host-utc",
+            "uncertainty_ms": 50,
+            "health": "healthy"
+          },
+          "per_item_claims_used": [],
+          "freshness_policy_digest": "urn:hash:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "revocation_as_of": []
+        },
+        "evaluator": {
+          "id": "trust-aware-agent-gateway",
+          "version": "0.1.0",
+          "implementation_digest": "urn:hash:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "cb_revision": "feafdfd",
+          "uia_revision": "ffe2e91",
+          "runtime_version": "bun 1.4.2"
+        },
+        "outcome": "accepted",
+        "rule_outcomes": [
+          {
+            "rule": "contract",
+            "status": "ok",
+            "basis": "upstream_proof",
+            "reason_code": "CB_BUILD_OK"
+          }
+        ],
+        "reasons": [],
+        "limitations": [],
+        "conflicts": [],
+        "authorization": {
+          "is_authorization": false,
+          "note": "preflight only"
+        }
+      }
+    },
+    {
+      "id": "DR02",
+      "record": {
+        "schema": "tagw.decision-record/1",
+        "decision_fingerprint": "short",
+        "evaluation_event_id": "urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83",
+        "request": {
+          "task_ref": "task:demo.analysis",
+          "target_ref": "target:demo.analysis-agent",
+          "invocation_digest": "urn:hash:sha256:60bbdfe432754c3b18c1f8fe5707acf7a6829bea0e58ccf7f36e26581c166a70",
+          "policy_profile": {
+            "id": "demo.strict",
+            "revision": "v1",
+            "digest": "urn:hash:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        "evidence": [
+          {
+            "evidence_type": "uia.continuity-assessment",
+            "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "source_revision": "agent-federation/uia@ffe2e91",
+            "issuer": "domain:demo.assessor",
+            "native_id": "as-1"
+          }
+        ],
+        "inputs_manifest_digest": "urn:hash:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "trust_policy_digest": "urn:hash:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "temporal": {
+          "evaluation_time": "2026-12-12T22:00:00Z",
+          "clock_basis": {
+            "source": "host-utc",
+            "uncertainty_ms": 50,
+            "health": "healthy"
+          },
+          "per_item_claims_used": [],
+          "freshness_policy_digest": "urn:hash:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "revocation_as_of": []
+        },
+        "evaluator": {
+          "id": "trust-aware-agent-gateway",
+          "version": "0.1.0",
+          "implementation_digest": "urn:hash:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "cb_revision": "feafdfd",
+          "uia_revision": "ffe2e91",
+          "runtime_version": "bun 1.4.2"
+        },
+        "outcome": "accepted",
+        "rule_outcomes": [
+          {
+            "rule": "contract",
+            "status": "ok",
+            "basis": "upstream_proof",
+            "reason_code": "CB_BUILD_OK"
+          }
+        ],
+        "reasons": [],
+        "limitations": [],
+        "conflicts": []
+      }
+    },
+    {
+      "id": "DR03",
+      "record": {
+        "schema": "tagw.decision-record/1",
+        "decision_fingerprint": "urn:hash:sha256:b1a2893db4d5b1520edd1b2f178ffb9105be37d0fc8bd03796c901428b373654",
+        "evaluation_event_id": "urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83",
+        "request": "not-an-object",
+        "evidence": [
+          {
+            "evidence_type": "uia.continuity-assessment",
+            "digest": "urn:hash:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issuer": "domain:demo.assessor",
+            "native_id": "as-1"
+          }
+        ],
+        "inputs_manifest_digest": "urn:hash:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "trust_policy_digest": "urn:hash:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "temporal": {
+          "evaluation_time": "2026-12-12T22:00:00Z",
+          "per_item_claims_used": [],
+          "freshness_policy_digest": "urn:hash:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "revocation_as_of": []
+        },
+        "evaluator": {
+          "id": "trust-aware-agent-gateway",
+          "implementation_digest": "urn:hash:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "cb_revision": "feafdfd",
+          "uia_revision": "ffe2e91",
+          "runtime_version": "bun 1.4.2"
+        },
+        "outcome": "accepted",
+        "rule_outcomes": [
+          {
+            "rule": "contract",
+            "status": "ok",
+            "basis": "upstream_proof",
+            "reason_code": "CB_BUILD_OK"
+          }
+        ],
+        "reasons": [],
+        "limitations": [],
+        "conflicts": [],
+        "authorization": {
+          "is_authorization": false,
+          "note": "preflight only"
+        }
+      }
+    }
+  ]
+}

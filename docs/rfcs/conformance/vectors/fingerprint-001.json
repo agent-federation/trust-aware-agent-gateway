@@ -1,0 +1,99 @@
+{
+  "id": "fingerprint-001",
+  "kind": "fingerprint-vector",
+  "note": "Mirrors the checkable vector in RFC Section 7.5.1.",
+  "input": {
+    "request": {
+      "task_ref": "task:demo.analysis",
+      "target_ref": "target:demo.analysis-agent",
+      "invocations": [
+        {
+          "id": "INVOKE-001",
+          "payload_kind": "dataset-ref",
+          "relations": {
+            "target_task": "TASK-ANALYSIS"
+          }
+        }
+      ],
+      "policy_profile": "demo.strict",
+      "include_wellknown_observation": null
+    },
+    "evidence_digests": [
+      "urn:hash:sha256:5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
+      "urn:hash:sha256:fce153950ced26bb8fb13e9b6c8212fc720fedf231615f9a5c3ce2e2cde90451"
+    ],
+    "manifest_entries": [
+      {
+        "kind": "policy",
+        "id": "demo.strict",
+        "digest": "urn:hash:sha256:af08a1c640d06273855d5effed69325f201e944f8be52a8f8a41db2f194c5fa8"
+      },
+      {
+        "kind": "request",
+        "id": "tagw.request.v1",
+        "digest": "urn:hash:sha256:393e85428284ac3d051aa739048ef5e4455d04ce5145bde8fbfc5455b09c06f0"
+      },
+      {
+        "kind": "trust",
+        "id": "domain-a/demo",
+        "digest": "urn:hash:sha256:770ce2a0fba9c36e056cbe3e2d9eca09520b4345c3690a8a8a2b68199d45e478"
+      }
+    ],
+    "temporal": {
+      "evaluation_time": "2026-12-12T22:00:00Z",
+      "clock_basis": {
+        "source": "host-utc",
+        "uncertainty_ms": 50,
+        "health": "healthy"
+      },
+      "revocation_as_of": [
+        {
+          "source_id": "review-store",
+          "as_of": "2026-12-12T21:59:00Z",
+          "head_digest": "urn:hash:sha256:577f785dc4e741e5b1ad74928e855d0f81124305ad674338706cbb06919059b5",
+          "availability": "available"
+        }
+      ]
+    },
+    "trust_policy_digest": "urn:hash:sha256:770ce2a0fba9c36e056cbe3e2d9eca09520b4345c3690a8a8a2b68199d45e478",
+    "policy_profile_digest": "urn:hash:sha256:063dcca0ed263fd8bfbf38affb5a676577e0537567ff23d2757a4904c9ae84c0",
+    "outcome": "accepted",
+    "rule_outcomes": [
+      {
+        "rule": "contract",
+        "status": "ok",
+        "basis": "upstream_proof",
+        "reason_code": "CB_BUILD_OK"
+      },
+      {
+        "rule": "identity",
+        "status": "ok",
+        "basis": "upstream_proof",
+        "reason_code": "EXACT_VERSION_MATCH"
+      },
+      {
+        "rule": "provenance",
+        "status": "ok",
+        "basis": "upstream_proof",
+        "reason_code": "REQUIRED_CLAIMS_VERIFIED"
+      }
+    ],
+    "event": {
+      "event_time": "2026-12-12T22:00:01Z",
+      "evaluator_instance_id": "gateway-1",
+      "nonce": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "expected": {
+    "request_digest": "urn:hash:sha256:393e85428284ac3d051aa739048ef5e4455d04ce5145bde8fbfc5455b09c06f0",
+    "inputs_manifest_digest": "urn:hash:sha256:2b0a2f4fbc4d38a6a6bd63c33d2737b7f0f6e647cb847cac1116aec440ace619",
+    "temporal_inputs_digest": "urn:hash:sha256:369a2a11a923b9426504ff7533e3dbca17011495d8d903af6c92e59e332193bd",
+    "rule_outcome_digests": [
+      "urn:hash:sha256:98adfd2732f081cbc04b2c33638c340b13e120262efda60569c61f53860d49ec",
+      "urn:hash:sha256:3af6e9bc08d3cad3d7dab7e35f8f6017c6dee4066b6a825185bca7acf89ef652",
+      "urn:hash:sha256:7306169651a9d7d6c34cc7dc392f4402744f39c38104363a1ce848127d4fa746"
+    ],
+    "decision_fingerprint": "urn:hash:sha256:b1a2893db4d5b1520edd1b2f178ffb9105be37d0fc8bd03796c901428b373654",
+    "evaluation_event_id": "urn:hash:sha256:12324405d54254e6512ce03277ac739065b2e02c49f84f582bada4e82f30be83"
+  }
+}

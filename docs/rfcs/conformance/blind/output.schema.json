@@ -1,0 +1,22 @@
+{
+  "schema": "tagw.blind-output/1",
+  "description": "Output contract for a blind implementation of tagw.conformance/1.",
+  "required": ["corpus_version", "implementation", "results"],
+  "properties": {
+    "corpus_version": { "const": "tagw.conformance/1" },
+    "implementation": {
+      "type": "object",
+      "required": ["language", "runtime", "commit"],
+      "properties": {
+        "language": { "type": "string" },
+        "runtime": { "type": "string" },
+        "commit": { "type": "string" }
+      }
+    },
+    "results": {
+      "type": "object",
+      "description": "Flat map from '<vector id>' or '<vector id>.<case id>' to the value defined in README.md.",
+      "additionalProperties": true
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "id": "strict-json-001",
+  "kind": "strict-json-cases",
+  "note": "Validates the raw JSON text before JSON.parse: duplicate keys rejected, number tokens must be plain safe integers (no fraction, no exponent).",
+  "cases": [
+    {
+      "id": "SJ01",
+      "rawText": "{\"x\":1,\"x\":2}"
+    },
+    {
+      "id": "SJ02",
+      "rawText": "1.0"
+    },
+    {
+      "id": "SJ03",
+      "rawText": "1e0"
+    },
+    {
+      "id": "SJ04",
+      "rawText": "9007199254740991.5"
+    },
+    {
+      "id": "SJ05",
+      "rawText": "9007199254740992"
+    },
+    {
+      "id": "SJ06",
+      "rawText": "{\"a\":1}"
+    }
+  ]
+}

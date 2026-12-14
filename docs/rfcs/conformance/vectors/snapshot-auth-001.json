@@ -1,0 +1,566 @@
+{
+  "id": "snapshot-auth-001",
+  "kind": "snapshot-auth-cases",
+  "note": "Test-only Ed25519 key. Signature input is PAE(payloadType, JCS(body)). on_chain and equivocation are scenario inputs, not claims of the runner.",
+  "cases": [
+    {
+      "id": "SN01",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "authenticated",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN02",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "WTIvm562JuuWVuTNaGnb+1sJqr6dwELrViFLREbA3/RtLB1Z4m3Miey1i+omjVXxdeE22PexpM7/rC+fZliABQ=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "invalid_signature",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN03",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "unauthorized",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN04",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2026-12-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "key-invalid",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN05",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "rollback",
+      "anchored_head": "urn:hash:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "previous_snapshot_digest": null,
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN06",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "equivocation",
+      "anchored_head": "urn:hash:sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "previous_snapshot_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "effective_from": "2026-06-01T00:00:00Z",
+          "effective_until": "2027-06-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN07",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2028-01-01T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "not-effective",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN08",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-21T00:00:00Z",
+      "target_time": "2026-12-21T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "revoked",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN09",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "other-key",
+        "algorithm": "Ed25519",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "key-id-mismatch",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "SN10",
+      "body": {
+        "schema": "tagw.trust-config-snapshot/1",
+        "policy_version": "1",
+        "entries": [],
+        "effective_from": "2026-01-01T00:00:00Z",
+        "effective_until": "2027-01-01T00:00:00Z",
+        "issued_by": {
+          "domain": "domain:demo",
+          "principal": "snapshot-admin",
+          "key_id": "snapshot-key-1"
+        },
+        "issued_at": "2026-12-01T00:00:00Z",
+        "previous_snapshot_digest": null
+      },
+      "attestation": {
+        "key_id": "snapshot-key-1",
+        "algorithm": "RS256",
+        "signed_payload_type": "application/vnd.tagw.trust-snapshot.v1+json",
+        "signature": "g6lims76vJn+n6tYYlBPTnqeFpHGQeQRukrtISq0ipKFKJzHUGgktNo/rTe5GeXKeMuH2e/cuG2wke+2BicsDg=="
+      },
+      "authority": {
+        "authority_id": "snapshot-authority-1",
+        "domain": "domain:demo",
+        "key_id": "snapshot-key-1",
+        "public_key": "MCowBQYDK2VwAyEAcEYel6g8PD4FpA2KvrETW8Sa/tdyI8ljvGPr6DMRMbM=",
+        "scopes": [
+          "trust-config",
+          "revocation"
+        ],
+        "not_before": "2026-11-01T00:00:00Z",
+        "not_after": "2027-01-01T00:00:00Z",
+        "revoked_at": "2026-12-20T00:00:00Z",
+        "algorithm": "Ed25519"
+      },
+      "evaluation_time": "2026-12-13T00:00:00Z",
+      "target_time": "2026-12-13T00:00:00Z",
+      "expected_digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "expected": "algorithm-mismatch",
+      "anchored_head": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+      "chain_records": [
+        {
+          "digest": "urn:hash:sha256:963ac20c894aeab35ad664bff24c5d7c3d1a22cb4fb06bb18ed6f3658eb6ea36",
+          "previous_snapshot_digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "effective_from": "2026-01-01T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        },
+        {
+          "digest": "urn:hash:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "previous_snapshot_digest": null,
+          "effective_from": "2025-01-01T00:00:00Z",
+          "effective_until": "2026-01-01T00:00:00Z"
+        }
+      ]
+    }
+  ]
+}
