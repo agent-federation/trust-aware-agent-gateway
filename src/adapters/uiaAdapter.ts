@@ -30,6 +30,8 @@ export const UIA_SOURCE = "uia-refimpl";
 /** Minimal runtime surface of the UIA library used by this adapter. */
 export interface UiaModule {
   validateIdentityVersionDescriptor(value: unknown): UiaResult;
+  validateParticipantRecord(value: unknown): UiaResult;
+  descriptorHash(descriptor: unknown): string;
   validateContinuityAssessment(value: unknown): UiaResult;
   buildLineageGraph(registry: UiaRegistry): UiaGraph;
   evaluateBinding(
@@ -75,6 +77,7 @@ export interface UiaModule {
     },
     policy?: { readonly isApplicable: (input: unknown) => boolean },
   ): UiaResult;
+  createLocalAcceptanceRecord(value: unknown): UiaResult;
   createLocalAcceptanceLifecycleEvent(value: unknown): UiaResult;
   applyLifecycle(
     record: unknown,

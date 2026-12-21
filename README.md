@@ -427,11 +427,39 @@ Under `demo.strict` the same store keeps its frozen pre-#24 behaviour: an
 `ACTIVE` record with grounding still upgrades an insufficient provenance, and
 regression tests pin that mechanics did not change.
 
+## Participant admission registry (Issue #87, verifier-only)
+
+A separate admission path records local, operator-gated acceptance of
+participants without issuing authority, tokens or credentials and without any
+gateway signing key. It uses the pinned UIA library's `LocalAcceptanceRecord`
+(§9.1) and lifecycle events (§9.3), stores them append-only under
+`data/admission/`, and exposes:
+
+- `GET /federation/challenge` — single-use nonce with a 120 s TTL and bounded
+  outstanding table;
+- `POST /federation/register` — operator-gated by the
+  `GATEWAY_ADMISSION_OPERATOR_TOKEN` bearer token (closed with
+  `registration_disabled` when unset); validates presented UIA records and an
+  ed25519 proof-of-possession signature, fetches and strict-validates the
+  Participant Profile v0 from the participant's `home_domain` with SSRF-safe
+  pinning/bounds and canonical JCS hash verification, and returns the UIA §9.1
+  acceptance record (or a machine-readable refusal);
+- `discover_agents` bounded read-only `local_acceptances` state marked
+  `identity_basis: "self_asserted"` (self-declared records, not a verified
+  identity, not authority or ranking);
+- a local operator CLI: `bun scripts/admission.ts list` / `revoke --id ... --reason ...`.
+
+`probation` is the only scope in this slice; identity publication/resolution
+(Slice 2, #89), `member`/`trusted`, multi-gateway convergence and rate-limit
+enforcement are out of scope. Full contract, reason codes, store layout and
+limitations: [docs/FEDERATION-ADMISSION.md](docs/FEDERATION-ADMISSION.md).
+
 ## Checks
 
 [![CI](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml)
 
 ```bash
+bun run check        # typecheck + lint + full test suite
 bun test tests              # full suite (includes real CB/UIA integration runs)
 bun run typecheck    # tsc --noEmit
 bun run lint         # biome check . (src, tests) — CI runs it on exactly those paths
@@ -662,9 +690,13 @@ trust token.
 | `src/trustSnapshot.ts` | #62: signed trust-config snapshots (authority, hash chain, epochs, freshness, key filtering) |
 | `src/pathGuard.ts` | byte-exact reads confined to the repository |
 | `src/liveDiscovery.ts` | #54: opt-in live Wellknown candidates (not evidence) |
+| `src/admission.ts` | #87: participant admission registry — nonce/idempotency, verification, UIA §9 records, append-only store |
+| `src/federationFetch.ts` | #87: SSRF-safe, pinned, bounded profile retrieval |
+| `src/participantProfile.ts` | #87/#78: strict Participant Profile v0 parsing, schema validation and canonical JCS URN |
 | `src/assessors.ts` | assessor registry: who may vouch, and with which key |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
+| `fixtures/profile/` | merged `.github#78` Participant Profile v0 known-answer parity fixtures |
 | `fixtures/wellknown/observations.json` | pinned Wellknown fixture bundle |
 | `fixtures/assessors.json` | the assessor registry (data, not code) |
 | `fixtures/trust-snapshot.json` | the checked-in genesis trust snapshot (operational keys, signed by the pinned authority) |
@@ -672,6 +704,7 @@ trust token.
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
 | `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
+| `docs/FEDERATION-ADMISSION.md` | #87: admission endpoints, fetch safety, local acceptance store and limitations |
 | `docs/POLICY-AS-CONTRACT.md` | the gateway checks its own policy declaration |
 | `docs/ADVERSARIAL-REVIEW.md` | an attempt to break the guarantees from the outside, and what held |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
@@ -680,6 +713,7 @@ trust token.
 | `docs/spike-cb-adapter.md` | CB outcome shapes, verified by spike |
 | `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
 | `scripts/demo.ts` | end-to-end demo |
+| `scripts/admission.ts` | #87: local operator list/revoke path for the admission store |
 | `scripts/generate-snapshot.ts` | offline trust-snapshot generator/signer (#62) |
 | `src/demoServer.ts` | hosted demo HTTP server (Issue #20) |
 | `public/` | hosted demo page (plain HTML/CSS/JS, no build step) |

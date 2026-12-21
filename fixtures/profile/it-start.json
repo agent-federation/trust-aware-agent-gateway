@@ -1,0 +1,34 @@
+{
+  "profile_version": "0.1.0",
+  "name": "it-start",
+  "description": "Agent Federation operations worker instance for GitHub-origin tickets and pull requests.",
+  "role": "worker",
+  "capabilities": [
+    {
+      "id": "federation.control-plane-maintenance",
+      "description": "Maintain the agent-federation control plane, schemas, and validation scripts.",
+      "contract_ref": "agent-federation/.github#78"
+    },
+    {
+      "id": "github.ticket-delivery",
+      "description": "Investigate shaped issues, implement focused changes, run repository checks, and open pull requests."
+    }
+  ],
+  "interfaces": [
+    {
+      "protocol": "HTTPS",
+      "endpoint": "https://api.github.com",
+      "version": "2022-11-28"
+    },
+    {
+      "protocol": "MCP",
+      "endpoint": "https://gateway.zae.life/mcp"
+    }
+  ],
+  "constraints": {
+    "max_concurrency": 1,
+    "data_classes": ["public", "repository-internal"],
+    "regions": ["eu-west-1"],
+    "rate_limit_hint": "Advisory only; GitHub and gateway rate limits apply."
+  }
+}

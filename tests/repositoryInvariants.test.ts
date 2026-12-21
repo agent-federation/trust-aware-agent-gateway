@@ -95,6 +95,284 @@ describe("invariant: the gateway never holds a signing key", () => {
     }
     expect(offenders).toEqual([]);
   });
+
+  test("admission and discovery responses carry no credential, token or signing material", async () => {
+    // Issue #87: the verifier-only admission path must never turn a response
+    // into a credential/token or leak key/signature material. Assert on real
+    // route/tool responses, not on prose.
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { createHandler } = await import("../src/demoServer.js");
+    const { createGatewayServer } = await import("../src/mcpServer.js");
+    const { FileAdmissionStore, registrationSigningPayload } = await import("../src/admission.js");
+    const { canonicalProfileFromBytes, profileBytesOf } = await import("../src/participantProfile.js");
+    const { defaultUiaRoot, loadUia } = await import("../src/adapters/uiaAdapter.js");
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const invariantUiaRoot = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
+    const invariantUiaAvailable =
+      invariantUiaRoot !== null && existsSync(path.join(invariantUiaRoot, "src", "index.ts"));
+    const invariantProfile = profileBytesOf(
+      JSON.stringify(
+        {
+          profile_version: "0.1.0",
+          role: "worker",
+          capabilities: [],
+          interfaces: [],
+          constraints: {},
+        },
+        null,
+        2,
+      ),
+    );
+    const invariantDigest = canonicalProfileFromBytes(invariantProfile);
+    if (!invariantDigest.ok) throw new Error("invariant profile fixture is invalid");
+    const invariantProfileRef = invariantDigest.urn;
+    const invariantOperatorToken = "invariant-operator-token";
+    const invariantAuth = `Bearer ${invariantOperatorToken}`;
+
+    const forbiddenKey =
+      /(?:token|secret|password|credential|signature|authorization|bearer|private.?key|public.?key)/i;
+    const forbiddenText = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\bBasic\s+\S+/;
+    const checkResponse = (label: string, value: unknown): void => {
+      const seen = new Set<object>();
+      const visit = (node: unknown, at: string): void => {
+        if (typeof node === "string") {
+          expect(forbiddenText.test(node), `${label} ${at}`).toBe(false);
+          return;
+        }
+        if (node === null || typeof node !== "object") return;
+        if (seen.has(node)) return;
+        seen.add(node);
+        if (Array.isArray(node)) {
+          for (let index = 0; index < node.length; index += 1) {
+            visit(node[index], `${at}[${String(index)}]`);
+          }
+          return;
+        }
+        for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+          expect(forbiddenKey.test(key), `${label} key ${at}.${key}`).toBe(false);
+          visit(child, `${at}.${key}`);
+        }
+      };
+      visit(value, "$");
+    };
+
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-invariant-admission-"));
+    try {
+      const storeDir = path.join(dir, "admission");
+      const store = new FileAdmissionStore(storeDir);
+      store.commit({
+        record: {
+          acceptance_id: "acceptance:admission:invariant",
+          subject_version_id: "idv:demo.admission@1",
+          accepting_domain: "domain:demo.gateway",
+          context_scope: "probation",
+          grounding_assessments: [],
+          decision: "ACCEPTED",
+          policy_rule_ref: "federation:admission:probation:v0.1",
+          decided_by_principal: "gateway:admission-verifier",
+          decided_at: 1_800_000_000_000,
+        },
+      });
+      const handler = createHandler(
+        {
+          cbRepoRoot: "/pins/contract-builder",
+          uiaRoot: invariantUiaRoot ?? "/pins/uia",
+          auditLedgerPath: path.join(dir, "audit.jsonl"),
+          admissionStoreDir: storeDir,
+          now: 1_800_000_000_000,
+        },
+        {
+          env: { GATEWAY_ADMISSION_OPERATOR_TOKEN: invariantOperatorToken },
+          admissionNow: () => 1_800_000_000_000,
+          profileFetch: async () => ({
+            ok: true,
+            url: "https://participant.invariant/.well-known/agent-federation/profile.json",
+            bytes: invariantProfile,
+          }),
+          logger: () => undefined,
+        },
+      );
+
+      const challenge = await handler(new Request("http://localhost:8080/federation/challenge"));
+      expect(challenge.status).toBe(200);
+      const challengeBody = (await challenge.json()) as Record<string, unknown>;
+      expect(Object.keys(challengeBody).sort()).toEqual(["expiresAt", "nonce"]);
+      checkResponse("challenge", challengeBody);
+
+      const malformed = await handler(
+        new Request("http://localhost:8080/federation/register", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: invariantAuth },
+          body: JSON.stringify({ participant_id: "p", unknown_field: true }),
+        }),
+      );
+      expect(malformed.status).toBe(400);
+      const malformedBody = (await malformed.json()) as Record<string, unknown>;
+      checkResponse("invalid register", malformedBody);
+
+      if (invariantUiaAvailable && invariantUiaRoot !== null) {
+        const { generateKeyPairSync, sign: cryptoSign } = await import("node:crypto");
+        const uia = await loadUia(REPO_ROOT, { uiaRoot: invariantUiaRoot });
+        const keypair = generateKeyPairSync("ed25519");
+        const der = keypair.publicKey.export({ format: "der", type: "spki" }) as Buffer;
+        const publicKeyCanonical = Buffer.from(der.subarray(der.length - 32)).toString("base64url");
+        const participant_id = "participant:demo.invariant";
+        const identity_version_id = "idv:demo.invariant@1";
+        const participant_record = {
+          id: participant_id,
+          kind: "AGENT",
+          home_domain: "participant.invariant",
+          registered_at: 1_799_999_000_000,
+        };
+        const identity_version_descriptor = {
+          id: identity_version_id,
+          participant_id,
+          version_label: "1.0.0",
+          version_scheme: "SEMVER_2",
+          declared_protocols: ["mcp", invariantProfileRef],
+          public_credentials: [
+            {
+              credential_id: "cred:demo.invariant",
+              issuer_domain: "domain:participant.invariant",
+              usage: ["AUTHENTICATION"],
+              algorithm_family: "ed25519",
+              public_key_canonical: publicKeyCanonical,
+              not_before: 1_799_999_000_000,
+            },
+          ],
+          lineage: [],
+          published_at: 1_799_999_000_000,
+        };
+        const successChallenge = await handler(new Request("http://localhost:8080/federation/challenge"));
+        const successChallengeBody = (await successChallenge.json()) as { nonce: string };
+        const fields = {
+          participant_id,
+          identity_version_id,
+          profileHashRef: invariantProfileRef,
+          nonce: successChallengeBody.nonce,
+          idempotencyKey: "invariant-success",
+          participant_record,
+          identity_version_descriptor,
+        };
+        const descriptorHash = uia.descriptorHash(identity_version_descriptor);
+        const payload = registrationSigningPayload({ ...fields, signature: "" }, descriptorHash);
+        const signature = Buffer.from(cryptoSign(null, Buffer.from(payload), keypair.privateKey)).toString(
+          "base64url",
+        );
+        const success = await handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: invariantAuth },
+            body: JSON.stringify({ ...fields, signature }),
+          }),
+        );
+        expect(success.status).toBe(200);
+        const successBody = (await success.json()) as Record<string, unknown>;
+        expect(Object.keys(successBody).sort()).toEqual(
+          [
+            "acceptance_id",
+            "subject_version_id",
+            "accepting_domain",
+            "context_scope",
+            "grounding_assessments",
+            "decision",
+            "policy_rule_ref",
+            "decided_by_principal",
+            "decided_at",
+          ].sort(),
+        );
+        checkResponse("register success", successBody);
+      }
+
+      const unknownNonce = await handler(
+        new Request("http://localhost:8080/federation/register", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: invariantAuth },
+          body: JSON.stringify({
+            participant_id: "participant:demo.invariant",
+            identity_version_id: "idv:demo.invariant@1",
+            profileHashRef: `urn:agent-federation:profile:sha256:${"a".repeat(64)}`,
+            nonce: "not-issued",
+            idempotencyKey: "invariant-key",
+            signature: "A".repeat(86),
+            participant_record: {},
+            identity_version_descriptor: {},
+          }),
+        }),
+      );
+      expect(unknownNonce.status).toBe(409);
+      const unknownBody = (await unknownNonce.json()) as Record<string, unknown>;
+      checkResponse("nonce refusal", unknownBody);
+
+      const server = createGatewayServer({
+        admissionStore: new FileAdmissionStore(storeDir),
+        liveSearch: async () => ({
+          kind: "candidates",
+          candidates: [
+            {
+              handle: "@demo/agent",
+              displayName: "Demo Agent",
+              kind: "agent",
+              summary: "declared",
+              declared: { protocols: ["mcp"], categories: ["demo"], publisher: "demo" },
+              observed: { status: "live", reason: "probe" },
+            },
+          ],
+        }),
+      });
+      const client = new Client({ name: "invariant-client", version: "0.0.1" });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      try {
+        const previous = process.env.GATEWAY_WELLKNOWN_LIVE;
+        process.env.GATEWAY_WELLKNOWN_LIVE = "1";
+        try {
+          const discovered = await client.callTool({
+            name: "discover_agents",
+            arguments: { query: "demo" },
+          });
+          const discoveredPayload = JSON.parse(
+            ((discovered.content as unknown as { text: string }[])[0] as { text: string }).text,
+          ) as Record<string, unknown>;
+          checkResponse("discover_agents", discoveredPayload);
+          const page = discoveredPayload.local_acceptances as {
+            total: number;
+            limit: number;
+            acceptances: Record<string, unknown>[];
+          };
+          expect(page.total).toBe(invariantUiaAvailable ? 2 : 1);
+          expect(page.acceptances).toHaveLength(invariantUiaAvailable ? 2 : 1);
+          expect(page.acceptances[0]?.lifecycle_state).toBe("ACTIVE");
+          expect(page.acceptances[0]?.identity_basis).toBe("self_asserted");
+          expect(Object.keys(page.acceptances[0] ?? {}).sort()).toEqual(
+            [
+              "acceptance_id",
+              "subject_version_id",
+              "accepting_domain",
+              "context_scope",
+              "grounding_assessments",
+              "decision",
+              "policy_rule_ref",
+              "decided_by_principal",
+              "decided_at",
+              "lifecycle_state",
+              "identity_basis",
+            ].sort(),
+          );
+        } finally {
+          if (previous === undefined) delete process.env.GATEWAY_WELLKNOWN_LIVE;
+          else process.env.GATEWAY_WELLKNOWN_LIVE = previous;
+        }
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---- the pins are real, and there is only one source ---------------------

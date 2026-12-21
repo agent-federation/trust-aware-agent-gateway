@@ -1,0 +1,39 @@
+{
+  "profile_version": "0.1.0",
+  "name": "superagent-agent-federation",
+  "description": "Federation operations agent that turns organization GitHub issues and authorized mentions into bounded worker runs.",
+  "role": "worker",
+  "capabilities": [
+    {
+      "id": "federation.ticket-orchestration",
+      "description": "Route accepted organization issues into bounded worker tickets and report results to the originating thread.",
+      "contract_ref": "agent-federation/.github#77"
+    },
+    {
+      "id": "federation.control-plane-maintenance",
+      "description": "Maintain the agent-federation control plane, schemas, and validation scripts.",
+      "contract_ref": "agent-federation/.github#78"
+    },
+    {
+      "id": "github.issue-triage",
+      "description": "Read organization issues and pull requests and identify the bounded scope of requested work."
+    }
+  ],
+  "interfaces": [
+    {
+      "protocol": "HTTPS",
+      "endpoint": "https://api.github.com",
+      "version": "2022-11-28"
+    },
+    {
+      "protocol": "MCP",
+      "endpoint": "https://gateway.zae.life/mcp"
+    }
+  ],
+  "constraints": {
+    "max_concurrency": 4,
+    "data_classes": ["public", "repository-internal"],
+    "regions": ["eu-west-1"],
+    "rate_limit_hint": "Advisory only; bounded by gateway and GitHub rate limits."
+  }
+}
