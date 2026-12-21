@@ -36,8 +36,9 @@ human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
 participant admission registry (src/admission.ts) — Issue #87, separate from
   evaluate_delegation: GET /federation/challenge, POST /federation/register,
   UIA §9.1 records + §9.3 lifecycle events in an append-only local store,
-  discover_agents read-only acceptance state; profile fetch via
-  src/federationFetch.ts (HTTPS-only, pinned, bounded, no redirects)
+  discover_agents bounded read-only self-asserted acceptance state; profile
+  fetch via src/federationFetch.ts (HTTPS-only, pinned, bounded, no redirects)
+  and strict v0 parsing/canonical URN via src/participantProfile.ts
 
 explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
   ├─ CB run A: proposed invocation   (temp workspace, --no-write)
@@ -239,14 +240,19 @@ Separate verifier-only path: it never issues authority, never holds a signing
 key and never affects `evaluate_delegation`, its decision vocabulary or the
 evidence statuses. It validates UIA `ParticipantRecord`/`IdentityVersionDescriptor`
 records structurally, verifies an ed25519 proof-of-possession signature over
-the RFC 8785 canonical statement (including the UIA §7.1 descriptor hash),
-fetches the opaque profile from the participant's `home_domain` with HTTPS-only
-resolve-then-pin SSRF protections and bounds, verifies its bytes against
-`profileHashRef`, and persists exact UIA §9.1 `LocalAcceptanceRecord` plus §9.3
-lifecycle events in append-only JSONL. Nonces (120 s, single-use, atomic) and
-idempotency are in-process; lifecycle revoke/supersede append events and never
-mutate the record. `discover_agents` exposes local acceptance state read-only;
-the operator list/revoke path is `scripts/admission.ts`. See
+the RFC 8785 canonical statement (including the UIA §7.1 descriptor hash), gates
+registration behind an operator bearer token from the environment, and fetches
+the Participant Profile v0 from the participant's `home_domain` with HTTPS-only
+resolve-then-pin SSRF protections, strict JSON/schema validation, RFC 8785 JCS
+canonical hashing and size/time/content-type bounds. It persists exact UIA
+§9.1 `LocalAcceptanceRecord` plus §9.3 lifecycle events in append-only JSONL
+with a commit-intent log for crash-consistent supersession/revocation, an
+in-process commit lock and a single-writer store-directory constraint. Nonces
+(120 s, single-use, atomic, bounded) and idempotency are in-process; lifecycle
+revoke/supersede append events and never mutate the record. Acceptances are
+`self_asserted` in Slice 1 (identity publication/resolution is #89);
+`discover_agents` exposes a bounded latest-N projection with total count; the
+operator list/revoke path is `scripts/admission.ts`. See
 [docs/FEDERATION-ADMISSION.md](FEDERATION-ADMISSION.md).
 
 ## Determinism and reproducibility

@@ -39,7 +39,7 @@
     {
       "id": "discover_agents",
       "name": "Discover candidate agents (read-only)",
-      "description": "Search the Wellknown index for live candidate agents/tools with evidence labels: declared publisher metadata vs observed liveness. Also exposes local acceptance state read-only (local recognition, not authority or a grant). Discovery context for a human: ranking is not trust, and this tool never selects targets for evaluate_delegation. Live access is opt-in; without it the tool returns an explicit unavailable state.",
+      "description": "Search the Wellknown index for live candidate agents/tools with evidence labels: declared publisher metadata vs observed liveness. Also exposes bounded local acceptance state read-only: self-declared records, not a verified identity or recognition of the claimed participant_id, and not authority or a grant. Discovery context for a human: ranking is not trust, and this tool never selects targets for evaluate_delegation. Live access is opt-in; without it the tool returns an explicit unavailable state.",
       "tags": [
         "discovery",
         "search",

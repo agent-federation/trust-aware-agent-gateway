@@ -1,10 +1,9 @@
 // Safe participant-profile retrieval for the admission registry (Issue #87).
 //
-// The profile is an OPAQUE content-addressed document in this slice: the
-// gateway resolves the fixed .well-known path from the participant's home
+// The gateway resolves the fixed .well-known path from the participant's home
 // domain, rejects anything that could reach a local/metadata target, and
-// verifies the fetched bytes hash to the declared reference. It does NOT
-// validate the profile schema (that is .github#78).
+// returns the fetched bytes for the strict Participant Profile v0 parser /
+// schema / RFC 8785 JCS canonical URN check in src/participantProfile.ts.
 //
 // Fetch safety (all fail closed, each with its own reason code):
 // - HTTPS only; the URL is derived from the validated home_domain and fixed
@@ -15,22 +14,22 @@
 // - the connection is pinned to one validated address while TLS still verifies
 //   the certificate for the original hostname (SNI + Host);
 // - redirects are refused (3xx never followed);
-// - response size and total time are bounded.
+// - response must be application/json;
+// - response size (16,384 bytes per .github#78) and total time are bounded.
 
-import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { PROFILE_MAX_BYTES, PROFILE_MEDIA_TYPE } from "./participantProfile.js";
 
+export { PROFILE_MAX_BYTES, PROFILE_MEDIA_TYPE };
 export const PROFILE_PATH = "/.well-known/agent-federation/profile.json";
-export const PROFILE_MAX_BYTES = 64 * 1024;
 export const PROFILE_TIMEOUT_MS = 5_000;
-export const PROFILE_HASH_PREFIX = "urn:agent-federation:profile:sha256:";
-export const MAX_PROFILE_HASH_REF_LENGTH = 128;
 
 export const PROFILE_FETCH_REASONS = [
   "profile_url_not_home_domain",
   "profile_scheme_not_https",
+  "profile_content_type_invalid",
   "profile_redirect",
   "profile_private_address",
   "profile_metadata_address",
@@ -62,10 +61,21 @@ export interface PinnedRequestParams {
   readonly family: number;
   readonly timeoutMs: number;
   readonly maxBytes: number;
+  /**
+   * Optional CA bundle for local TLS integration tests. Production calls omit
+   * this, so system trust roots apply; certificate/hostname verification is
+   * never disabled.
+   */
+  readonly ca?: string;
 }
 
 export type PinnedTransportResult =
-  | { readonly ok: true; readonly status: number; readonly body: Uint8Array }
+  | {
+      readonly ok: true;
+      readonly status: number;
+      readonly body: Uint8Array;
+      readonly contentType?: string;
+    }
   | { readonly ok: false; readonly reason: ProfileFetchReason };
 
 export type PinnedRequest = (params: PinnedRequestParams) => Promise<PinnedTransportResult>;
@@ -81,7 +91,8 @@ export interface ProfileFetchOptions {
 }
 
 const HOME_DOMAIN_PATTERN =
-  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const IPV4_LITERAL_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 class ProfileTimeoutError extends Error {
   constructor() {
@@ -101,12 +112,19 @@ export function deriveProfileUrl(
   if (!HOME_DOMAIN_PATTERN.test(hostname)) {
     return { ok: false, reason: "profile_url_not_home_domain" };
   }
+  if (hostname.endsWith(".")) return { ok: false, reason: "profile_url_not_home_domain" };
+  const labels = hostname.split(".");
+  const lastLabel = labels[labels.length - 1] ?? "";
+  if (/^[0-9]+$/.test(lastLabel) || IPV4_LITERAL_PATTERN.test(hostname)) {
+    return { ok: false, reason: "profile_url_not_home_domain" };
+  }
   let url: URL;
   try {
     url = new URL(`https://${hostname}${PROFILE_PATH}`);
   } catch {
     return { ok: false, reason: "profile_url_not_home_domain" };
   }
+  if (url.hostname !== hostname) return { ok: false, reason: "profile_url_not_home_domain" };
   return { ok: true, url, hostname };
 }
 
@@ -139,27 +157,6 @@ export function validateProfileUrl(candidate: string | URL, homeDomain: string):
     return { ok: false, reason: "profile_url_not_home_domain" };
   }
   return null;
-}
-
-/** SHA-256 content reference for profile bytes (#78 experimental convention). */
-export function profileHashOf(bytes: Uint8Array): string {
-  return `${PROFILE_HASH_PREFIX}${createHash("sha256").update(bytes).digest("hex")}`;
-}
-
-export function isProfileHashRef(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length <= MAX_PROFILE_HASH_REF_LENGTH &&
-    /^urn:agent-federation:profile:sha256:[0-9a-f]{64}$/.test(value)
-  );
-}
-
-export function profileHashMatches(bytes: Uint8Array, reference: string): boolean {
-  return isProfileHashRef(reference) && profileHashOf(bytes) === reference;
-}
-
-export function profileBytesOf(text: string): Uint8Array {
-  return new TextEncoder().encode(text);
 }
 
 function ipv4Bytes(address: string): readonly number[] | null {
@@ -257,34 +254,63 @@ export function classifyIpAddress(address: string): AddressClass {
   if (version !== 6) return "invalid";
   const bytes = ipv6Bytes(text);
   if (bytes === null) return "invalid";
-  // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d.
-  const isMapped = bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
-  if (isMapped) return classifyIpv4(bytes.slice(12));
-  const isCompatible = bytes.slice(0, 12).every((byte) => byte === 0);
-  if (isCompatible) {
-    const embedded = bytes.slice(12);
-    if (
-      (embedded[0] ?? 0) === 0 &&
-      (embedded[1] ?? 0) === 0 &&
-      (embedded[2] ?? 0) === 0 &&
-      (embedded[3] ?? 0) <= 1
-    ) {
-      return "private";
-    }
-    return classifyIpv4(embedded);
-  }
+  return classifyIpv6(bytes);
+}
+
+/**
+ * IPv6 classification against the IANA IPv6 Special-Purpose Address Registry
+ * plus multicast/reserved space, failing closed for every unclassified range.
+ *
+ * Only global unicast space (`2000::/3`) is eligible to be public, and
+ * special-purpose allocations inside it are removed below. `64:ff9b::/96`
+ * (well-known NAT64) carries an embedded IPv4 destination and is classified by
+ * that destination; the local-use `64:ff9b:1::/48` is not globally reachable
+ * and is always refused. Network-specific NAT64 prefixes outside the IANA
+ * blocks look like ordinary global unicast and remain a local routing-policy
+ * concern, stated in docs/FEDERATION-ADMISSION.md.
+ */
+function classifyIpv6(bytes: readonly number[]): "public" | "private" | "metadata" {
+  const [b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0] = bytes;
   // AWS IPv6 instance metadata endpoint.
   if (matchesPrefix(bytes, [0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54], 16)) {
     return "metadata";
   }
-  const [b0 = 0, b1 = 0, b2 = 0, b3 = 0] = bytes;
-  if ((b0 & 0xfe) === 0xfc) return "private"; // fc00::/7 unique local
-  if (b0 === 0xfe && (b1 & 0xc0) === 0x80) return "private"; // fe80::/10 link-local
-  if (b0 === 0xff) return "private"; // multicast
-  if (b0 === 0x01 && b1 === 0x00) return "private"; // 100::/64 discard
-  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x0d && b3 === 0xb8) return "private"; // 2001:db8::/32
-  if (b0 === 0x20 && b1 === 0x02) return "private"; // 2002::/16 6to4
-  if (b0 === 0x00 && b1 === 0x64) return "private"; // 64:ff9b::/96 NAT64
+  // Well-known NAT64 prefix 64:ff9b::/96: classify the embedded IPv4 target.
+  if (matchesPrefix(bytes, [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0], 12)) {
+    return classifyIpv4(bytes.slice(12));
+  }
+  // Local-use NAT64 64:ff9b:1::/48: special-purpose, not globally reachable.
+  if (b0 === 0x00 && b1 === 0x64 && b2 === 0xff && b3 === 0x9b && b4 === 0x00 && b5 === 0x01) {
+    return "private";
+  }
+  // IPv4-mapped ::ffff:0:0/96 is a special-purpose registry row (not globally
+  // reachable); preserve metadata reporting but never treat it as public.
+  const isMapped = bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
+  if (isMapped) {
+    return classifyIpv4(bytes.slice(12)) === "metadata" ? "metadata" : "private";
+  }
+  // IPv4-compatible ::/96 (including :: and ::1) is not global unicast.
+  if (bytes.slice(0, 12).every((byte) => byte === 0)) return "private";
+
+  // Fail closed: only global unicast 2000::/3 can be public.
+  if (b0 < 0x20 || b0 > 0x3f) return "private";
+
+  // 2001::/23 IETF Protocol Assignments (covers Teredo 2001::/32,
+  // benchmarking 2001:2::/48, ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28,
+  // DETs 2001:30::/28 and other special-purpose assignments).
+  if (b0 === 0x20 && b1 === 0x01 && (b2 === 0x00 || b2 === 0x01)) return "private";
+  // 2001:db8::/32 documentation.
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x0d && b3 === 0xb8) return "private";
+  // 2002::/16 6to4 (embedded IPv4; special-purpose registry row).
+  if (b0 === 0x20 && b1 === 0x02) return "private";
+  // 3fff::/20 documentation.
+  if (b0 === 0x3f && b1 === 0xff && (b2 & 0xf0) === 0x00) return "private";
+  // 5f00::/16 Segment Routing (SRv6) SIDs (not globally reachable).
+  if (b0 === 0x5f && b1 === 0x00) return "private";
+  // 2620:4f:8000::/48 Direct Delegation AS112 Service (special-purpose row).
+  if (b0 === 0x26 && b1 === 0x20 && b2 === 0x00 && b3 === 0x4f && b4 === 0x80 && b5 === 0x00) {
+    return "private";
+  }
   return "public";
 }
 
@@ -350,19 +376,21 @@ export const requestPinnedProfile: PinnedRequest = (params) => {
       resolvePromise(result);
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const port = params.url.port === "" ? 443 : Number(params.url.port);
     const request = httpsRequest(
       {
         protocol: "https:",
         hostname: params.url.hostname,
-        port: 443,
+        port,
         path: `${params.url.pathname}${params.url.search}`,
         method: "GET",
         servername: params.url.hostname,
         headers: {
-          host: params.url.hostname,
+          host: params.url.host,
           accept: "application/json",
           "user-agent": "trust-aware-agent-gateway/0.1 (admission profile fetch)",
         },
+        ...(params.ca === undefined ? {} : { ca: params.ca }),
         // Resolve-then-pin: TLS verifies the certificate for `servername`, while
         // the TCP connection goes only to the already-classified address.
         lookup: createPinnedLookup(params.address, params.family) as never,
@@ -381,6 +409,15 @@ export const requestPinnedProfile: PinnedRequest = (params) => {
         if (status !== 200) {
           response.resume();
           finish({ ok: false, reason: "profile_fetch_failed" });
+          return;
+        }
+        const rawContentType = response.headers["content-type"];
+        const contentTypeHeader = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
+        const mediaType = (contentTypeHeader ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+        if (mediaType !== PROFILE_MEDIA_TYPE) {
+          response.resume();
+          finish({ ok: false, reason: "profile_content_type_invalid" });
+          request.destroy();
           return;
         }
         const contentLength = response.headers["content-length"];
@@ -402,7 +439,12 @@ export const requestPinnedProfile: PinnedRequest = (params) => {
           chunks.push(chunk);
         });
         response.on("end", () => {
-          finish({ ok: true, status, body: new Uint8Array(Buffer.concat(chunks)) });
+          finish({
+            ok: true,
+            status,
+            body: new Uint8Array(Buffer.concat(chunks)),
+            contentType: mediaType,
+          });
         });
         response.on("error", () => finish({ ok: false, reason: "profile_fetch_failed" }));
       },
@@ -422,8 +464,9 @@ export const requestPinnedProfile: PinnedRequest = (params) => {
 
 /**
  * Fetches the participant profile from its derived fixed URL with the full
- * fetch-safety envelope and bounded size/time. The bytes are returned for the
- * caller to hash-compare; no profile schema is interpreted.
+ * fetch-safety envelope, bounded size/time and JSON media-type check. The
+ * bytes are returned for strict Participant Profile v0 parsing, schema
+ * validation and canonical JCS URN comparison in src/participantProfile.ts.
  */
 export async function fetchParticipantProfile(
   homeDomain: string,
@@ -512,6 +555,10 @@ export async function fetchParticipantProfile(
   }
   if (transport.status !== 200) {
     return { ok: false, reason: "profile_fetch_failed" };
+  }
+  const mediaType = (transport.contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mediaType !== PROFILE_MEDIA_TYPE) {
+    return { ok: false, reason: "profile_content_type_invalid" };
   }
   if (transport.body.byteLength > maxBytes) {
     return { ok: false, reason: "profile_body_too_large" };

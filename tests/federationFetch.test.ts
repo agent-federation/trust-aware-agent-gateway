@@ -3,26 +3,29 @@
 // Covers the failure matrix required by the Slice 1 authorization: non-home_domain
 // URL, non-HTTPS, redirect, private/link-local range, metadata address,
 // oversized body, slow response and DNS failure — each with its own reason code.
-// No test touches the network: resolution and transport are injected.
+// No test reaches the public network: resolution/transport are injected, and the
+// real-transport integration test uses only a loopback TLS server.
 
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer as createHttpsServer } from "node:https";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   type AddressClass,
   classifyIpAddress,
   createPinnedLookup,
   deriveProfileUrl,
   fetchParticipantProfile,
-  isProfileHashRef,
   type PinnedRequest,
   type PinnedRequestParams,
-  PROFILE_HASH_PREFIX,
   PROFILE_MAX_BYTES,
   PROFILE_PATH,
-  profileBytesOf,
-  profileHashMatches,
-  profileHashOf,
+  requestPinnedProfile,
   validateProfileUrl,
 } from "../src/federationFetch.js";
+import { profileBytesOf } from "../src/participantProfile.js";
 
 const PUBLIC_V4 = { address: "93.184.216.34", family: 4 };
 const PUBLIC_V6 = { address: "2606:4700:4700::1111", family: 6 };
@@ -34,6 +37,7 @@ function resolverFor(addresses: readonly { address: string; family?: number }[])
 function requestFor(
   body: Uint8Array,
   status = 200,
+  contentType: string | null = "application/json",
 ): {
   request: PinnedRequest;
   calls: PinnedRequestParams[];
@@ -41,7 +45,12 @@ function requestFor(
   const calls: PinnedRequestParams[] = [];
   const request: PinnedRequest = async (params) => {
     calls.push(params);
-    return { ok: true, status, body };
+    return {
+      ok: true,
+      status,
+      body,
+      ...(contentType === null ? {} : { contentType }),
+    };
   };
   return { request, calls };
 }
@@ -66,6 +75,9 @@ describe("profile URL derivation and validation", () => {
       "participant..example",
       "-bad.example",
       "bad-.example",
+      "localhost",
+      "127.0.0.1",
+      "8.8.8.8",
     ]) {
       const derived = deriveProfileUrl(candidate);
       expect(derived.ok, candidate).toBe(false);
@@ -106,6 +118,8 @@ describe("address classification", () => {
       ["1.1.1.1", "public"],
       ["2606:4700:4700::1111", "public"],
       ["2a00:1450:4001:80b::200e", "public"],
+      ["2001:4860:4860::8888", "public"],
+      ["64:ff9b::808:808", "public"],
 
       ["0.0.0.0", "private"],
       ["10.0.0.1", "private"],
@@ -134,12 +148,34 @@ describe("address classification", () => {
       ["64:ff9b::1", "private"],
       ["::ffff:10.0.0.1", "private"],
       ["::ffff:127.0.0.1", "private"],
+      ["::ffff:8.8.8.8", "private"],
       ["fe80::1%eth0", "private"],
+
+      // IANA IPv6 Special-Purpose / unclassified fail-closed ranges.
+      ["fec0::1", "private"], // deprecated site-local fec0::/10
+      ["64:ff9b:1::1", "private"], // local-use NAT64 64:ff9b:1::/48
+      ["64:ff9b:1::a00:1", "private"], // local-use NAT64 embedding private IPv4
+      ["64:ff9b::a00:1", "private"], // well-known NAT64 embedding 10.0.0.1
+      ["64:ff9b::c0a8:101", "private"], // well-known NAT64 embedding 192.168.1.1
+      ["2001:2::1", "private"], // benchmarking 2001:2::/48
+      ["2001:10::1", "private"], // deprecated ORCHID 2001:10::/28
+      ["2001:20::1", "private"], // ORCHIDv2 2001:20::/28
+      ["2001:30::1", "private"], // DETs 2001:30::/28
+      ["2001::1", "private"], // Teredo 2001::/32
+      ["2001:db8::1", "private"], // documentation
+      ["2002:0a00:0001::1", "private"], // 6to4 embedding 10.0.0.1
+      ["3fff::1", "private"], // documentation 3fff::/20
+      ["5f00::1", "private"], // SRv6 SIDs 5f00::/16
+      ["2620:4f:8000::1", "private"], // AS112 direct delegation
+      ["ff00::1", "private"], // multicast (outside global unicast)
+      ["::8.8.8.8", "private"], // IPv4-compatible, unclassified special space
+      ["100:0:0:1::1", "private"], // dummy IPv6 prefix
 
       ["169.254.169.254", "metadata"],
       ["169.254.170.2", "metadata"],
       ["100.100.100.200", "metadata"],
       ["::ffff:169.254.169.254", "metadata"],
+      ["64:ff9b::a9fe:a9fe", "metadata"], // NAT64 embedding 169.254.169.254
       ["fd00:ec2::254", "metadata"],
 
       ["not-an-ip", "invalid"],
@@ -167,35 +203,6 @@ describe("pinned lookup callback", () => {
       singleArgs = args;
     });
     expect(singleArgs).toEqual([null, "93.184.216.34", 4]);
-  });
-});
-
-describe("profile content hash references", () => {
-  test("hash reference is sha256 over the exact fetched bytes", () => {
-    const empty = profileBytesOf("");
-    expect(profileHashOf(empty)).toBe(
-      `${PROFILE_HASH_PREFIX}` + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    );
-    expect(isProfileHashRef(profileHashOf(empty))).toBe(true);
-    expect(profileHashMatches(empty, profileHashOf(empty))).toBe(true);
-    expect(profileHashMatches(profileBytesOf("{}"), profileHashOf(empty))).toBe(false);
-  });
-
-  test("malformed references are not accepted as opaque hashes", () => {
-    const good = profileHashOf(profileBytesOf("{}"));
-    expect(isProfileHashRef(good.replace("sha256:", "sha256:") /* unchanged */)).toBe(true);
-    for (const bad of [
-      good.toUpperCase(),
-      good.replace("sha256:", "sha512:"),
-      good.slice(0, -1),
-      `${good}0`,
-      `${good}extra`,
-      "mcp",
-      42,
-      null,
-    ]) {
-      expect(isProfileHashRef(bad), String(bad)).toBe(false);
-    }
   });
 });
 
@@ -262,7 +269,7 @@ describe("fetchParticipantProfile safety matrix", () => {
     expect(metadataHost).toEqual({ ok: false, reason: "profile_metadata_address" });
     expect(resolved).toBe(false);
 
-    const localhost = await fetchParticipantProfile("localhost", {
+    const localhost = await fetchParticipantProfile("agent.localhost", {
       resolve: async () => {
         resolved = true;
         return [PUBLIC_V4];
@@ -316,7 +323,12 @@ describe("fetchParticipantProfile safety matrix", () => {
 
     const slowResolve = await fetchParticipantProfile("participant.example", {
       resolve: () => new Promise(() => undefined),
-      request: async () => ({ ok: true, status: 200, body: new Uint8Array() }),
+      request: async () => ({
+        ok: true,
+        status: 200,
+        body: new Uint8Array(),
+        contentType: "application/json",
+      }),
       timeoutMs: 20,
     });
     expect(slowResolve).toEqual({ ok: false, reason: "profile_timeout" });
@@ -342,6 +354,117 @@ describe("fetchParticipantProfile safety matrix", () => {
       request: requestFor(profileBytesOf("missing"), 404).request,
     });
     expect(notFound).toEqual({ ok: false, reason: "profile_fetch_failed" });
+  });
+
+  test("enforces application/json content type and the 16,384-byte profile limit", async () => {
+    const wrongType = await fetchParticipantProfile("participant.example", {
+      resolve: resolverFor([PUBLIC_V4]),
+      request: requestFor(profileBytesOf("{}"), 200, "text/plain").request,
+    });
+    expect(wrongType).toEqual({ ok: false, reason: "profile_content_type_invalid" });
+
+    const missingType = await fetchParticipantProfile("participant.example", {
+      resolve: resolverFor([PUBLIC_V4]),
+      request: requestFor(profileBytesOf("{}"), 200, null).request,
+    });
+    expect(missingType).toEqual({ ok: false, reason: "profile_content_type_invalid" });
+
+    // Content-Type parameters are allowed; the media type must be JSON.
+    const withCharset = await fetchParticipantProfile("participant.example", {
+      resolve: resolverFor([PUBLIC_V4]),
+      request: requestFor(profileBytesOf("{}"), 200, "application/json; charset=utf-8").request,
+    });
+    expect(withCharset.ok).toBe(true);
+    expect(PROFILE_MAX_BYTES).toBe(16_384);
+  });
+
+  test("real local TLS transport pins the IP and verifies the original hostname", async () => {
+    const openssl = spawnSync("openssl", ["version"], { encoding: "utf8" });
+    expect(openssl.status).toBe(0);
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-tls-fetch-"));
+    try {
+      const keyPath = path.join(dir, "key.pem");
+      const certPath = path.join(dir, "cert.pem");
+      const generated = spawnSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          keyPath,
+          "-out",
+          certPath,
+          "-days",
+          "1",
+          "-subj",
+          "/CN=participant.test",
+          "-addext",
+          "subjectAltName=DNS:participant.test",
+        ],
+        { encoding: "utf8" },
+      );
+      expect(generated.status, generated.stderr).toBe(0);
+      const key = readFileSync(keyPath, "utf8");
+      const cert = readFileSync(certPath, "utf8");
+      const seen: { host: string | undefined; url: string | undefined }[] = [];
+      const server = createHttpsServer({ key, cert }, (request, response) => {
+        seen.push({ host: request.headers.host, url: request.url });
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end('{"profile_version":"0.1.0"}');
+      });
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      try {
+        const address = server.address();
+        if (address === null || typeof address === "string") {
+          throw new Error("local TLS server did not expose a TCP port");
+        }
+        const port = address.port;
+        const response = await requestPinnedProfile({
+          url: new URL(`https://participant.test:${port}${PROFILE_PATH}`),
+          address: "127.0.0.1",
+          family: 4,
+          timeoutMs: 5_000,
+          maxBytes: 1024,
+          ca: cert,
+        });
+        expect(response.ok).toBe(true);
+        if (response.ok) {
+          expect(response.status).toBe(200);
+          expect(new TextDecoder().decode(response.body)).toBe('{"profile_version":"0.1.0"}');
+        }
+        // The hostname is not resolvable locally; the request only reached the
+        // local server because the pinned address was used.
+        expect(seen).toEqual([
+          {
+            host: `participant.test:${port}`,
+            url: "/.well-known/agent-federation/profile.json",
+          },
+        ]);
+
+        // Same pinned IP and CA, but a hostname the certificate does not cover:
+        // certificate/hostname verification still uses the original hostname.
+        const wrongHost = await requestPinnedProfile({
+          url: new URL(`https://wrong.test:${port}${PROFILE_PATH}`),
+          address: "127.0.0.1",
+          family: 4,
+          timeoutMs: 5_000,
+          maxBytes: 1024,
+          ca: cert,
+        });
+        expect(wrongHost).toEqual({ ok: false, reason: "profile_fetch_failed" });
+        expect(seen).toHaveLength(1);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("a non-home_domain URL is refused before any resolution", async () => {

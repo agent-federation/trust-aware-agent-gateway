@@ -105,15 +105,31 @@ describe("invariant: the gateway never holds a signing key", () => {
     const { createHandler } = await import("../src/demoServer.js");
     const { createGatewayServer } = await import("../src/mcpServer.js");
     const { FileAdmissionStore, registrationSigningPayload } = await import("../src/admission.js");
-    const { profileBytesOf, profileHashOf } = await import("../src/federationFetch.js");
+    const { canonicalProfileFromBytes, profileBytesOf } = await import("../src/participantProfile.js");
     const { defaultUiaRoot, loadUia } = await import("../src/adapters/uiaAdapter.js");
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
     const invariantUiaRoot = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
     const invariantUiaAvailable =
       invariantUiaRoot !== null && existsSync(path.join(invariantUiaRoot, "src", "index.ts"));
-    const invariantProfile = profileBytesOf("opaque profile bytes; schema validation is out of scope");
-    const invariantProfileRef = profileHashOf(invariantProfile);
+    const invariantProfile = profileBytesOf(
+      JSON.stringify(
+        {
+          profile_version: "0.1.0",
+          role: "worker",
+          capabilities: [],
+          interfaces: [],
+          constraints: {},
+        },
+        null,
+        2,
+      ),
+    );
+    const invariantDigest = canonicalProfileFromBytes(invariantProfile);
+    if (!invariantDigest.ok) throw new Error("invariant profile fixture is invalid");
+    const invariantProfileRef = invariantDigest.urn;
+    const invariantOperatorToken = "invariant-operator-token";
+    const invariantAuth = `Bearer ${invariantOperatorToken}`;
 
     const forbiddenKey =
       /(?:token|secret|password|credential|signature|authorization|bearer|private.?key|public.?key)/i;
@@ -146,16 +162,18 @@ describe("invariant: the gateway never holds a signing key", () => {
     try {
       const storeDir = path.join(dir, "admission");
       const store = new FileAdmissionStore(storeDir);
-      store.appendRecord({
-        acceptance_id: "acceptance:admission:invariant",
-        subject_version_id: "idv:demo.admission@1",
-        accepting_domain: "domain:demo.gateway",
-        context_scope: "probation",
-        grounding_assessments: [],
-        decision: "ACCEPTED",
-        policy_rule_ref: "federation:admission:probation:v0.1",
-        decided_by_principal: "gateway:admission-verifier",
-        decided_at: 1_800_000_000_000,
+      store.commit({
+        record: {
+          acceptance_id: "acceptance:admission:invariant",
+          subject_version_id: "idv:demo.admission@1",
+          accepting_domain: "domain:demo.gateway",
+          context_scope: "probation",
+          grounding_assessments: [],
+          decision: "ACCEPTED",
+          policy_rule_ref: "federation:admission:probation:v0.1",
+          decided_by_principal: "gateway:admission-verifier",
+          decided_at: 1_800_000_000_000,
+        },
       });
       const handler = createHandler(
         {
@@ -166,6 +184,7 @@ describe("invariant: the gateway never holds a signing key", () => {
           now: 1_800_000_000_000,
         },
         {
+          env: { GATEWAY_ADMISSION_OPERATOR_TOKEN: invariantOperatorToken },
           admissionNow: () => 1_800_000_000_000,
           profileFetch: async () => ({
             ok: true,
@@ -185,7 +204,7 @@ describe("invariant: the gateway never holds a signing key", () => {
       const malformed = await handler(
         new Request("http://localhost:8080/federation/register", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", authorization: invariantAuth },
           body: JSON.stringify({ participant_id: "p", unknown_field: true }),
         }),
       );
@@ -245,7 +264,7 @@ describe("invariant: the gateway never holds a signing key", () => {
         const success = await handler(
           new Request("http://localhost:8080/federation/register", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: { "content-type": "application/json", authorization: invariantAuth },
             body: JSON.stringify({ ...fields, signature }),
           }),
         );
@@ -270,7 +289,7 @@ describe("invariant: the gateway never holds a signing key", () => {
       const unknownNonce = await handler(
         new Request("http://localhost:8080/federation/register", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", authorization: invariantAuth },
           body: JSON.stringify({
             participant_id: "participant:demo.invariant",
             identity_version_id: "idv:demo.invariant@1",
@@ -318,10 +337,16 @@ describe("invariant: the gateway never holds a signing key", () => {
             ((discovered.content as unknown as { text: string }[])[0] as { text: string }).text,
           ) as Record<string, unknown>;
           checkResponse("discover_agents", discoveredPayload);
-          const views = discoveredPayload.local_acceptances as Record<string, unknown>[];
-          expect(views).toHaveLength(invariantUiaAvailable ? 2 : 1);
-          expect(views[0]?.lifecycle_state).toBe("ACTIVE");
-          expect(Object.keys(views[0] ?? {}).sort()).toEqual(
+          const page = discoveredPayload.local_acceptances as {
+            total: number;
+            limit: number;
+            acceptances: Record<string, unknown>[];
+          };
+          expect(page.total).toBe(invariantUiaAvailable ? 2 : 1);
+          expect(page.acceptances).toHaveLength(invariantUiaAvailable ? 2 : 1);
+          expect(page.acceptances[0]?.lifecycle_state).toBe("ACTIVE");
+          expect(page.acceptances[0]?.identity_basis).toBe("self_asserted");
+          expect(Object.keys(page.acceptances[0] ?? {}).sort()).toEqual(
             [
               "acceptance_id",
               "subject_version_id",
@@ -333,6 +358,7 @@ describe("invariant: the gateway never holds a signing key", () => {
               "decided_by_principal",
               "decided_at",
               "lifecycle_state",
+              "identity_basis",
             ].sort(),
           );
         } finally {

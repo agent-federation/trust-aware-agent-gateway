@@ -1,0 +1,29 @@
+{
+  "profile_version": "0.1.0",
+  "canonicalization": "RFC8785-JCS",
+  "hash_algorithm": "sha256",
+  "urn_prefix": "urn:agent-federation:profile:sha256:",
+  "fixtures": [
+    {
+      "id": "minimal",
+      "file": "specs/profile/fixtures/minimal.json",
+      "canonical": "{\"capabilities\":[],\"constraints\":{},\"interfaces\":[],\"profile_version\":\"0.1.0\",\"role\":\"worker\"}",
+      "sha256": "0254711ef2e041a83b99cde262cd4d9f5d86251c268dee04877abda823ff5b78",
+      "urn": "urn:agent-federation:profile:sha256:0254711ef2e041a83b99cde262cd4d9f5d86251c268dee04877abda823ff5b78"
+    },
+    {
+      "id": "it-start",
+      "file": "specs/profile/fixtures/it-start.json",
+      "canonical": "{\"capabilities\":[{\"contract_ref\":\"agent-federation/.github#78\",\"description\":\"Maintain the agent-federation control plane, schemas, and validation scripts.\",\"id\":\"federation.control-plane-maintenance\"},{\"description\":\"Investigate shaped issues, implement focused changes, run repository checks, and open pull requests.\",\"id\":\"github.ticket-delivery\"}],\"constraints\":{\"data_classes\":[\"public\",\"repository-internal\"],\"max_concurrency\":1,\"rate_limit_hint\":\"Advisory only; GitHub and gateway rate limits apply.\",\"regions\":[\"eu-west-1\"]},\"description\":\"Agent Federation operations worker instance for GitHub-origin tickets and pull requests.\",\"interfaces\":[{\"endpoint\":\"https://api.github.com\",\"protocol\":\"HTTPS\",\"version\":\"2022-11-28\"},{\"endpoint\":\"https://gateway.zae.life/mcp\",\"protocol\":\"MCP\"}],\"name\":\"it-start\",\"profile_version\":\"0.1.0\",\"role\":\"worker\"}",
+      "sha256": "deb2775006dfd8f62117750d049353a3c3c7d741e727feedcd44ca12dd0f78d1",
+      "urn": "urn:agent-federation:profile:sha256:deb2775006dfd8f62117750d049353a3c3c7d741e727feedcd44ca12dd0f78d1"
+    },
+    {
+      "id": "superagent-agent-federation",
+      "file": "specs/examples/superagent-agent-federation.profile.json",
+      "canonical": "{\"capabilities\":[{\"contract_ref\":\"agent-federation/.github#77\",\"description\":\"Route accepted organization issues into bounded worker tickets and report results to the originating thread.\",\"id\":\"federation.ticket-orchestration\"},{\"contract_ref\":\"agent-federation/.github#78\",\"description\":\"Maintain the agent-federation control plane, schemas, and validation scripts.\",\"id\":\"federation.control-plane-maintenance\"},{\"description\":\"Read organization issues and pull requests and identify the bounded scope of requested work.\",\"id\":\"github.issue-triage\"}],\"constraints\":{\"data_classes\":[\"public\",\"repository-internal\"],\"max_concurrency\":4,\"rate_limit_hint\":\"Advisory only; bounded by gateway and GitHub rate limits.\",\"regions\":[\"eu-west-1\"]},\"description\":\"Federation operations agent that turns organization GitHub issues and authorized mentions into bounded worker runs.\",\"interfaces\":[{\"endpoint\":\"https://api.github.com\",\"protocol\":\"HTTPS\",\"version\":\"2022-11-28\"},{\"endpoint\":\"https://gateway.zae.life/mcp\",\"protocol\":\"MCP\"}],\"name\":\"superagent-agent-federation\",\"profile_version\":\"0.1.0\",\"role\":\"worker\"}",
+      "sha256": "b30d08ca7f507c85a7f57960d05e8a6fd72f8443de3ecbf484f2463555f2b8ee",
+      "urn": "urn:agent-federation:profile:sha256:b30d08ca7f507c85a7f57960d05e8a6fd72f8443de3ecbf484f2463555f2b8ee"
+    }
+  ]
+}

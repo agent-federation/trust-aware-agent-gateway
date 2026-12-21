@@ -14,8 +14,11 @@
 //   scheme) is part of the signed statement;
 // - a proof-of-possession signature by an ed25519 key from the descriptor's
 //   `public_credentials` with an AUTHENTICATION/SIGNING usage and valid time;
-// - the opaque profile at the participant home_domain's fixed path, fetched
-//   with the SSRF-safe fetcher and byte-hash-compared to `profileHashRef`.
+// - the Participant Profile v0 at the participant home_domain's fixed path,
+//   fetched with the SSRF-safe fetcher, strictly parsed/schema-validated and
+//   hashed over its RFC 8785 JCS canonical form against `profileHashRef`;
+// - the operator bearer-token gate (`registration_disabled` when no token is
+//   configured); Slice 1 acceptances are self-asserted, not identity-resolved.
 //
 // Failure is machine-readable: a closed set of reason codes, no exception
 // text. Nonces are single-use, 120s TTL, atomically consumed, and consumed
@@ -30,28 +33,30 @@ import {
   type KeyObject,
   randomBytes,
   randomUUID,
+  timingSafeEqual,
 } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { UiaModule } from "./adapters/uiaAdapter.js";
 import { canonicalizeToBytes, canonicalizeToString } from "./canonical.js";
-import {
-  fetchParticipantProfile,
-  isProfileHashRef,
-  type ProfileFetchResult,
-  profileHashMatches,
-} from "./federationFetch.js";
+import { fetchParticipantProfile, type ProfileFetchResult } from "./federationFetch.js";
+import { canonicalProfileFromBytes, isProfileHashRef } from "./participantProfile.js";
 import { GATEWAY_DOMAIN } from "./registry.js";
 
 export const NONCE_TTL_MS = 120_000;
 export const NONCE_BYTES = 32;
 export const MAX_OUTSTANDING_CHALLENGES = 4096;
 export const MAX_IDEMPOTENCY_ENTRIES = 4096;
+export const MAX_ACCEPTANCE_RECORDS = 10_000;
+export const DISCOVERY_ACCEPTANCE_LIMIT = 50;
+export const ADMISSION_IDENTITY_BASIS = "self_asserted" as const;
+export const ADMISSION_OPERATOR_TOKEN_ENV = "GATEWAY_ADMISSION_OPERATOR_TOKEN";
 export const ADMISSION_CONTEXT_SCOPE = "probation";
 export const ADMISSION_POLICY_RULE_REF = "federation:admission:probation:v0.1";
 export const ADMISSION_DECIDED_BY_PRINCIPAL = "gateway:admission-verifier";
 export const ADMISSION_RECORDS_FILENAME = "acceptances.jsonl";
 export const ADMISSION_EVENTS_FILENAME = "lifecycle-events.jsonl";
+export const ADMISSION_TRANSACTIONS_FILENAME = "transactions.jsonl";
 export const DEFAULT_ADMISSION_STORE_DIR = path.resolve(import.meta.dir, "..", "data", "admission");
 export const REGISTRATION_SIGNATURE_TYPE = "agent-federation:registration:v1";
 
@@ -60,6 +65,9 @@ export const ADMISSION_REFUSAL_REASONS = [
   "nonce_unknown",
   "nonce_expired",
   "nonce_replayed",
+  "challenge_capacity_exhausted",
+  "registration_disabled",
+  "registration_unauthorized",
   "idempotency_conflict",
   "participant_record_invalid",
   "identity_descriptor_invalid",
@@ -68,6 +76,11 @@ export const ADMISSION_REFUSAL_REASONS = [
   "profile_ref_invalid",
   "profile_ref_not_declared",
   "no_verification_key",
+  "profile_content_type_invalid",
+  "profile_invalid_encoding",
+  "profile_invalid_json",
+  "profile_too_deep",
+  "profile_schema_invalid",
   "signature_invalid",
   "profile_url_not_home_domain",
   "profile_scheme_not_https",
@@ -78,6 +91,7 @@ export const ADMISSION_REFUSAL_REASONS = [
   "profile_timeout",
   "profile_fetch_failed",
   "profile_hash_mismatch",
+  "admission_store_full",
   "acceptance_not_found",
   "acceptance_already_terminated",
   "lifecycle_transition_rejected",
@@ -91,6 +105,10 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   nonce_unknown: "The challenge nonce is not known to this gateway.",
   nonce_expired: "The challenge nonce has expired; request a fresh challenge.",
   nonce_replayed: "The challenge nonce was already used.",
+  challenge_capacity_exhausted:
+    "The gateway has reached its outstanding challenge capacity; retry after a challenge completes or expires.",
+  registration_disabled: "Registration is disabled because no operator token is configured on this gateway.",
+  registration_unauthorized: "A valid operator bearer token is required for registration.",
   idempotency_conflict: "The idempotencyKey was already used with a different request.",
   participant_record_invalid: "The participant_record does not match UIA ParticipantRecord §3.1.",
   identity_descriptor_invalid:
@@ -103,6 +121,11 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   no_verification_key:
     "No usable ed25519 key in the descriptor's public_credentials can verify the registration.",
   signature_invalid: "The registration proof-of-possession signature is invalid.",
+  profile_content_type_invalid: "The profile response is not application/json.",
+  profile_invalid_encoding: "The profile document is not valid UTF-8 or starts with a BOM.",
+  profile_invalid_json: "The profile document is not strict, duplicate-free JSON.",
+  profile_too_deep: "The profile document exceeds the maximum nesting depth.",
+  profile_schema_invalid: "The profile document is not a valid Participant Profile v0 declaration.",
   profile_url_not_home_domain: "The profile URL is not the fixed URL on the participant's home_domain.",
   profile_scheme_not_https: "The profile URL is not HTTPS.",
   profile_redirect: "The profile endpoint attempted a redirect; redirects are refused.",
@@ -111,7 +134,8 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   profile_body_too_large: "The profile response exceeds the bounded body size.",
   profile_timeout: "The profile fetch exceeded the bounded time budget.",
   profile_fetch_failed: "The profile could not be fetched.",
-  profile_hash_mismatch: "The fetched profile bytes do not hash to profileHashRef.",
+  profile_hash_mismatch: "The fetched profile canonical form does not hash to profileHashRef.",
+  admission_store_full: "The local acceptance store has reached its configured record bound.",
   acceptance_not_found: "The acceptance_id is not present in the local acceptance store.",
   acceptance_already_terminated: "The acceptance is already in a terminal lifecycle state.",
   lifecycle_transition_rejected: "The lifecycle transition was rejected by UIA policy.",
@@ -124,7 +148,10 @@ export function admissionRefusalMessage(reason: AdmissionRefusalReason): string 
 
 export function admissionRefusalHttpStatus(reason: AdmissionRefusalReason): number {
   if (reason === "internal_error") return 500;
+  if (reason === "challenge_capacity_exhausted" || reason === "admission_store_full") return 503;
   if (reason === "acceptance_not_found") return 404;
+  if (reason === "registration_unauthorized") return 401;
+  if (reason === "registration_disabled") return 503;
   if (
     reason === "nonce_unknown" ||
     reason === "nonce_expired" ||
@@ -176,6 +203,17 @@ export interface AdmissionLifecycleEvent {
 
 export interface AcceptanceView extends AdmissionAcceptanceRecord {
   readonly lifecycle_state: AdmissionLifecycleState;
+  /**
+   * Identity is not independently resolved in Slice 1: the descriptor and key
+   * are presented by the requester behind the operator registration gate.
+   */
+  readonly identity_basis: typeof ADMISSION_IDENTITY_BASIS;
+}
+
+export interface AcceptancePage {
+  readonly total: number;
+  readonly limit: number;
+  readonly acceptances: readonly AcceptanceView[];
 }
 
 export interface AdmissionChallenge {
@@ -183,11 +221,33 @@ export interface AdmissionChallenge {
   readonly expiresAt: number;
 }
 
+export type ChallengeOutcome = ({ readonly ok: true } & AdmissionChallenge) | AdmissionRefusal;
+
+export interface AdmissionChange {
+  readonly record?: AdmissionAcceptanceRecord;
+  readonly events?: readonly AdmissionLifecycleEvent[];
+}
+
 export interface AdmissionStore {
-  readonly appendRecord: (record: AdmissionAcceptanceRecord) => void;
-  readonly appendEvent: (event: AdmissionLifecycleEvent) => void;
+  /**
+   * Durably commits one logical change: an acceptance record and/or lifecycle
+   * events. Implementations must make the change all-or-nothing from the
+   * caller's perspective, or recover it atomically before later reads.
+   */
+  readonly commit: (change: AdmissionChange) => void;
   readonly listRecords: () => readonly AdmissionAcceptanceRecord[];
   readonly listEvents: () => readonly AdmissionLifecycleEvent[];
+}
+
+export type FileAdmissionAppendBoundary = "transaction" | "event" | "record";
+
+export interface FileAdmissionStoreOptions {
+  /**
+   * TEST SEAM: invoked immediately before each durable append with the
+   * boundary being written, so a test can inject a fault at an exact boundary
+   * and verify recovery. Production omits it.
+   */
+  readonly onBeforeAppend?: (boundary: FileAdmissionAppendBoundary) => void;
 }
 
 function copyRecord(record: AdmissionAcceptanceRecord): AdmissionAcceptanceRecord {
@@ -215,58 +275,213 @@ function copyEvent(event: AdmissionLifecycleEvent): AdmissionLifecycleEvent {
   });
 }
 
-function parseJsonLines(filePath: string): readonly Record<string, unknown>[] {
-  if (!existsSync(filePath)) return [];
-  const lines = readFileSync(filePath, "utf8")
-    .split("\n")
-    .filter((line) => line.trim().length > 0);
+function parseJsonLinesForRecovery(filePath: string): {
+  readonly values: readonly Record<string, unknown>[];
+  readonly needsRewrite: boolean;
+} {
+  if (!existsSync(filePath)) return { values: [], needsRewrite: false };
+  const rawLines = readFileSync(filePath, "utf8").split("\n");
   const values: Record<string, unknown>[] = [];
-  for (const line of lines) {
-    let parsed: unknown;
+  let needsRewrite = false;
+  for (let index = 0; index < rawLines.length; index += 1) {
+    const line = rawLines[index] ?? "";
+    if (line.trim().length === 0) continue;
     try {
-      parsed = JSON.parse(line);
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("non-object");
+      }
+      values.push(parsed as Record<string, unknown>);
     } catch {
-      throw new Error("admission store contains a malformed record");
+      const hasFollowingContent = rawLines.slice(index + 1).some((candidate) => candidate.trim().length > 0);
+      if (hasFollowingContent) throw new Error("admission store contains a malformed record");
+      needsRewrite = true;
+      break;
     }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error("admission store contains a non-object record");
-    }
-    values.push(parsed as Record<string, unknown>);
   }
-  return values;
+  return { values, needsRewrite };
 }
 
-/** Append-only JSONL acceptance store: one file for §9.1 records, one for §9.3 events. */
+function recordFromRaw(raw: unknown): AdmissionAcceptanceRecord {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("admission store contains a malformed record");
+  }
+  const value = raw as Record<string, unknown>;
+  if (
+    typeof value.acceptance_id !== "string" ||
+    typeof value.subject_version_id !== "string" ||
+    !Array.isArray(value.grounding_assessments)
+  ) {
+    throw new Error("admission store contains a malformed record");
+  }
+  return copyRecord(value as unknown as AdmissionAcceptanceRecord);
+}
+
+function eventFromRaw(raw: unknown): AdmissionLifecycleEvent {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("admission store contains a malformed event");
+  }
+  const value = raw as Record<string, unknown>;
+  if (typeof value.event_id !== "string" || typeof value.acceptance_id !== "string") {
+    throw new Error("admission store contains a malformed event");
+  }
+  return copyEvent(value as unknown as AdmissionLifecycleEvent);
+}
+
+/**
+ * Append-only JSONL acceptance store: exact §9.1 records in `acceptances.jsonl`,
+ * exact §9.3 events in `lifecycle-events.jsonl`, and a durable commit-intent
+ * log in `transactions.jsonl`.
+ *
+ * Every logical change first appends one transaction intent line, then applies
+ * its event/record lines. On load (or after any failed commit) any incomplete
+ * intent is replayed idempotently: crash between the event append and the
+ * replacement record append completes the replacement instead of leaving the
+ * prior acceptance revoked without a successor.
+ */
 export class FileAdmissionStore implements AdmissionStore {
   readonly directory: string;
   readonly recordsPath: string;
   readonly eventsPath: string;
+  readonly transactionsPath: string;
+  private readonly onBeforeAppend: ((boundary: FileAdmissionAppendBoundary) => void) | undefined;
+  private recovered = false;
+  private recordsCache: AdmissionAcceptanceRecord[] | null = null;
+  private eventsCache: AdmissionLifecycleEvent[] | null = null;
 
-  constructor(directory: string) {
+  constructor(directory: string, options: FileAdmissionStoreOptions = {}) {
     this.directory = directory;
     this.recordsPath = path.join(directory, ADMISSION_RECORDS_FILENAME);
     this.eventsPath = path.join(directory, ADMISSION_EVENTS_FILENAME);
+    this.transactionsPath = path.join(directory, ADMISSION_TRANSACTIONS_FILENAME);
+    this.onBeforeAppend = options.onBeforeAppend;
   }
 
-  private append(filePath: string, value: unknown): void {
+  private appendRaw(filePath: string, value: unknown): void {
     mkdirSync(this.directory, { recursive: true });
     appendFileSync(filePath, `${JSON.stringify(value)}\n`);
   }
 
-  appendRecord(record: AdmissionAcceptanceRecord): void {
-    this.append(this.recordsPath, copyRecord(record));
+  private appendGuarded(filePath: string, value: unknown, boundary: FileAdmissionAppendBoundary): void {
+    this.onBeforeAppend?.(boundary);
+    this.appendRaw(filePath, value);
   }
 
-  appendEvent(event: AdmissionLifecycleEvent): void {
-    this.append(this.eventsPath, copyEvent(event));
+  private rewriteLines(filePath: string, values: readonly Record<string, unknown>[]): void {
+    mkdirSync(this.directory, { recursive: true });
+    const temporary = `${filePath}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, values.map((value) => `${JSON.stringify(value)}\n`).join(""));
+    renameSync(temporary, filePath);
+  }
+
+  /**
+   * Replays the commit log into the record/event files. Idempotent by
+   * record/event id; a conflicting duplicate fails closed. Torn trailing lines
+   * are truncated/rewritten before replay so a partial append cannot wedge the
+   * store.
+   */
+  private recover(): void {
+    const transactions = parseJsonLinesForRecovery(this.transactionsPath);
+    const records = parseJsonLinesForRecovery(this.recordsPath);
+    const events = parseJsonLinesForRecovery(this.eventsPath);
+    if (transactions.needsRewrite) {
+      this.rewriteLines(this.transactionsPath, transactions.values);
+    }
+    if (records.needsRewrite) this.rewriteLines(this.recordsPath, records.values);
+    if (events.needsRewrite) this.rewriteLines(this.eventsPath, events.values);
+
+    const recordIds = new Map<string, string>();
+    const recordList: AdmissionAcceptanceRecord[] = [];
+    for (const raw of records.values) {
+      const record = recordFromRaw(raw);
+      recordIds.set(record.acceptance_id, JSON.stringify(record));
+      recordList.push(record);
+    }
+    const eventIds = new Map<string, string>();
+    const eventList: AdmissionLifecycleEvent[] = [];
+    for (const raw of events.values) {
+      const event = eventFromRaw(raw);
+      eventIds.set(event.event_id, JSON.stringify(event));
+      eventList.push(event);
+    }
+
+    for (const line of transactions.values) {
+      const rawEvents = line.events;
+      if (rawEvents !== undefined && !Array.isArray(rawEvents)) {
+        throw new Error("admission store commit log contains malformed events");
+      }
+      for (const rawEvent of rawEvents ?? []) {
+        const event = eventFromRaw(rawEvent);
+        const serialized = JSON.stringify(event);
+        const existing = eventIds.get(event.event_id);
+        if (existing === undefined) {
+          this.appendRaw(this.eventsPath, event);
+          eventIds.set(event.event_id, serialized);
+          eventList.push(event);
+        } else if (existing !== serialized) {
+          throw new Error("admission store contains a conflicting lifecycle event");
+        }
+      }
+      if (line.record !== undefined && line.record !== null) {
+        const record = recordFromRaw(line.record);
+        const serialized = JSON.stringify(record);
+        const existing = recordIds.get(record.acceptance_id);
+        if (existing === undefined) {
+          this.appendRaw(this.recordsPath, record);
+          recordIds.set(record.acceptance_id, serialized);
+          recordList.push(record);
+        } else if (existing !== serialized) {
+          throw new Error("admission store contains a conflicting acceptance record");
+        }
+      }
+    }
+    this.recordsCache = recordList;
+    this.eventsCache = eventList;
+  }
+
+  private ensureRecovered(): void {
+    if (this.recovered) return;
+    this.recover();
+    this.recovered = true;
+  }
+
+  commit(change: AdmissionChange): void {
+    this.ensureRecovered();
+    const events = (change.events ?? []).map(copyEvent);
+    const record = change.record === undefined ? undefined : copyRecord(change.record);
+    if (events.length === 0 && record === undefined) return;
+    const transaction: Record<string, unknown> = {
+      transaction_id: `transaction:${randomUUID()}`,
+      events: [...events],
+    };
+    if (record !== undefined) transaction.record = record;
+    try {
+      this.appendGuarded(this.transactionsPath, transaction, "transaction");
+      for (const event of events) {
+        this.appendGuarded(this.eventsPath, event, "event");
+      }
+      if (record !== undefined) {
+        this.appendGuarded(this.recordsPath, record, "record");
+      }
+      for (const event of events) this.eventsCache?.push(event);
+      if (record !== undefined) this.recordsCache?.push(record);
+    } catch (error) {
+      // The intent log may already be durable. The next operation replays it.
+      this.recovered = false;
+      this.recordsCache = null;
+      this.eventsCache = null;
+      throw error;
+    }
   }
 
   listRecords(): readonly AdmissionAcceptanceRecord[] {
-    return parseJsonLines(this.recordsPath).map((value) => value as unknown as AdmissionAcceptanceRecord);
+    this.ensureRecovered();
+    return [...(this.recordsCache ?? [])];
   }
 
   listEvents(): readonly AdmissionLifecycleEvent[] {
-    return parseJsonLines(this.eventsPath).map((value) => value as unknown as AdmissionLifecycleEvent);
+    this.ensureRecovered();
+    return [...(this.eventsCache ?? [])];
   }
 }
 
@@ -275,12 +490,11 @@ export class MemoryAdmissionStore implements AdmissionStore {
   private readonly records: AdmissionAcceptanceRecord[] = [];
   private readonly events: AdmissionLifecycleEvent[] = [];
 
-  appendRecord(record: AdmissionAcceptanceRecord): void {
-    this.records.push(copyRecord(record));
-  }
-
-  appendEvent(event: AdmissionLifecycleEvent): void {
-    this.events.push(copyEvent(event));
+  commit(change: AdmissionChange): void {
+    const events = (change.events ?? []).map(copyEvent);
+    const record = change.record === undefined ? undefined : copyRecord(change.record);
+    for (const event of events) this.events.push(event);
+    if (record !== undefined) this.records.push(record);
   }
 
   listRecords(): readonly AdmissionAcceptanceRecord[] {
@@ -307,13 +521,42 @@ export function isTerminalLifecycleState(state: AdmissionLifecycleState): boolea
   return state === "REVOKED" || state === "EXPIRED";
 }
 
-/** Read-only operator/discovery view: the exact record plus its derived state. */
-export function acceptanceViews(store: AdmissionStore): readonly AcceptanceView[] {
-  const events = store.listEvents();
-  return store.listRecords().map((record) => ({
+function acceptanceView(
+  record: AdmissionAcceptanceRecord,
+  events: readonly AdmissionLifecycleEvent[],
+): AcceptanceView {
+  return {
     ...copyRecord(record),
     lifecycle_state: lifecycleStateOf(record.acceptance_id, events),
-  }));
+    identity_basis: ADMISSION_IDENTITY_BASIS,
+  };
+}
+
+/** Read-only operator/discovery view: the exact record plus derived state and identity basis. */
+export function acceptanceViews(store: AdmissionStore): readonly AcceptanceView[] {
+  const events = store.listEvents();
+  return store.listRecords().map((record) => acceptanceView(record, events));
+}
+
+/**
+ * Bounded discovery projection: newest `limit` records (newest first) plus the
+ * total stored count. Callers use the total to report truncation honestly.
+ */
+export function acceptancePage(
+  store: AdmissionStore,
+  limit: number = DISCOVERY_ACCEPTANCE_LIMIT,
+): AcceptancePage {
+  const boundedLimit = Number.isFinite(limit)
+    ? Math.max(0, Math.min(Math.floor(limit), DISCOVERY_ACCEPTANCE_LIMIT))
+    : DISCOVERY_ACCEPTANCE_LIMIT;
+  const events = store.listEvents();
+  const records = store.listRecords();
+  const selected = boundedLimit === 0 ? [] : records.slice(Math.max(0, records.length - boundedLimit));
+  return {
+    total: records.length,
+    limit: boundedLimit,
+    acceptances: [...selected].reverse().map((record) => acceptanceView(record, events)),
+  };
 }
 
 export interface RegistrationRequest {
@@ -643,6 +886,15 @@ export interface AdmissionRegistryOptions {
   readonly fetchProfile?: AdmissionProfileFetcher;
   readonly acceptingDomain?: string;
   readonly onInternalError?: (error: unknown) => void;
+  /** Maximum challenge entries retained in memory (default MAX_OUTSTANDING_CHALLENGES). */
+  readonly maxOutstandingChallenges?: number;
+  /**
+   * Operator bearer token for the Slice 1 registration valve. When omitted or
+   * empty, POST /federation/register is disabled (`registration_disabled`).
+   */
+  readonly operatorToken?: string;
+  /** Maximum stored acceptance records before new registrations are refused. */
+  readonly maxAcceptanceRecords?: number;
 }
 
 interface NonceState {
@@ -671,8 +923,12 @@ export class AdmissionRegistry {
   private readonly fetchProfile: AdmissionProfileFetcher;
   private readonly acceptingDomain: string;
   private readonly onInternalError: ((error: unknown) => void) | undefined;
+  private readonly maxOutstandingChallenges: number;
+  private readonly maxAcceptanceRecords: number;
+  private readonly operatorToken: string | undefined;
   private readonly nonces = new Map<string, NonceState>();
   private readonly idempotency = new Map<string, IdempotencyEntry>();
+  private commitTail: Promise<void> = Promise.resolve();
 
   constructor(options: AdmissionRegistryOptions) {
     this.store = options.store;
@@ -682,6 +938,49 @@ export class AdmissionRegistry {
     this.fetchProfile = options.fetchProfile ?? ((homeDomain: string) => fetchParticipantProfile(homeDomain));
     this.acceptingDomain = options.acceptingDomain ?? GATEWAY_DOMAIN;
     this.onInternalError = options.onInternalError;
+    const requestedMax = options.maxOutstandingChallenges ?? MAX_OUTSTANDING_CHALLENGES;
+    this.maxOutstandingChallenges = Number.isFinite(requestedMax)
+      ? Math.max(1, Math.floor(requestedMax))
+      : MAX_OUTSTANDING_CHALLENGES;
+    const requestedRecordMax = options.maxAcceptanceRecords ?? MAX_ACCEPTANCE_RECORDS;
+    this.maxAcceptanceRecords = Number.isFinite(requestedRecordMax)
+      ? Math.max(1, Math.floor(requestedRecordMax))
+      : MAX_ACCEPTANCE_RECORDS;
+    this.operatorToken =
+      options.operatorToken !== undefined && options.operatorToken.trim().length > 0
+        ? options.operatorToken
+        : undefined;
+  }
+
+  /** Gate for the public registration surface; returns null when authorized. */
+  registrationGate(authorizationHeader: string | null | undefined): AdmissionRefusal | null {
+    if (this.operatorToken === undefined) return refusal(["registration_disabled"]);
+    if (typeof authorizationHeader !== "string") return refusal(["registration_unauthorized"]);
+    const match = /^Bearer ([^\s]+)$/i.exec(authorizationHeader.trim());
+    if (match === null) return refusal(["registration_unauthorized"]);
+    const provided = match[1] ?? "";
+    const expectedDigest = createHash("sha256").update(this.operatorToken, "utf8").digest();
+    const providedDigest = createHash("sha256").update(provided, "utf8").digest();
+    if (!timingSafeEqual(expectedDigest, providedDigest)) {
+      return refusal(["registration_unauthorized"]);
+    }
+    return null;
+  }
+
+  private asCommitLock<T>(operation: () => T | Promise<T>): Promise<T> {
+    const previous = this.commitTail;
+    let release!: () => void;
+    this.commitTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return (async () => {
+      await previous;
+      try {
+        return await operation();
+      } finally {
+        release();
+      }
+    })();
   }
 
   private async uiaModule(): Promise<UiaModule> {
@@ -704,14 +1003,29 @@ export class AdmissionRegistry {
     }
   }
 
-  issueChallenge(): AdmissionChallenge {
+  issueChallenge(): ChallengeOutcome {
     const now = this.now();
+    // Expired entries of every state are reclaimed first.
     this.pruneNonces(now);
-    if (this.nonces.size >= MAX_OUTSTANDING_CHALLENGES) {
+    // Reclaim completed (consumed) entries when the map is full; a replay of a
+    // dropped consumed nonce is still refused (as unknown), so this is safe.
+    if (this.nonces.size >= this.maxOutstandingChallenges) {
       for (const [nonce, state] of this.nonces) {
-        if (this.nonces.size < MAX_OUTSTANDING_CHALLENGES) break;
+        if (this.nonces.size < this.maxOutstandingChallenges) break;
+        if (state.status === "consumed") this.nonces.delete(nonce);
+      }
+    }
+    // Unused issued challenges may be invalidated to stay within the bound.
+    if (this.nonces.size >= this.maxOutstandingChallenges) {
+      for (const [nonce, state] of this.nonces) {
+        if (this.nonces.size < this.maxOutstandingChallenges) break;
         if (state.status === "issued") this.nonces.delete(nonce);
       }
+    }
+    // All remaining capacity is genuinely in-flight: fail closed rather than
+    // exceeding the configured bound.
+    if (this.nonces.size >= this.maxOutstandingChallenges) {
+      return refusal(["challenge_capacity_exhausted"]);
     }
     let nonce = randomBytes(NONCE_BYTES).toString("base64url");
     while (this.nonces.has(nonce)) {
@@ -719,7 +1033,13 @@ export class AdmissionRegistry {
     }
     const expiresAt = now + NONCE_TTL_MS;
     this.nonces.set(nonce, { expiresAt, status: "issued" });
-    return { nonce, expiresAt };
+    return { ok: true, nonce, expiresAt };
+  }
+
+  /** Current retained challenge entries (expired entries pruned first). */
+  outstandingChallengeCount(): number {
+    this.pruneNonces(this.now());
+    return this.nonces.size;
   }
 
   listAcceptances(): readonly AcceptanceView[] {
@@ -842,7 +1162,9 @@ export class AdmissionRegistry {
       }
       const fetched = await this.fetchProfile(participant.home_domain);
       if (!fetched.ok) return finishRefusal(fetched.reason);
-      if (!profileHashMatches(fetched.bytes, request.profileHashRef)) {
+      const canonicalProfile = canonicalProfileFromBytes(fetched.bytes);
+      if (!canonicalProfile.ok) return finishRefusal(canonicalProfile.reason);
+      if (canonicalProfile.urn !== request.profileHashRef) {
         return finishRefusal("profile_hash_mismatch");
       }
 
@@ -865,27 +1187,10 @@ export class AdmissionRegistry {
       }
       const record = copyRecord(validatedRecord.value as unknown as AdmissionAcceptanceRecord);
 
-      const existingRecords = this.store.listRecords();
-      const existingEvents = this.store.listEvents();
-      const supersedeEvents: AdmissionLifecycleEvent[] = [];
-      for (const previous of existingRecords) {
-        if (previous.subject_version_id !== request.identity_version_id) continue;
-        const previousState = lifecycleStateOf(previous.acceptance_id, existingEvents);
-        if (isTerminalLifecycleState(previousState)) continue;
-        const event: AdmissionLifecycleEvent = {
-          event_id: `event:acceptance:admission:${previous.acceptance_id}:superseded-by:${acceptanceId}`,
-          acceptance_id: previous.acceptance_id,
-          new_state: "REVOKED",
-          transition_reason: `superseded_by:${acceptanceId}`,
-          evidence_refs: [`acceptance:${acceptanceId}`],
-          effective_at: decidedAt,
-        };
-        const transition = this.applyLifecycleTransition(uia, previous, previousState, event);
-        if (!transition.ok) return finishRefusal(transition.reason);
-        supersedeEvents.push(transition.event);
-      }
-      for (const event of supersedeEvents) this.store.appendEvent(event);
-      this.store.appendRecord(record);
+      const committed = await this.asCommitLock(() =>
+        this.commitRegistration(uia, request, record, decidedAt),
+      );
+      if (!committed.ok) return finishRefusal(committed.reason);
 
       completed = true;
       nonceState.status = "consumed";
@@ -899,7 +1204,42 @@ export class AdmissionRegistry {
     }
   }
 
-  async register(raw: unknown): Promise<RegistrationOutcome> {
+  private commitRegistration(
+    uia: UiaModule,
+    request: RegistrationRequest,
+    record: AdmissionAcceptanceRecord,
+    decidedAt: number,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: AdmissionRefusalReason } {
+    const acceptanceId = record.acceptance_id;
+    const existingRecords = this.store.listRecords();
+    if (existingRecords.length >= this.maxAcceptanceRecords) {
+      return { ok: false, reason: "admission_store_full" };
+    }
+    const existingEvents = this.store.listEvents();
+    const supersedeEvents: AdmissionLifecycleEvent[] = [];
+    for (const previous of existingRecords) {
+      if (previous.subject_version_id !== request.identity_version_id) continue;
+      const previousState = lifecycleStateOf(previous.acceptance_id, existingEvents);
+      if (isTerminalLifecycleState(previousState)) continue;
+      const event: AdmissionLifecycleEvent = {
+        event_id: `event:acceptance:admission:${previous.acceptance_id}:superseded-by:${acceptanceId}`,
+        acceptance_id: previous.acceptance_id,
+        new_state: "REVOKED",
+        transition_reason: `superseded_by:${acceptanceId}`,
+        evidence_refs: [`acceptance:${acceptanceId}`],
+        effective_at: decidedAt,
+      };
+      const transition = this.applyLifecycleTransition(uia, previous, previousState, event);
+      if (!transition.ok) return { ok: false, reason: transition.reason };
+      supersedeEvents.push(transition.event);
+    }
+    this.store.commit({ events: supersedeEvents, record });
+    return { ok: true };
+  }
+
+  async register(raw: unknown, authorizationHeader?: string | null): Promise<RegistrationOutcome> {
+    const gate = this.registrationGate(authorizationHeader);
+    if (gate !== null) return gate;
     const parsed = parseRegistrationRequest(raw);
     if (!parsed.ok) return refusal(["invalid_request"], parsed.problems);
     const request = parsed.request;
@@ -949,39 +1289,43 @@ export class AdmissionRegistry {
     return outcome;
   }
 
+  private commitRevocation(uia: UiaModule, request: RevokeRequest): RevokeOutcome {
+    const records = this.store.listRecords();
+    const record = records.find((candidate) => candidate.acceptance_id === request.acceptance_id);
+    if (record === undefined) return refusal(["acceptance_not_found"]);
+    const events = this.store.listEvents();
+    const previousState = lifecycleStateOf(record.acceptance_id, events);
+    if (isTerminalLifecycleState(previousState)) {
+      return refusal(["acceptance_already_terminated"]);
+    }
+    const effectiveAt = this.now();
+    const event: AdmissionLifecycleEvent = {
+      event_id: `event:acceptance:admission:${record.acceptance_id}:revoked:${String(effectiveAt)}`,
+      acceptance_id: record.acceptance_id,
+      new_state: "REVOKED",
+      transition_reason: request.reason,
+      evidence_refs: [...request.evidence_refs],
+      effective_at: effectiveAt,
+    };
+    const transition = this.applyLifecycleTransition(uia, record, previousState, event);
+    if (!transition.ok) return refusal([transition.reason]);
+    this.store.commit({ events: [transition.event] });
+    return {
+      ok: true,
+      acceptance_id: record.acceptance_id,
+      previous_state: previousState,
+      lifecycle_state: "REVOKED",
+      event: transition.event,
+    };
+  }
+
   async revoke(raw: unknown): Promise<RevokeOutcome> {
     const parsed = parseRevokeRequest(raw);
     if (!parsed.ok) return refusal(["invalid_request"], parsed.problems);
     const request = parsed.request;
     try {
       const uia = await this.uiaModule();
-      const records = this.store.listRecords();
-      const record = records.find((candidate) => candidate.acceptance_id === request.acceptance_id);
-      if (record === undefined) return refusal(["acceptance_not_found"]);
-      const events = this.store.listEvents();
-      const previousState = lifecycleStateOf(record.acceptance_id, events);
-      if (isTerminalLifecycleState(previousState)) {
-        return refusal(["acceptance_already_terminated"]);
-      }
-      const effectiveAt = this.now();
-      const event: AdmissionLifecycleEvent = {
-        event_id: `event:acceptance:admission:${record.acceptance_id}:revoked:${String(effectiveAt)}`,
-        acceptance_id: record.acceptance_id,
-        new_state: "REVOKED",
-        transition_reason: request.reason,
-        evidence_refs: [...request.evidence_refs],
-        effective_at: effectiveAt,
-      };
-      const transition = this.applyLifecycleTransition(uia, record, previousState, event);
-      if (!transition.ok) return refusal([transition.reason]);
-      this.store.appendEvent(transition.event);
-      return {
-        ok: true,
-        acceptance_id: record.acceptance_id,
-        previous_state: previousState,
-        lifecycle_state: "REVOKED",
-        event: transition.event,
-      };
+      return await this.asCommitLock(() => this.commitRevocation(uia, request));
     } catch (error) {
       try {
         this.onInternalError?.(error);

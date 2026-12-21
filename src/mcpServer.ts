@@ -12,10 +12,11 @@ import {
   searchLiveCandidates,
 } from "./adapters/wellknownLive.js";
 import {
-  type AcceptanceView,
+  type AcceptancePage,
   type AdmissionStore,
-  acceptanceViews,
+  acceptancePage,
   DEFAULT_ADMISSION_STORE_DIR,
+  DISCOVERY_ACCEPTANCE_LIMIT,
   FileAdmissionStore,
 } from "./admission.js";
 import { formatConformance } from "./conformance.js";
@@ -111,18 +112,23 @@ export interface GatewayServerOptions {
    * memory or temporary store.
    */
   readonly admissionStore?: AdmissionStore;
+  /** Maximum local acceptance entries returned by discover_agents (latest N). */
+  readonly admissionDiscoveryLimit?: number;
 }
 
 /** Standing caveat attached to local acceptance state in discovery output. */
 export const LOCAL_ACCEPTANCE_LIMITATION =
-  "Local acceptances are local UIA LocalAcceptanceRecords: recognition in a context, not authority, not a grant, and not discovery ranking.";
+  "Local acceptances are self-declared records admitted through the operator registration gate: not a verified identity, not recognition of the claimed participant_id, not authority, not a grant, and not discovery ranking. Each carries identity_basis self_asserted; results are the latest N with a total count.";
 
-function localAcceptanceExposure(store: AdmissionStore): {
-  readonly local_acceptances: readonly AcceptanceView[] | null;
+function localAcceptanceExposure(
+  store: AdmissionStore,
+  limit: number,
+): {
+  readonly local_acceptances: AcceptancePage | null;
   readonly limitation: string | null;
 } {
   try {
-    return { local_acceptances: acceptanceViews(store), limitation: null };
+    return { local_acceptances: acceptancePage(store, limit), limitation: null };
   } catch {
     return {
       local_acceptances: null,
@@ -134,6 +140,7 @@ function localAcceptanceExposure(store: AdmissionStore): {
 export function createGatewayServer(options: GatewayServerOptions = {}): McpServer {
   const liveSearch = options.liveSearch ?? searchLiveCandidates;
   const admissionStore = options.admissionStore ?? new FileAdmissionStore(DEFAULT_ADMISSION_STORE_DIR);
+  const admissionDiscoveryLimit = options.admissionDiscoveryLimit ?? DISCOVERY_ACCEPTANCE_LIMIT;
   const server = new McpServer({ name: GATEWAY_NAME, version: GATEWAY_VERSION });
   server.registerTool(
     "evaluate_delegation",
@@ -202,13 +209,14 @@ export function createGatewayServer(options: GatewayServerOptions = {}): McpServ
       title: "Discover candidate agents (read-only)",
       description:
         "Search the Wellknown index for live candidate agents/tools with evidence labels " +
-        "(declared publisher metadata vs observed liveness). Also exposes local acceptance " +
-        "state read-only (local recognition, not authority). Discovery context for a human: " +
-        "ranking is not trust, and this tool never selects targets for evaluate_delegation.",
+        "(declared publisher metadata vs observed liveness). Also exposes bounded local " +
+        "acceptance state read-only: self-declared records, not a verified identity or recognition " +
+        "of the claimed participant_id. Discovery context for a human: ranking is not trust, " +
+        "and this tool never selects targets for evaluate_delegation.",
       inputSchema: DiscoverInputSchema,
     },
     async (input: DiscoverInput) => {
-      const exposure = localAcceptanceExposure(admissionStore);
+      const exposure = localAcceptanceExposure(admissionStore, admissionDiscoveryLimit);
       const limitations = [
         ...DISCOVERY_LIMITATIONS,
         LOCAL_ACCEPTANCE_LIMITATION,

@@ -25,6 +25,7 @@ import path from "node:path";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { loadUia } from "./adapters/uiaAdapter.js";
 import {
+  ADMISSION_OPERATOR_TOKEN_ENV,
   ADMISSION_REFUSAL_REASONS,
   type AdmissionProfileFetcher,
   type AdmissionRefusal,
@@ -757,10 +758,12 @@ export function createHandler(
   const trustSource = options.trustSnapshotPath ?? DEFAULT_TRUST_SNAPSHOT_PATH;
   const admissionStore =
     deps.admissionStore ?? new FileAdmissionStore(options.admissionStoreDir ?? DEFAULT_ADMISSION_STORE_DIR);
+  const operatorToken = env[ADMISSION_OPERATOR_TOKEN_ENV];
   const admission = new AdmissionRegistry({
     store: admissionStore,
     uiaProvider: () => loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot }),
     now: deps.admissionNow ?? runtimeNow,
+    ...(operatorToken === undefined ? {} : { operatorToken }),
     ...(deps.profileFetch === undefined ? {} : { fetchProfile: deps.profileFetch }),
     onInternalError: (error) => {
       safeLog(logger, {
@@ -923,12 +926,16 @@ export function createHandler(
       (ADMISSION_REFUSAL_REASONS as readonly string[]).includes(reason),
     );
     const primary = reasons[0] ?? "internal_error";
-    return toResponse(
+    const response = toResponse(
       failure(admissionRefusalHttpStatus(primary), primary, admissionRefusalMessage(primary), {
         reasons: reasons.length > 0 ? reasons : ["internal_error"],
         ...(outcome.problems === undefined ? {} : { problems: [...outcome.problems] }),
       }),
     );
+    if (primary === "registration_unauthorized") {
+      response.headers.set("www-authenticate", "Bearer");
+    }
+    return response;
   }
 
   async function handleEvaluate(request: Request, requestId: string): Promise<Response> {
@@ -1341,12 +1348,19 @@ export function createHandler(
         if (method !== "GET") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
         }
-        return toResponse(json(200, admission.issueChallenge()));
+        const issued = admission.issueChallenge();
+        if (!issued.ok) return admissionRefusalResponse(issued);
+        return toResponse(json(200, { nonce: issued.nonce, expiresAt: issued.expiresAt }));
       }
       if (route === "/federation/register") {
         if (method !== "POST") {
           return toResponse(failure(405, "method_not_allowed", "POST only."));
         }
+        // Operator gate first: disabled/unauthorized does no work at all
+        // (no body parse, no nonce consumption, no store access).
+        const authorization = request.headers.get("authorization");
+        const gate = admission.registrationGate(authorization);
+        if (gate !== null) return admissionRefusalResponse(gate);
         const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
         if (mediaType !== "application/json") {
           return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
@@ -1367,7 +1381,7 @@ export function createHandler(
         } catch {
           return toResponse(failure(400, "invalid_json", "Request body is not valid JSON."));
         }
-        const outcome = await admission.register(parsed);
+        const outcome = await admission.register(parsed, authorization);
         if (!outcome.ok) return admissionRefusalResponse(outcome);
         return toResponse(json(200, outcome.record));
       }
