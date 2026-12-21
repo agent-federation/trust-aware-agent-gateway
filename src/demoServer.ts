@@ -27,6 +27,7 @@ import { loadUia } from "./adapters/uiaAdapter.js";
 import {
   ADMISSION_OPERATOR_TOKEN_ENV,
   ADMISSION_REFUSAL_REASONS,
+  type AdmissionIdentityPublicationFetcher,
   type AdmissionProfileFetcher,
   type AdmissionRefusal,
   AdmissionRegistry,
@@ -568,6 +569,8 @@ export interface DemoServerDeps {
   readonly admissionNow?: () => number;
   /** Profile fetch injection for admission tests (never needed in production). */
   readonly profileFetch?: AdmissionProfileFetcher;
+  /** Identity publication fetch injection for admission tests. */
+  readonly identityPublicationFetch?: AdmissionIdentityPublicationFetcher;
 }
 
 export interface DemoServer {
@@ -765,6 +768,9 @@ export function createHandler(
     now: deps.admissionNow ?? runtimeNow,
     ...(operatorToken === undefined ? {} : { operatorToken }),
     ...(deps.profileFetch === undefined ? {} : { fetchProfile: deps.profileFetch }),
+    ...(deps.identityPublicationFetch === undefined
+      ? {}
+      : { fetchIdentityPublication: deps.identityPublicationFetch }),
     onInternalError: (error) => {
       safeLog(logger, {
         route: "/federation",
@@ -1356,11 +1362,7 @@ export function createHandler(
         if (method !== "POST") {
           return toResponse(failure(405, "method_not_allowed", "POST only."));
         }
-        // Operator gate first: disabled/unauthorized does no work at all
-        // (no body parse, no nonce consumption, no store access).
         const authorization = request.headers.get("authorization");
-        const gate = admission.registrationGate(authorization);
-        if (gate !== null) return admissionRefusalResponse(gate);
         const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
         if (mediaType !== "application/json") {
           return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
@@ -1379,8 +1381,15 @@ export function createHandler(
         try {
           parsed = JSON.parse(body.text);
         } catch {
+          // A body that is not JSON cannot be an inline v1 or resolved v2
+          // request; preserve the Slice 1 operator gate refusal first when the
+          // request is not authorized for the token-gated path.
+          const gate = admission.registrationGate(authorization);
+          if (gate !== null) return admissionRefusalResponse(gate);
           return toResponse(failure(400, "invalid_json", "Request body is not valid JSON."));
         }
+        // AdmissionRegistry selects the v1 inline path (operator token gate)
+        // or the v2 resolved path (no operator token) from the request shape.
         const outcome = await admission.register(parsed, authorization);
         if (!outcome.ok) return admissionRefusalResponse(outcome);
         return toResponse(json(200, outcome.record));

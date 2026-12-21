@@ -25,6 +25,9 @@ import { PROFILE_MAX_BYTES, PROFILE_MEDIA_TYPE } from "./participantProfile.js";
 export { PROFILE_MAX_BYTES, PROFILE_MEDIA_TYPE };
 export const PROFILE_PATH = "/.well-known/agent-federation/profile.json";
 export const PROFILE_TIMEOUT_MS = 5_000;
+export const IDENTITY_PUBLICATION_PATH = "/.well-known/agent-federation/identity.json";
+export const IDENTITY_PUBLICATION_MAX_BYTES = 64 * 1024;
+export const IDENTITY_PUBLICATION_TIMEOUT_MS = 5_000;
 
 export const PROFILE_FETCH_REASONS = [
   "profile_url_not_home_domain",
@@ -49,6 +52,35 @@ export type ProfileFetchResult =
       readonly bytes: Uint8Array;
     }
   | ProfileFetchFailure;
+
+/**
+ * Identity publication fetch failure reasons. The publication reuses the
+ * profile fetch envelope and its distinct safety reasons (redirect, private,
+ * metadata, size, timeout, media type); URL derivation and generic network
+ * failures use the identity-specific closed reasons from Issue #89/#90.
+ */
+export const IDENTITY_FETCH_REASONS = [
+  "identity_url_invalid",
+  "identity_fetch_failed",
+  "profile_content_type_invalid",
+  "profile_redirect",
+  "profile_private_address",
+  "profile_metadata_address",
+  "profile_body_too_large",
+  "profile_timeout",
+] as const;
+
+export type IdentityFetchReason = (typeof IDENTITY_FETCH_REASONS)[number];
+
+export type IdentityFetchFailure = { readonly ok: false; readonly reason: IdentityFetchReason };
+
+export type IdentityFetchResult =
+  | {
+      readonly ok: true;
+      readonly url: string;
+      readonly bytes: Uint8Array;
+    }
+  | IdentityFetchFailure;
 
 export interface ResolvedAddress {
   readonly address: string;
@@ -101,31 +133,78 @@ class ProfileTimeoutError extends Error {
   }
 }
 
+type DerivedFixedUrl =
+  | { readonly ok: true; readonly url: URL; readonly hostname: string }
+  | { readonly ok: false };
+
+function deriveFixedUrl(homeDomain: string, fixedPath: string): DerivedFixedUrl {
+  if (typeof homeDomain !== "string" || homeDomain.trim() !== homeDomain || homeDomain.length === 0) {
+    return { ok: false };
+  }
+  const hostname = homeDomain.toLowerCase();
+  if (!HOME_DOMAIN_PATTERN.test(hostname)) return { ok: false };
+  if (hostname.endsWith(".")) return { ok: false };
+  const labels = hostname.split(".");
+  const lastLabel = labels[labels.length - 1] ?? "";
+  if (/^[0-9]+$/.test(lastLabel) || IPV4_LITERAL_PATTERN.test(hostname)) {
+    return { ok: false };
+  }
+  let url: URL;
+  try {
+    url = new URL(`https://${hostname}${fixedPath}`);
+  } catch {
+    return { ok: false };
+  }
+  if (url.hostname !== hostname) return { ok: false };
+  return { ok: true, url, hostname };
+}
+
+function validateFixedUrl(
+  candidate: string | URL,
+  homeDomain: string,
+  fixedPath: string,
+): "scheme" | "host" | null {
+  let url: URL;
+  try {
+    url = candidate instanceof URL ? candidate : new URL(candidate);
+  } catch {
+    return "host";
+  }
+  if (url.protocol !== "https:") return "scheme";
+  const derived = deriveFixedUrl(homeDomain, fixedPath);
+  if (!derived.ok) return "host";
+  if (
+    url.username !== "" ||
+    url.password !== "" ||
+    url.hostname.toLowerCase() !== derived.hostname ||
+    url.port !== "" ||
+    url.pathname !== fixedPath ||
+    url.search !== "" ||
+    url.hash !== ""
+  ) {
+    return "host";
+  }
+  return null;
+}
+
 /** Derives the one allowed profile URL from a participant's home_domain. */
 export function deriveProfileUrl(
   homeDomain: string,
 ): { readonly ok: true; readonly url: URL; readonly hostname: string } | ProfileFetchFailure {
-  if (typeof homeDomain !== "string" || homeDomain.trim() !== homeDomain || homeDomain.length === 0) {
-    return { ok: false, reason: "profile_url_not_home_domain" };
-  }
-  const hostname = homeDomain.toLowerCase();
-  if (!HOME_DOMAIN_PATTERN.test(hostname)) {
-    return { ok: false, reason: "profile_url_not_home_domain" };
-  }
-  if (hostname.endsWith(".")) return { ok: false, reason: "profile_url_not_home_domain" };
-  const labels = hostname.split(".");
-  const lastLabel = labels[labels.length - 1] ?? "";
-  if (/^[0-9]+$/.test(lastLabel) || IPV4_LITERAL_PATTERN.test(hostname)) {
-    return { ok: false, reason: "profile_url_not_home_domain" };
-  }
-  let url: URL;
-  try {
-    url = new URL(`https://${hostname}${PROFILE_PATH}`);
-  } catch {
-    return { ok: false, reason: "profile_url_not_home_domain" };
-  }
-  if (url.hostname !== hostname) return { ok: false, reason: "profile_url_not_home_domain" };
-  return { ok: true, url, hostname };
+  const derived = deriveFixedUrl(homeDomain, PROFILE_PATH);
+  if (!derived.ok) return { ok: false, reason: "profile_url_not_home_domain" };
+  return derived;
+}
+
+/** Derives the fixed identity publication URL from a participant's home_domain. */
+export function deriveIdentityPublicationUrl(
+  homeDomain: string,
+):
+  | { readonly ok: true; readonly url: URL; readonly hostname: string }
+  | { readonly ok: false; readonly reason: "identity_url_invalid" } {
+  const derived = deriveFixedUrl(homeDomain, IDENTITY_PUBLICATION_PATH);
+  if (!derived.ok) return { ok: false, reason: "identity_url_invalid" };
+  return derived;
 }
 
 /**
@@ -134,28 +213,9 @@ export function deriveProfileUrl(
  * before any resolution or connection happens.
  */
 export function validateProfileUrl(candidate: string | URL, homeDomain: string): ProfileFetchFailure | null {
-  let url: URL;
-  try {
-    url = candidate instanceof URL ? candidate : new URL(candidate);
-  } catch {
-    return { ok: false, reason: "profile_url_not_home_domain" };
-  }
-  if (url.protocol !== "https:") {
-    return { ok: false, reason: "profile_scheme_not_https" };
-  }
-  const derived = deriveProfileUrl(homeDomain);
-  if (!derived.ok) return derived;
-  if (
-    url.username !== "" ||
-    url.password !== "" ||
-    url.hostname.toLowerCase() !== derived.hostname ||
-    url.port !== "" ||
-    url.pathname !== PROFILE_PATH ||
-    url.search !== "" ||
-    url.hash !== ""
-  ) {
-    return { ok: false, reason: "profile_url_not_home_domain" };
-  }
+  const problem = validateFixedUrl(candidate, homeDomain, PROFILE_PATH);
+  if (problem === "scheme") return { ok: false, reason: "profile_scheme_not_https" };
+  if (problem === "host") return { ok: false, reason: "profile_url_not_home_domain" };
   return null;
 }
 
@@ -462,27 +522,57 @@ export const requestPinnedProfile: PinnedRequest = (params) => {
   });
 };
 
+interface WellKnownFetchConfig {
+  readonly path: string;
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+  readonly invalidUrlReason: ProfileFetchReason | IdentityFetchReason;
+  readonly genericFailureReason: ProfileFetchReason | IdentityFetchReason;
+  readonly mediaTypeReason: ProfileFetchReason | IdentityFetchReason;
+  readonly tooLargeReason: ProfileFetchReason | IdentityFetchReason;
+  readonly timeoutReason: ProfileFetchReason | IdentityFetchReason;
+  readonly redirectReason: ProfileFetchReason | IdentityFetchReason;
+  readonly privateReason: ProfileFetchReason | IdentityFetchReason;
+  readonly metadataReason: ProfileFetchReason | IdentityFetchReason;
+}
+
+type WellKnownFetchResult =
+  | { readonly ok: true; readonly url: string; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly reason: ProfileFetchReason | IdentityFetchReason };
+
+function mapFetchFailure(
+  reason: ProfileFetchReason,
+  config: WellKnownFetchConfig,
+): IdentityFetchReason | ProfileFetchReason {
+  if (reason === "profile_fetch_failed") return config.genericFailureReason;
+  return reason;
+}
+
 /**
- * Fetches the participant profile from its derived fixed URL with the full
- * fetch-safety envelope, bounded size/time and JSON media-type check. The
- * bytes are returned for strict Participant Profile v0 parsing, schema
- * validation and canonical JCS URN comparison in src/participantProfile.ts.
+ * Shared fetch-safety envelope for participant-profile and identity-publication
+ * retrieval: HTTPS only, derived fixed URL, resolve-then-pin, every resolved
+ * address classified, no redirects, application/json, bounded size and time.
  */
-export async function fetchParticipantProfile(
+async function fetchWellKnown(
   homeDomain: string,
-  options: ProfileFetchOptions = {},
-): Promise<ProfileFetchResult> {
-  const derived = deriveProfileUrl(homeDomain);
-  if (!derived.ok) return derived;
-  const invalidUrl = validateProfileUrl(derived.url, homeDomain);
-  if (invalidUrl !== null) return invalidUrl;
+  options: ProfileFetchOptions,
+  config: WellKnownFetchConfig,
+): Promise<WellKnownFetchResult> {
+  const derived = deriveFixedUrl(homeDomain, config.path);
+  if (!derived.ok) return { ok: false, reason: config.invalidUrlReason };
+  if (validateFixedUrl(derived.url, homeDomain, config.path) !== null) {
+    return { ok: false, reason: config.invalidUrlReason };
+  }
 
   const blockedHost = blockedHostnameReason(derived.hostname);
-  if (blockedHost !== null) return { ok: false, reason: blockedHost };
+  if (blockedHost !== null) {
+    const mapped = blockedHost === "profile_metadata_address" ? config.metadataReason : config.privateReason;
+    return { ok: false, reason: mapped };
+  }
 
   const clock = options.now ?? Date.now;
-  const timeoutMs = options.timeoutMs ?? PROFILE_TIMEOUT_MS;
-  const maxBytes = options.maxBytes ?? PROFILE_MAX_BYTES;
+  const timeoutMs = options.timeoutMs ?? config.timeoutMs;
+  const maxBytes = options.maxBytes ?? config.maxBytes;
   const deadline = clock() + timeoutMs;
   const remaining = (): number => deadline - clock();
 
@@ -499,11 +589,11 @@ export async function fetchParticipantProfile(
   } catch (error) {
     return {
       ok: false,
-      reason: error instanceof ProfileTimeoutError ? "profile_timeout" : "profile_fetch_failed",
+      reason: error instanceof ProfileTimeoutError ? config.timeoutReason : config.genericFailureReason,
     };
   }
   if (addresses.length === 0) {
-    return { ok: false, reason: "profile_fetch_failed" };
+    return { ok: false, reason: config.genericFailureReason };
   }
 
   let chosen: { readonly address: string; readonly family: number } | null = null;
@@ -524,11 +614,11 @@ export async function fetchParticipantProfile(
       chosen = { address: entry.address, family };
     }
   }
-  if (sawMetadata) return { ok: false, reason: "profile_metadata_address" };
-  if (sawPrivate || chosen === null) return { ok: false, reason: "profile_private_address" };
+  if (sawMetadata) return { ok: false, reason: config.metadataReason };
+  if (sawPrivate || chosen === null) return { ok: false, reason: config.privateReason };
 
   const left = remaining();
-  if (left <= 0) return { ok: false, reason: "profile_timeout" };
+  if (left <= 0) return { ok: false, reason: config.timeoutReason };
   let transport: PinnedTransportResult;
   try {
     transport = await raceTimeout(
@@ -546,22 +636,86 @@ export async function fetchParticipantProfile(
   } catch (error) {
     return {
       ok: false,
-      reason: error instanceof ProfileTimeoutError ? "profile_timeout" : "profile_fetch_failed",
+      reason: error instanceof ProfileTimeoutError ? config.timeoutReason : config.genericFailureReason,
     };
   }
-  if (!transport.ok) return transport;
+  if (!transport.ok) {
+    return {
+      ok: false,
+      reason: mapFetchFailure(transport.reason, config) as IdentityFetchReason | ProfileFetchReason,
+    };
+  }
   if (transport.status >= 300 && transport.status < 400) {
-    return { ok: false, reason: "profile_redirect" };
+    return { ok: false, reason: config.redirectReason };
   }
   if (transport.status !== 200) {
-    return { ok: false, reason: "profile_fetch_failed" };
+    return { ok: false, reason: config.genericFailureReason };
   }
   const mediaType = (transport.contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
   if (mediaType !== PROFILE_MEDIA_TYPE) {
-    return { ok: false, reason: "profile_content_type_invalid" };
+    return { ok: false, reason: config.mediaTypeReason };
   }
   if (transport.body.byteLength > maxBytes) {
-    return { ok: false, reason: "profile_body_too_large" };
+    return { ok: false, reason: config.tooLargeReason };
   }
   return { ok: true, url: urlString, bytes: transport.body };
+}
+
+const PROFILE_FETCH_CONFIG: WellKnownFetchConfig = {
+  path: PROFILE_PATH,
+  maxBytes: PROFILE_MAX_BYTES,
+  timeoutMs: PROFILE_TIMEOUT_MS,
+  invalidUrlReason: "profile_url_not_home_domain",
+  genericFailureReason: "profile_fetch_failed",
+  mediaTypeReason: "profile_content_type_invalid",
+  tooLargeReason: "profile_body_too_large",
+  timeoutReason: "profile_timeout",
+  redirectReason: "profile_redirect",
+  privateReason: "profile_private_address",
+  metadataReason: "profile_metadata_address",
+};
+
+const IDENTITY_FETCH_CONFIG: WellKnownFetchConfig = {
+  path: IDENTITY_PUBLICATION_PATH,
+  maxBytes: IDENTITY_PUBLICATION_MAX_BYTES,
+  timeoutMs: IDENTITY_PUBLICATION_TIMEOUT_MS,
+  invalidUrlReason: "identity_url_invalid",
+  genericFailureReason: "identity_fetch_failed",
+  mediaTypeReason: "profile_content_type_invalid",
+  tooLargeReason: "profile_body_too_large",
+  timeoutReason: "profile_timeout",
+  redirectReason: "profile_redirect",
+  privateReason: "profile_private_address",
+  metadataReason: "profile_metadata_address",
+};
+
+/**
+ * Fetches the participant profile from its derived fixed URL with the full
+ * fetch-safety envelope, bounded size/time and JSON media-type check. The
+ * bytes are returned for strict Participant Profile v0 parsing, schema
+ * validation and canonical JCS URN comparison in src/participantProfile.ts.
+ */
+export async function fetchParticipantProfile(
+  homeDomain: string,
+  options: ProfileFetchOptions = {},
+): Promise<ProfileFetchResult> {
+  const result = await fetchWellKnown(homeDomain, options, PROFILE_FETCH_CONFIG);
+  if (result.ok) return result;
+  return { ok: false, reason: result.reason as ProfileFetchReason };
+}
+
+/**
+ * Fetches the participant's identity publication from
+ * `https://<home_domain>/.well-known/agent-federation/identity.json` with the
+ * same fetch-safety envelope as the profile path, bounded to 64 KiB and 5 s.
+ * The bytes are returned for strict envelope/UIA validation and binding in
+ * src/identityPublication.ts.
+ */
+export async function fetchIdentityPublication(
+  homeDomain: string,
+  options: ProfileFetchOptions = {},
+): Promise<IdentityFetchResult> {
+  const result = await fetchWellKnown(homeDomain, options, IDENTITY_FETCH_CONFIG);
+  if (result.ok) return result;
+  return { ok: false, reason: result.reason as IdentityFetchReason };
 }

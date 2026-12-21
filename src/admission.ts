@@ -39,7 +39,19 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import path from "node:path";
 import type { UiaModule } from "./adapters/uiaAdapter.js";
 import { canonicalizeToBytes, canonicalizeToString } from "./canonical.js";
-import { fetchParticipantProfile, type ProfileFetchResult } from "./federationFetch.js";
+import {
+  fetchIdentityPublication,
+  fetchParticipantProfile,
+  type IdentityFetchResult,
+  type ProfileFetchResult,
+} from "./federationFetch.js";
+import {
+  checkIdentityBinding,
+  deriveIdentityHomeDomain,
+  extractIdentityProfileRef,
+  homeDomainFromPublicationUrl,
+  parseIdentityPublication,
+} from "./identityPublication.js";
 import { canonicalProfileFromBytes, isProfileHashRef } from "./participantProfile.js";
 import { GATEWAY_DOMAIN } from "./registry.js";
 
@@ -50,6 +62,10 @@ export const MAX_IDEMPOTENCY_ENTRIES = 4096;
 export const MAX_ACCEPTANCE_RECORDS = 10_000;
 export const DISCOVERY_ACCEPTANCE_LIMIT = 50;
 export const ADMISSION_IDENTITY_BASIS = "self_asserted" as const;
+export const ADMISSION_SELF_ASSERTED_BASIS = "self_asserted" as const;
+export const ADMISSION_RESOLVED_BASIS = "resolved" as const;
+export const IDENTITY_POSITIVE_CACHE_TTL_MS = 300_000;
+export const IDENTITY_NEGATIVE_CACHE_TTL_MS = 60_000;
 export const ADMISSION_OPERATOR_TOKEN_ENV = "GATEWAY_ADMISSION_OPERATOR_TOKEN";
 export const ADMISSION_CONTEXT_SCOPE = "probation";
 export const ADMISSION_POLICY_RULE_REF = "federation:admission:probation:v0.1";
@@ -57,8 +73,10 @@ export const ADMISSION_DECIDED_BY_PRINCIPAL = "gateway:admission-verifier";
 export const ADMISSION_RECORDS_FILENAME = "acceptances.jsonl";
 export const ADMISSION_EVENTS_FILENAME = "lifecycle-events.jsonl";
 export const ADMISSION_TRANSACTIONS_FILENAME = "transactions.jsonl";
+export const ADMISSION_PROJECTIONS_FILENAME = "identity-projections.jsonl";
 export const DEFAULT_ADMISSION_STORE_DIR = path.resolve(import.meta.dir, "..", "data", "admission");
 export const REGISTRATION_SIGNATURE_TYPE = "agent-federation:registration:v1";
+export const REGISTRATION_V2_SIGNATURE_TYPE = "agent-federation:registration:v2";
 
 export const ADMISSION_REFUSAL_REASONS = [
   "invalid_request",
@@ -75,6 +93,13 @@ export const ADMISSION_REFUSAL_REASONS = [
   "identity_version_id_mismatch",
   "profile_ref_invalid",
   "profile_ref_not_declared",
+  "identity_url_invalid",
+  "identity_fetch_failed",
+  "identity_publication_invalid",
+  "identity_domain_mismatch",
+  "identity_version_mismatch",
+  "identity_profile_ref_missing",
+  "identity_profile_ref_ambiguous",
   "no_verification_key",
   "profile_content_type_invalid",
   "profile_invalid_encoding",
@@ -118,6 +143,16 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
     "The identity_version_id does not match the presented UIA identity descriptor.",
   profile_ref_invalid: "The profileHashRef is not a content-addressed profile reference.",
   profile_ref_not_declared: "The profileHashRef is not declared in declared_protocols.",
+  identity_url_invalid: "The participant_id does not identify a valid home_domain publication URL.",
+  identity_fetch_failed: "The identity publication could not be fetched; the participant is not resolved.",
+  identity_publication_invalid: "The identity publication is not a valid v0 publication document.",
+  identity_domain_mismatch: "The identity publication does not bind to the claimed participant home_domain.",
+  identity_version_mismatch:
+    "The published identity descriptor id does not match the requested identity_version_id.",
+  identity_profile_ref_missing:
+    "The identity descriptor does not declare one profile hash reference in declared_protocols.",
+  identity_profile_ref_ambiguous:
+    "The identity descriptor declares more than one profile hash reference in declared_protocols.",
   no_verification_key:
     "No usable ed25519 key in the descriptor's public_credentials can verify the registration.",
   signature_invalid: "The registration proof-of-possession signature is invalid.",
@@ -169,7 +204,12 @@ export function admissionRefusalHttpStatus(reason: AdmissionRefusalReason): numb
     reason === "participant_id_mismatch" ||
     reason === "identity_version_id_mismatch" ||
     reason === "profile_ref_invalid" ||
-    reason === "profile_ref_not_declared"
+    reason === "profile_ref_not_declared" ||
+    reason === "identity_url_invalid" ||
+    reason === "identity_domain_mismatch" ||
+    reason === "identity_version_mismatch" ||
+    reason === "identity_profile_ref_missing" ||
+    reason === "identity_profile_ref_ambiguous"
   ) {
     return 400;
   }
@@ -201,13 +241,28 @@ export interface AdmissionLifecycleEvent {
   readonly effective_at: number;
 }
 
+export type AdmissionIdentityBasis = typeof ADMISSION_SELF_ASSERTED_BASIS | typeof ADMISSION_RESOLVED_BASIS;
+
+/**
+ * Gateway-local discovery projection metadata, stored beside the exact §9.1
+ * record (never inside it). A record without a projection is a v1 inline
+ * self-asserted acceptance.
+ */
+export interface AcceptanceProjection {
+  readonly acceptance_id: string;
+  readonly identity_basis: AdmissionIdentityBasis;
+  readonly identity_publication_url?: string;
+  readonly identity_publication_digest?: string;
+  readonly identity_resolved_at?: number;
+}
+
 export interface AcceptanceView extends AdmissionAcceptanceRecord {
   readonly lifecycle_state: AdmissionLifecycleState;
-  /**
-   * Identity is not independently resolved in Slice 1: the descriptor and key
-   * are presented by the requester behind the operator registration gate.
-   */
-  readonly identity_basis: typeof ADMISSION_IDENTITY_BASIS;
+  readonly identity_basis: AdmissionIdentityBasis;
+  /** Present only for identity_basis "resolved" acceptances. */
+  readonly identity_publication_url?: string;
+  readonly identity_publication_digest?: string;
+  readonly identity_resolved_at?: number;
 }
 
 export interface AcceptancePage {
@@ -226,6 +281,7 @@ export type ChallengeOutcome = ({ readonly ok: true } & AdmissionChallenge) | Ad
 export interface AdmissionChange {
   readonly record?: AdmissionAcceptanceRecord;
   readonly events?: readonly AdmissionLifecycleEvent[];
+  readonly projection?: AcceptanceProjection;
 }
 
 export interface AdmissionStore {
@@ -237,9 +293,10 @@ export interface AdmissionStore {
   readonly commit: (change: AdmissionChange) => void;
   readonly listRecords: () => readonly AdmissionAcceptanceRecord[];
   readonly listEvents: () => readonly AdmissionLifecycleEvent[];
+  readonly listProjections?: () => readonly AcceptanceProjection[];
 }
 
-export type FileAdmissionAppendBoundary = "transaction" | "event" | "record";
+export type FileAdmissionAppendBoundary = "transaction" | "event" | "record" | "projection";
 
 export interface FileAdmissionStoreOptions {
   /**
@@ -273,6 +330,52 @@ function copyEvent(event: AdmissionLifecycleEvent): AdmissionLifecycleEvent {
     evidence_refs: Object.freeze([...event.evidence_refs]),
     effective_at: event.effective_at,
   });
+}
+
+function copyProjection(projection: AcceptanceProjection): AcceptanceProjection {
+  return Object.freeze({
+    acceptance_id: projection.acceptance_id,
+    identity_basis: projection.identity_basis,
+    ...(projection.identity_publication_url === undefined
+      ? {}
+      : { identity_publication_url: projection.identity_publication_url }),
+    ...(projection.identity_publication_digest === undefined
+      ? {}
+      : { identity_publication_digest: projection.identity_publication_digest }),
+    ...(projection.identity_resolved_at === undefined
+      ? {}
+      : { identity_resolved_at: projection.identity_resolved_at }),
+  });
+}
+
+function projectionFromRaw(raw: unknown): AcceptanceProjection {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("admission store contains a malformed identity projection");
+  }
+  const value = raw as Record<string, unknown>;
+  if (
+    typeof value.acceptance_id !== "string" ||
+    (value.identity_basis !== ADMISSION_SELF_ASSERTED_BASIS &&
+      value.identity_basis !== ADMISSION_RESOLVED_BASIS)
+  ) {
+    throw new Error("admission store contains a malformed identity projection");
+  }
+  if (value.identity_publication_url !== undefined && typeof value.identity_publication_url !== "string") {
+    throw new Error("admission store contains a malformed identity projection");
+  }
+  if (
+    value.identity_publication_digest !== undefined &&
+    typeof value.identity_publication_digest !== "string"
+  ) {
+    throw new Error("admission store contains a malformed identity projection");
+  }
+  if (
+    value.identity_resolved_at !== undefined &&
+    (typeof value.identity_resolved_at !== "number" || !Number.isFinite(value.identity_resolved_at))
+  ) {
+    throw new Error("admission store contains a malformed identity projection");
+  }
+  return copyProjection(value as unknown as AcceptanceProjection);
 }
 
 function parseJsonLinesForRecovery(filePath: string): {
@@ -344,16 +447,19 @@ export class FileAdmissionStore implements AdmissionStore {
   readonly recordsPath: string;
   readonly eventsPath: string;
   readonly transactionsPath: string;
+  readonly projectionsPath: string;
   private readonly onBeforeAppend: ((boundary: FileAdmissionAppendBoundary) => void) | undefined;
   private recovered = false;
   private recordsCache: AdmissionAcceptanceRecord[] | null = null;
   private eventsCache: AdmissionLifecycleEvent[] | null = null;
+  private projectionsCache: AcceptanceProjection[] | null = null;
 
   constructor(directory: string, options: FileAdmissionStoreOptions = {}) {
     this.directory = directory;
     this.recordsPath = path.join(directory, ADMISSION_RECORDS_FILENAME);
     this.eventsPath = path.join(directory, ADMISSION_EVENTS_FILENAME);
     this.transactionsPath = path.join(directory, ADMISSION_TRANSACTIONS_FILENAME);
+    this.projectionsPath = path.join(directory, ADMISSION_PROJECTIONS_FILENAME);
     this.onBeforeAppend = options.onBeforeAppend;
   }
 
@@ -384,11 +490,13 @@ export class FileAdmissionStore implements AdmissionStore {
     const transactions = parseJsonLinesForRecovery(this.transactionsPath);
     const records = parseJsonLinesForRecovery(this.recordsPath);
     const events = parseJsonLinesForRecovery(this.eventsPath);
+    const projections = parseJsonLinesForRecovery(this.projectionsPath);
     if (transactions.needsRewrite) {
       this.rewriteLines(this.transactionsPath, transactions.values);
     }
     if (records.needsRewrite) this.rewriteLines(this.recordsPath, records.values);
     if (events.needsRewrite) this.rewriteLines(this.eventsPath, events.values);
+    if (projections.needsRewrite) this.rewriteLines(this.projectionsPath, projections.values);
 
     const recordIds = new Map<string, string>();
     const recordList: AdmissionAcceptanceRecord[] = [];
@@ -403,6 +511,13 @@ export class FileAdmissionStore implements AdmissionStore {
       const event = eventFromRaw(raw);
       eventIds.set(event.event_id, JSON.stringify(event));
       eventList.push(event);
+    }
+    const projectionIds = new Map<string, string>();
+    const projectionList: AcceptanceProjection[] = [];
+    for (const raw of projections.values) {
+      const projection = projectionFromRaw(raw);
+      projectionIds.set(projection.acceptance_id, JSON.stringify(projection));
+      projectionList.push(projection);
     }
 
     for (const line of transactions.values) {
@@ -434,9 +549,22 @@ export class FileAdmissionStore implements AdmissionStore {
           throw new Error("admission store contains a conflicting acceptance record");
         }
       }
+      if (line.projection !== undefined && line.projection !== null) {
+        const projection = projectionFromRaw(line.projection);
+        const serialized = JSON.stringify(projection);
+        const existing = projectionIds.get(projection.acceptance_id);
+        if (existing === undefined) {
+          this.appendRaw(this.projectionsPath, projection);
+          projectionIds.set(projection.acceptance_id, serialized);
+          projectionList.push(projection);
+        } else if (existing !== serialized) {
+          throw new Error("admission store contains a conflicting identity projection");
+        }
+      }
     }
     this.recordsCache = recordList;
     this.eventsCache = eventList;
+    this.projectionsCache = projectionList;
   }
 
   private ensureRecovered(): void {
@@ -449,12 +577,14 @@ export class FileAdmissionStore implements AdmissionStore {
     this.ensureRecovered();
     const events = (change.events ?? []).map(copyEvent);
     const record = change.record === undefined ? undefined : copyRecord(change.record);
-    if (events.length === 0 && record === undefined) return;
+    const projection = change.projection === undefined ? undefined : copyProjection(change.projection);
+    if (events.length === 0 && record === undefined && projection === undefined) return;
     const transaction: Record<string, unknown> = {
       transaction_id: `transaction:${randomUUID()}`,
       events: [...events],
     };
     if (record !== undefined) transaction.record = record;
+    if (projection !== undefined) transaction.projection = projection;
     try {
       this.appendGuarded(this.transactionsPath, transaction, "transaction");
       for (const event of events) {
@@ -463,13 +593,18 @@ export class FileAdmissionStore implements AdmissionStore {
       if (record !== undefined) {
         this.appendGuarded(this.recordsPath, record, "record");
       }
+      if (projection !== undefined) {
+        this.appendGuarded(this.projectionsPath, projection, "projection");
+      }
       for (const event of events) this.eventsCache?.push(event);
       if (record !== undefined) this.recordsCache?.push(record);
+      if (projection !== undefined) this.projectionsCache?.push(projection);
     } catch (error) {
       // The intent log may already be durable. The next operation replays it.
       this.recovered = false;
       this.recordsCache = null;
       this.eventsCache = null;
+      this.projectionsCache = null;
       throw error;
     }
   }
@@ -483,18 +618,26 @@ export class FileAdmissionStore implements AdmissionStore {
     this.ensureRecovered();
     return [...(this.eventsCache ?? [])];
   }
+
+  listProjections(): readonly AcceptanceProjection[] {
+    this.ensureRecovered();
+    return (this.projectionsCache ?? []).map(copyProjection);
+  }
 }
 
 /** In-memory store for tests and embedding. */
 export class MemoryAdmissionStore implements AdmissionStore {
   private readonly records: AdmissionAcceptanceRecord[] = [];
   private readonly events: AdmissionLifecycleEvent[] = [];
+  private readonly projections: AcceptanceProjection[] = [];
 
   commit(change: AdmissionChange): void {
     const events = (change.events ?? []).map(copyEvent);
     const record = change.record === undefined ? undefined : copyRecord(change.record);
+    const projection = change.projection === undefined ? undefined : copyProjection(change.projection);
     for (const event of events) this.events.push(event);
     if (record !== undefined) this.records.push(record);
+    if (projection !== undefined) this.projections.push(projection);
   }
 
   listRecords(): readonly AdmissionAcceptanceRecord[] {
@@ -503,6 +646,10 @@ export class MemoryAdmissionStore implements AdmissionStore {
 
   listEvents(): readonly AdmissionLifecycleEvent[] {
     return this.events.map(copyEvent);
+  }
+
+  listProjections(): readonly AcceptanceProjection[] {
+    return this.projections.map(copyProjection);
   }
 }
 
@@ -524,18 +671,43 @@ export function isTerminalLifecycleState(state: AdmissionLifecycleState): boolea
 function acceptanceView(
   record: AdmissionAcceptanceRecord,
   events: readonly AdmissionLifecycleEvent[],
+  projection: AcceptanceProjection | undefined,
 ): AcceptanceView {
-  return {
+  const base = {
     ...copyRecord(record),
     lifecycle_state: lifecycleStateOf(record.acceptance_id, events),
-    identity_basis: ADMISSION_IDENTITY_BASIS,
   };
+  if (projection === undefined || projection.identity_basis === ADMISSION_SELF_ASSERTED_BASIS) {
+    return { ...base, identity_basis: ADMISSION_SELF_ASSERTED_BASIS };
+  }
+  return {
+    ...base,
+    identity_basis: ADMISSION_RESOLVED_BASIS,
+    ...(projection.identity_publication_url === undefined
+      ? {}
+      : { identity_publication_url: projection.identity_publication_url }),
+    ...(projection.identity_publication_digest === undefined
+      ? {}
+      : { identity_publication_digest: projection.identity_publication_digest }),
+    ...(projection.identity_resolved_at === undefined
+      ? {}
+      : { identity_resolved_at: projection.identity_resolved_at }),
+  };
+}
+
+function projectionMapOf(store: AdmissionStore): ReadonlyMap<string, AcceptanceProjection> {
+  const map = new Map<string, AcceptanceProjection>();
+  for (const projection of store.listProjections?.() ?? []) map.set(projection.acceptance_id, projection);
+  return map;
 }
 
 /** Read-only operator/discovery view: the exact record plus derived state and identity basis. */
 export function acceptanceViews(store: AdmissionStore): readonly AcceptanceView[] {
   const events = store.listEvents();
-  return store.listRecords().map((record) => acceptanceView(record, events));
+  const projections = projectionMapOf(store);
+  return store
+    .listRecords()
+    .map((record) => acceptanceView(record, events, projections.get(record.acceptance_id)));
 }
 
 /**
@@ -550,12 +722,15 @@ export function acceptancePage(
     ? Math.max(0, Math.min(Math.floor(limit), DISCOVERY_ACCEPTANCE_LIMIT))
     : DISCOVERY_ACCEPTANCE_LIMIT;
   const events = store.listEvents();
+  const projections = projectionMapOf(store);
   const records = store.listRecords();
   const selected = boundedLimit === 0 ? [] : records.slice(Math.max(0, records.length - boundedLimit));
   return {
     total: records.length,
     limit: boundedLimit,
-    acceptances: [...selected].reverse().map((record) => acceptanceView(record, events)),
+    acceptances: [...selected]
+      .reverse()
+      .map((record) => acceptanceView(record, events, projections.get(record.acceptance_id))),
   };
 }
 
@@ -568,6 +743,15 @@ export interface RegistrationRequest {
   readonly signature: string;
   readonly participant_record: Record<string, unknown>;
   readonly identity_version_descriptor: Record<string, unknown>;
+}
+
+/** Registration v2 (resolved path): no inline records and no operator token. */
+export interface ResolvedRegistrationRequest {
+  readonly participant_id: string;
+  readonly identity_version_id: string;
+  readonly nonce: string;
+  readonly idempotencyKey: string;
+  readonly signature: string;
 }
 
 export interface RevokeRequest {
@@ -709,6 +893,70 @@ export function parseRegistrationRequest(
   };
 }
 
+const RESOLVED_REGISTRATION_FIELDS = new Set([
+  "participant_id",
+  "identity_version_id",
+  "nonce",
+  "idempotencyKey",
+  "signature",
+]);
+
+export function parseResolvedRegistrationRequest(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly request: ResolvedRegistrationRequest }
+  | { readonly ok: false; readonly problems: readonly string[] } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, problems: ["Request body must be a JSON object."] };
+  }
+  const problems: string[] = [];
+  rejectUnknownFields(raw, RESOLVED_REGISTRATION_FIELDS, problems);
+  const participantId = readRequiredString(raw, "participant_id", 512, problems);
+  const identityVersionId = readRequiredString(raw, "identity_version_id", 512, problems);
+  const nonce = readRequiredString(raw, "nonce", 128, problems);
+  const idempotencyKey = readRequiredString(raw, "idempotencyKey", 128, problems);
+  const signature = readRequiredString(raw, "signature", 256, problems);
+  if (
+    problems.length > 0 ||
+    participantId === null ||
+    identityVersionId === null ||
+    nonce === null ||
+    idempotencyKey === null ||
+    signature === null
+  ) {
+    return { ok: false, problems };
+  }
+  return {
+    ok: true,
+    request: {
+      participant_id: participantId,
+      identity_version_id: identityVersionId,
+      nonce,
+      idempotencyKey,
+      signature,
+    },
+  };
+}
+
+/**
+ * Canonical bytes the participant signs for registration v2 (RFC 8785 JCS):
+ * `{type:"agent-federation:registration:v2", participant_id,
+ * identity_version_id, nonce, idempotencyKey, descriptor_hash}`.
+ */
+export function resolvedRegistrationSigningPayload(
+  request: ResolvedRegistrationRequest,
+  descriptorHash: string,
+): Uint8Array {
+  return canonicalizeToBytes({
+    type: REGISTRATION_V2_SIGNATURE_TYPE,
+    participant_id: request.participant_id,
+    identity_version_id: request.identity_version_id,
+    nonce: request.nonce,
+    idempotencyKey: request.idempotencyKey,
+    descriptor_hash: descriptorHash,
+  });
+}
+
 /**
  * Canonical bytes the participant signs (RFC 8785 JCS via src/canonical.ts).
  * The statement binds the request fields, both presented UIA records and the
@@ -779,6 +1027,18 @@ function registrationFingerprint(request: RegistrationRequest): string {
     signature: request.signature,
     participant_record: request.participant_record,
     identity_version_descriptor: request.identity_version_descriptor,
+  });
+  return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
+}
+
+function resolvedRegistrationFingerprint(request: ResolvedRegistrationRequest): string {
+  const canonical = canonicalizeToString({
+    type: REGISTRATION_V2_SIGNATURE_TYPE,
+    participant_id: request.participant_id,
+    identity_version_id: request.identity_version_id,
+    nonce: request.nonce,
+    idempotencyKey: request.idempotencyKey,
+    signature: request.signature,
   });
   return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
 }
@@ -877,6 +1137,26 @@ const ADMISSION_LIFECYCLE_POLICY = {
 };
 
 export type AdmissionProfileFetcher = (homeDomain: string) => Promise<ProfileFetchResult>;
+export type AdmissionIdentityPublicationFetcher = (homeDomain: string) => Promise<IdentityFetchResult>;
+
+interface ResolvedIdentity {
+  readonly participant_id: string;
+  readonly publication_url: string;
+  readonly publication_digest: string;
+  readonly descriptor_hash: string;
+  readonly participant: Record<string, unknown>;
+  readonly descriptor: Record<string, unknown>;
+}
+
+interface PositiveIdentityCacheEntry extends ResolvedIdentity {
+  readonly participant_key: string;
+  readonly expires_at: number;
+}
+
+interface NegativeIdentityCacheEntry {
+  readonly reason: AdmissionRefusalReason;
+  readonly expires_at: number;
+}
 
 export interface AdmissionRegistryOptions {
   readonly store: AdmissionStore;
@@ -884,6 +1164,8 @@ export interface AdmissionRegistryOptions {
   readonly uiaProvider?: () => Promise<UiaModule>;
   readonly now?: () => number;
   readonly fetchProfile?: AdmissionProfileFetcher;
+  /** Publication fetch injection for tests (never needed in production). */
+  readonly fetchIdentityPublication?: AdmissionIdentityPublicationFetcher;
   readonly acceptingDomain?: string;
   readonly onInternalError?: (error: unknown) => void;
   /** Maximum challenge entries retained in memory (default MAX_OUTSTANDING_CHALLENGES). */
@@ -921,6 +1203,7 @@ export class AdmissionRegistry {
   private readonly uiaProvider: (() => Promise<UiaModule>) | undefined;
   private readonly now: () => number;
   private readonly fetchProfile: AdmissionProfileFetcher;
+  private readonly fetchIdentityPublication: AdmissionIdentityPublicationFetcher;
   private readonly acceptingDomain: string;
   private readonly onInternalError: ((error: unknown) => void) | undefined;
   private readonly maxOutstandingChallenges: number;
@@ -928,6 +1211,9 @@ export class AdmissionRegistry {
   private readonly operatorToken: string | undefined;
   private readonly nonces = new Map<string, NonceState>();
   private readonly idempotency = new Map<string, IdempotencyEntry>();
+  private readonly identityPositiveByKey = new Map<string, PositiveIdentityCacheEntry>();
+  private readonly identityLatestKeyByParticipant = new Map<string, string>();
+  private readonly identityNegativeByDomain = new Map<string, NegativeIdentityCacheEntry>();
   private commitTail: Promise<void> = Promise.resolve();
 
   constructor(options: AdmissionRegistryOptions) {
@@ -936,6 +1222,8 @@ export class AdmissionRegistry {
     this.uiaProvider = options.uiaProvider;
     this.now = options.now ?? Date.now;
     this.fetchProfile = options.fetchProfile ?? ((homeDomain: string) => fetchParticipantProfile(homeDomain));
+    this.fetchIdentityPublication =
+      options.fetchIdentityPublication ?? ((homeDomain: string) => fetchIdentityPublication(homeDomain));
     this.acceptingDomain = options.acceptingDomain ?? GATEWAY_DOMAIN;
     this.onInternalError = options.onInternalError;
     const requestedMax = options.maxOutstandingChallenges ?? MAX_OUTSTANDING_CHALLENGES;
@@ -1084,6 +1372,228 @@ export class AdmissionRegistry {
     return { ok: true, event: validatedEvent };
   }
 
+  private cacheNegativeIdentity(domain: string, reason: AdmissionRefusalReason, now: number): void {
+    this.identityNegativeByDomain.set(domain, {
+      reason,
+      expires_at: now + IDENTITY_NEGATIVE_CACHE_TTL_MS,
+    });
+  }
+
+  private resolveIdentity(
+    participantId: string,
+    identityVersionId: string,
+    uia: UiaModule,
+  ): Promise<
+    | { readonly ok: true; readonly resolved: ResolvedIdentity }
+    | { readonly ok: false; readonly reason: AdmissionRefusalReason }
+  > {
+    return this.resolveIdentityUncachedEntries(participantId, identityVersionId, uia);
+  }
+
+  private async resolveIdentityUncachedEntries(
+    participantId: string,
+    identityVersionId: string,
+    uia: UiaModule,
+  ): Promise<
+    | { readonly ok: true; readonly resolved: ResolvedIdentity }
+    | { readonly ok: false; readonly reason: AdmissionRefusalReason }
+  > {
+    const now = this.now();
+    const derived = deriveIdentityHomeDomain(participantId);
+    if (!derived.ok) return { ok: false, reason: derived.reason };
+    const homeDomain = derived.homeDomain;
+
+    // Positive cache: keyed by participant_id + publication digest. The latest
+    // entry per participant is looked up by its pair key; a stale entry is
+    // dropped and never reused beyond 300 s.
+    const latestKey = this.identityLatestKeyByParticipant.get(participantId);
+    const cachedEntry = latestKey === undefined ? undefined : this.identityPositiveByKey.get(latestKey);
+    if (cachedEntry !== undefined) {
+      if (cachedEntry.expires_at > now) {
+        const binding = checkIdentityBinding({
+          homeDomain,
+          participantId,
+          identityVersionId,
+          participant: cachedEntry.participant,
+          descriptor: cachedEntry.descriptor,
+        });
+        if (!binding.ok) return { ok: false, reason: binding.reason };
+        return { ok: true, resolved: cachedEntry };
+      }
+      this.identityPositiveByKey.delete(latestKey as string);
+      this.identityLatestKeyByParticipant.delete(participantId);
+    }
+
+    // Negative cache: 60 s, keyed by domain. An unreachable domain and an
+    // unknown participant both surface as identity_fetch_failed (no oracle).
+    const negative = this.identityNegativeByDomain.get(homeDomain);
+    if (negative !== undefined) {
+      if (negative.expires_at > now) return { ok: false, reason: negative.reason };
+      this.identityNegativeByDomain.delete(homeDomain);
+    }
+
+    const fetched: IdentityFetchResult = await this.fetchIdentityPublication(homeDomain);
+    if (!fetched.ok) {
+      this.cacheNegativeIdentity(homeDomain, fetched.reason, now);
+      return { ok: false, reason: fetched.reason };
+    }
+
+    const publicationUrl = homeDomainFromPublicationUrl(fetched.url);
+    if (!publicationUrl.ok) {
+      this.cacheNegativeIdentity(homeDomain, publicationUrl.reason, now);
+      return { ok: false, reason: publicationUrl.reason };
+    }
+
+    const parsed = parseIdentityPublication(fetched.bytes, uia);
+    if (!parsed.ok) {
+      this.cacheNegativeIdentity(homeDomain, parsed.reason, now);
+      return { ok: false, reason: parsed.reason };
+    }
+
+    // The URL host is the participant's home_domain (binding rule): compare
+    // the publication record and the requested participant_id against the
+    // host the bytes were actually retrieved from.
+    const binding = checkIdentityBinding({
+      homeDomain: publicationUrl.homeDomain,
+      participantId,
+      identityVersionId,
+      participant: parsed.participant,
+      descriptor: parsed.descriptor,
+    });
+    if (!binding.ok) {
+      // Domain-level mismatches are negative-cached; a version mismatch is a
+      // request-specific refusal and must not poison the domain cache.
+      if (binding.reason === "identity_domain_mismatch") {
+        this.cacheNegativeIdentity(homeDomain, binding.reason, now);
+      }
+      return { ok: false, reason: binding.reason };
+    }
+
+    const resolved: ResolvedIdentity = {
+      participant_id: participantId,
+      publication_url: publicationUrl.publicationUrl,
+      publication_digest: parsed.publicationDigest,
+      descriptor_hash: parsed.descriptorHash,
+      participant: parsed.participant,
+      descriptor: parsed.descriptor,
+    };
+    const cacheKey = `${participantId}\u0000${parsed.publicationDigest}`;
+    this.identityPositiveByKey.set(cacheKey, {
+      ...resolved,
+      participant_key: cacheKey,
+      expires_at: now + IDENTITY_POSITIVE_CACHE_TTL_MS,
+    });
+    this.identityLatestKeyByParticipant.set(participantId, cacheKey);
+    this.identityNegativeByDomain.delete(homeDomain);
+    return { ok: true, resolved };
+  }
+
+  private async performResolvedRegistration(
+    request: ResolvedRegistrationRequest,
+  ): Promise<RegistrationOutcome> {
+    const now = this.now();
+    const nonceState = this.nonces.get(request.nonce);
+    if (nonceState === undefined) return refusal(["nonce_unknown"]);
+    if (nonceState.status !== "issued") return refusal(["nonce_replayed"]);
+    if (nonceState.expiresAt <= now) {
+      this.nonces.delete(request.nonce);
+      return refusal(["nonce_expired"]);
+    }
+    nonceState.status = "in-flight";
+    let completed = false;
+    const finishRefusal = (
+      reason: AdmissionRefusalReason,
+      problems?: readonly string[],
+    ): AdmissionRefusal => {
+      completed = true;
+      nonceState.status = "consumed";
+      return refusal([reason], problems);
+    };
+    try {
+      const uia = await this.uiaModule();
+      const derived = deriveIdentityHomeDomain(request.participant_id);
+      if (!derived.ok) return finishRefusal(derived.reason);
+      const resolution = await this.resolveIdentity(request.participant_id, request.identity_version_id, uia);
+      if (!resolution.ok) return finishRefusal(resolution.reason);
+      const resolved = resolution.resolved;
+      const resolvedAt = this.now();
+
+      let payload: Uint8Array;
+      try {
+        payload = resolvedRegistrationSigningPayload(request, resolved.descriptor_hash);
+      } catch {
+        return finishRefusal("invalid_request");
+      }
+      const signatureOutcome = verifyRegistrationSignature(
+        resolved.descriptor,
+        payload,
+        request.signature,
+        this.now(),
+      );
+      if (signatureOutcome === "no_verification_key") {
+        return finishRefusal("no_verification_key");
+      }
+      if (signatureOutcome === "signature_invalid") {
+        return finishRefusal("signature_invalid");
+      }
+
+      const declared = Array.isArray(resolved.descriptor.declared_protocols)
+        ? resolved.descriptor.declared_protocols
+        : [];
+      const profileRefResult = extractIdentityProfileRef(declared);
+      if (!profileRefResult.ok) return finishRefusal(profileRefResult.reason);
+
+      const fetchedProfile = await this.fetchProfile(derived.homeDomain);
+      if (!fetchedProfile.ok) return finishRefusal(fetchedProfile.reason);
+      const canonicalProfile = canonicalProfileFromBytes(fetchedProfile.bytes);
+      if (!canonicalProfile.ok) return finishRefusal(canonicalProfile.reason);
+      if (canonicalProfile.urn !== profileRefResult.profileHashRef) {
+        return finishRefusal("profile_hash_mismatch");
+      }
+
+      const decidedAt = this.now();
+      const acceptanceId = `acceptance:admission:${randomUUID()}`;
+      const proposed: AdmissionAcceptanceRecord = {
+        acceptance_id: acceptanceId,
+        subject_version_id: request.identity_version_id,
+        accepting_domain: this.acceptingDomain,
+        context_scope: ADMISSION_CONTEXT_SCOPE,
+        grounding_assessments: [],
+        decision: "ACCEPTED",
+        policy_rule_ref: ADMISSION_POLICY_RULE_REF,
+        decided_by_principal: ADMISSION_DECIDED_BY_PRINCIPAL,
+        decided_at: decidedAt,
+      };
+      const validatedRecord = uia.createLocalAcceptanceRecord(proposed);
+      if (!validatedRecord.ok || !isPlainObject(validatedRecord.value)) {
+        throw new Error("constructed acceptance record failed UIA boundary validation");
+      }
+      const record = copyRecord(validatedRecord.value as unknown as AdmissionAcceptanceRecord);
+      const projection: AcceptanceProjection = {
+        acceptance_id: acceptanceId,
+        identity_basis: ADMISSION_RESOLVED_BASIS,
+        identity_publication_url: resolved.publication_url,
+        identity_publication_digest: resolved.publication_digest,
+        identity_resolved_at: resolvedAt,
+      };
+
+      const committed = await this.asCommitLock(() =>
+        this.commitRegistration(uia, request.identity_version_id, record, decidedAt, projection),
+      );
+      if (!committed.ok) return finishRefusal(committed.reason);
+
+      completed = true;
+      nonceState.status = "consumed";
+      return { ok: true, record };
+    } catch (error) {
+      if (!completed) {
+        if (nonceState.expiresAt > this.now()) nonceState.status = "issued";
+        else this.nonces.delete(request.nonce);
+      }
+      throw error;
+    }
+  }
+
   private async performRegistration(request: RegistrationRequest): Promise<RegistrationOutcome> {
     const now = this.now();
     const nonceState = this.nonces.get(request.nonce);
@@ -1188,7 +1698,7 @@ export class AdmissionRegistry {
       const record = copyRecord(validatedRecord.value as unknown as AdmissionAcceptanceRecord);
 
       const committed = await this.asCommitLock(() =>
-        this.commitRegistration(uia, request, record, decidedAt),
+        this.commitRegistration(uia, request.identity_version_id, record, decidedAt),
       );
       if (!committed.ok) return finishRefusal(committed.reason);
 
@@ -1206,9 +1716,10 @@ export class AdmissionRegistry {
 
   private commitRegistration(
     uia: UiaModule,
-    request: RegistrationRequest,
+    identityVersionId: string,
     record: AdmissionAcceptanceRecord,
     decidedAt: number,
+    projection?: AcceptanceProjection,
   ): { readonly ok: true } | { readonly ok: false; readonly reason: AdmissionRefusalReason } {
     const acceptanceId = record.acceptance_id;
     const existingRecords = this.store.listRecords();
@@ -1218,7 +1729,7 @@ export class AdmissionRegistry {
     const existingEvents = this.store.listEvents();
     const supersedeEvents: AdmissionLifecycleEvent[] = [];
     for (const previous of existingRecords) {
-      if (previous.subject_version_id !== request.identity_version_id) continue;
+      if (previous.subject_version_id !== identityVersionId) continue;
       const previousState = lifecycleStateOf(previous.acceptance_id, existingEvents);
       if (isTerminalLifecycleState(previousState)) continue;
       const event: AdmissionLifecycleEvent = {
@@ -1233,23 +1744,56 @@ export class AdmissionRegistry {
       if (!transition.ok) return { ok: false, reason: transition.reason };
       supersedeEvents.push(transition.event);
     }
-    this.store.commit({ events: supersedeEvents, record });
+    this.store.commit({
+      events: supersedeEvents,
+      record,
+      ...(projection === undefined ? {} : { projection }),
+    });
     return { ok: true };
   }
 
   async register(raw: unknown, authorizationHeader?: string | null): Promise<RegistrationOutcome> {
-    const gate = this.registrationGate(authorizationHeader);
-    if (gate !== null) return gate;
-    const parsed = parseRegistrationRequest(raw);
-    if (!parsed.ok) return refusal(["invalid_request"], parsed.problems);
-    const request = parsed.request;
-    let fingerprint: string;
-    try {
-      fingerprint = registrationFingerprint(request);
-    } catch {
-      return refusal(["invalid_request"]);
+    // Two request shapes share the endpoint:
+    // - v1 inline records: participant_record / identity_version_descriptor /
+    //   profileHashRef present, operator token required, basis self_asserted;
+    // - v2 resolved: exactly the five request fields, no operator token,
+    //   identity publication resolved from the participant's home_domain.
+    if (!isPlainObject(raw)) {
+      const gate = this.registrationGate(authorizationHeader);
+      if (gate !== null) return gate;
+      return refusal(["invalid_request"], ["Request body must be a JSON object."]);
     }
-    const existing = this.idempotency.get(request.idempotencyKey);
+    const isInlineV1 =
+      "participant_record" in raw || "identity_version_descriptor" in raw || "profileHashRef" in raw;
+    let idempotencyKey: string;
+    let fingerprint: string;
+    let perform: () => Promise<RegistrationOutcome>;
+    if (isInlineV1) {
+      const gate = this.registrationGate(authorizationHeader);
+      if (gate !== null) return gate;
+      const parsed = parseRegistrationRequest(raw);
+      if (!parsed.ok) return refusal(["invalid_request"], parsed.problems);
+      const request = parsed.request;
+      try {
+        fingerprint = registrationFingerprint(request);
+      } catch {
+        return refusal(["invalid_request"]);
+      }
+      idempotencyKey = request.idempotencyKey;
+      perform = () => this.performRegistration(request);
+    } else {
+      const parsed = parseResolvedRegistrationRequest(raw);
+      if (!parsed.ok) return refusal(["invalid_request"], parsed.problems);
+      const request = parsed.request;
+      try {
+        fingerprint = resolvedRegistrationFingerprint(request);
+      } catch {
+        return refusal(["invalid_request"]);
+      }
+      idempotencyKey = request.idempotencyKey;
+      perform = () => this.performResolvedRegistration(request);
+    }
+    const existing = this.idempotency.get(idempotencyKey);
     if (existing !== undefined) {
       if (existing.fingerprint !== fingerprint) {
         return refusal(["idempotency_conflict"]);
@@ -1262,12 +1806,12 @@ export class AdmissionRegistry {
       resolvePending = resolve;
     });
     const pendingEntry: PendingIdempotency = { fingerprint, promise: pendingPromise };
-    this.idempotency.set(request.idempotencyKey, pendingEntry);
+    this.idempotency.set(idempotencyKey, pendingEntry);
     this.pruneIdempotency();
 
     let outcome: RegistrationOutcome;
     try {
-      outcome = await this.performRegistration(request);
+      outcome = await perform();
     } catch (error) {
       try {
         this.onInternalError?.(error);
@@ -1278,12 +1822,12 @@ export class AdmissionRegistry {
     }
 
     if (!outcome.ok && outcome.reasons.includes("internal_error")) {
-      if (this.idempotency.get(request.idempotencyKey) === pendingEntry) {
-        this.idempotency.delete(request.idempotencyKey);
+      if (this.idempotency.get(idempotencyKey) === pendingEntry) {
+        this.idempotency.delete(idempotencyKey);
       }
     } else {
       const doneEntry: DoneIdempotency = { fingerprint, outcome };
-      this.idempotency.set(request.idempotencyKey, doneEntry);
+      this.idempotency.set(idempotencyKey, doneEntry);
     }
     resolvePending(outcome);
     return outcome;

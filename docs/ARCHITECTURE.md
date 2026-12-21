@@ -33,12 +33,15 @@ discover_agents (MCP, src/mcpServer.ts) — Issue #15, read-only discovery
 human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
   local acceptance records consulted as explicit evidence by later evaluations
 
-participant admission registry (src/admission.ts) — Issue #87, separate from
-  evaluate_delegation: GET /federation/challenge, POST /federation/register,
-  UIA §9.1 records + §9.3 lifecycle events in an append-only local store,
-  discover_agents bounded read-only self-asserted acceptance state; profile
-  fetch via src/federationFetch.ts (HTTPS-only, pinned, bounded, no redirects)
-  and strict v0 parsing/canonical URN via src/participantProfile.ts
+participant admission registry (src/admission.ts) — Issues #87/#90, separate
+  from evaluate_delegation: GET /federation/challenge, POST /federation/register
+  (v1 inline token-gated self_asserted + v2 resolved zero-step without the
+  operator token), UIA §9.1 records + §9.3 lifecycle events in an append-only
+  local store, discover_agents bounded read-only acceptance projection with
+  identity_basis resolved/self_asserted; profile and identity-publication fetch
+  via src/federationFetch.ts (HTTPS-only, pinned, bounded, no redirects),
+  strict v0 profile parsing/canonical URN via src/participantProfile.ts and
+  identity publication parsing/binding via src/identityPublication.ts
 
 explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
   ├─ CB run A: proposed invocation   (temp workspace, --no-write)
@@ -234,23 +237,30 @@ grants no authority, satisfies no identity rule, is never self-attestation
 that used it remains explainable, audited and revocable through the UIA
 lifecycle.
 
-## Participant admission registry (Issue #87, Slice 1)
+## Participant admission registry (Issues #87/#90, Slices 1-2)
 
 Separate verifier-only path: it never issues authority, never holds a signing
 key and never affects `evaluate_delegation`, its decision vocabulary or the
 evidence statuses. It validates UIA `ParticipantRecord`/`IdentityVersionDescriptor`
 records structurally, verifies an ed25519 proof-of-possession signature over
-the RFC 8785 canonical statement (including the UIA §7.1 descriptor hash), gates
-registration behind an operator bearer token from the environment, and fetches
-the Participant Profile v0 from the participant's `home_domain` with HTTPS-only
-resolve-then-pin SSRF protections, strict JSON/schema validation, RFC 8785 JCS
-canonical hashing and size/time/content-type bounds. It persists exact UIA
-§9.1 `LocalAcceptanceRecord` plus §9.3 lifecycle events in append-only JSONL
-with a commit-intent log for crash-consistent supersession/revocation, an
-in-process commit lock and a single-writer store-directory constraint. Nonces
-(120 s, single-use, atomic, bounded) and idempotency are in-process; lifecycle
-revoke/supersede append events and never mutate the record. Acceptances are
-`self_asserted` in Slice 1 (identity publication/resolution is #89);
+the RFC 8785 canonical statement (including the UIA §7.1 descriptor hash), and
+fetches the Participant Profile v0 from the participant's `home_domain` with
+HTTPS-only resolve-then-pin SSRF protections, strict JSON/schema validation,
+RFC 8785 JCS canonical hashing and size/time/content-type bounds. Slice 2 adds
+the resolved v2 path: publication fetch from
+`/.well-known/agent-federation/identity.json` through the same fetch envelope,
+pilot binding (host, `home_domain`, `participant:<home_domain>`, record and
+descriptor ids), v2 canonical signing statement, single profile reference, and
+a 300 s positive / 60 s negative identity cache; resolved v2 registration needs
+no operator token while inline v1 stays token-only and `self_asserted`. It
+persists exact UIA §9.1 `LocalAcceptanceRecord` plus §9.3 lifecycle events in
+append-only JSONL with a commit-intent log for crash-consistent
+supersession/revocation, an in-process commit lock and a single-writer
+store-directory constraint; gateway-local discovery projection metadata
+(`identity_basis`, publication URL/digest, resolution time) lives in a separate
+append-only sidecar and never adds fields to the §9.1 record. Nonces (120 s,
+single-use, atomic, bounded), idempotency and identity caches are in-process;
+lifecycle revoke/supersede append events and never mutate the record;
 `discover_agents` exposes a bounded latest-N projection with total count; the
 operator list/revoke path is `scripts/admission.ts`. See
 [docs/FEDERATION-ADMISSION.md](FEDERATION-ADMISSION.md).

@@ -427,31 +427,39 @@ Under `demo.strict` the same store keeps its frozen pre-#24 behaviour: an
 `ACTIVE` record with grounding still upgrades an insufficient provenance, and
 regression tests pin that mechanics did not change.
 
-## Participant admission registry (Issue #87, verifier-only)
+## Participant admission registry (Issues #87/#90, verifier-only)
 
-A separate admission path records local, operator-gated acceptance of
-participants without issuing authority, tokens or credentials and without any
-gateway signing key. It uses the pinned UIA library's `LocalAcceptanceRecord`
-(§9.1) and lifecycle events (§9.3), stores them append-only under
-`data/admission/`, and exposes:
+A separate admission path records local acceptance of participants without
+issuing authority, tokens or credentials and without any gateway signing key.
+It uses the pinned UIA library's `LocalAcceptanceRecord` (§9.1) and lifecycle
+events (§9.3), stores them append-only under `data/admission/`, and exposes:
 
 - `GET /federation/challenge` — single-use nonce with a 120 s TTL and bounded
   outstanding table;
-- `POST /federation/register` — operator-gated by the
-  `GATEWAY_ADMISSION_OPERATOR_TOKEN` bearer token (closed with
-  `registration_disabled` when unset); validates presented UIA records and an
-  ed25519 proof-of-possession signature, fetches and strict-validates the
-  Participant Profile v0 from the participant's `home_domain` with SSRF-safe
-  pinning/bounds and canonical JCS hash verification, and returns the UIA §9.1
-  acceptance record (or a machine-readable refusal);
-- `discover_agents` bounded read-only `local_acceptances` state marked
-  `identity_basis: "self_asserted"` (self-declared records, not a verified
-  identity, not authority or ranking);
+- `POST /federation/register` — two paths sharing the endpoint:
+  - **resolved v2 (zero-step, no operator token):** derives `home_domain` from
+    `participant_id`, fetches the UIA `ParticipantRecord` and
+    `IdentityVersionDescriptor` from
+    `https://<home_domain>/.well-known/agent-federation/identity.json` with the
+    same SSRF-safe fetch envelope, strict-parses/validates them, applies the
+    domain/participant/version binding rule, verifies the ed25519
+    proof-of-possession signature over the v2 canonical statement including the
+    UIA §7.1 descriptor hash, takes the single declared profile reference,
+    fetches and canonical-hashes the Participant Profile v0, and returns the
+    exact UIA §9.1 record. Positive resolution cache 300 s, negative cache 60 s;
+    unreachable and unknown domains both surface as `identity_fetch_failed`;
+  - **inline v1 (deprecated pilot valve):** requires the
+    `GATEWAY_ADMISSION_OPERATOR_TOKEN` bearer token (closed with
+    `registration_disabled` when unset), validates caller-supplied UIA records
+    and the v1 proof-of-possession signature, and remains `self_asserted`;
+- `discover_agents` bounded read-only `local_acceptances` state whose discovery
+  projection carries `identity_basis` (`resolved` with publication URL, digest
+  and resolution time, or `self_asserted`); neither is authority or ranking;
 - a local operator CLI: `bun scripts/admission.ts list` / `revoke --id ... --reason ...`.
 
-`probation` is the only scope in this slice; identity publication/resolution
-(Slice 2, #89), `member`/`trusted`, multi-gateway convergence and rate-limit
-enforcement are out of scope. Full contract, reason codes, store layout and
+`probation` is the only scope; `did:web`, portable attestations,
+`member`/`trusted`, multi-gateway convergence and rate-limit enforcement are out
+of scope. Full contract, binding rule, reason codes, store layout and
 limitations: [docs/FEDERATION-ADMISSION.md](docs/FEDERATION-ADMISSION.md).
 
 ## Checks
@@ -690,8 +698,9 @@ trust token.
 | `src/trustSnapshot.ts` | #62: signed trust-config snapshots (authority, hash chain, epochs, freshness, key filtering) |
 | `src/pathGuard.ts` | byte-exact reads confined to the repository |
 | `src/liveDiscovery.ts` | #54: opt-in live Wellknown candidates (not evidence) |
-| `src/admission.ts` | #87: participant admission registry — nonce/idempotency, verification, UIA §9 records, append-only store |
-| `src/federationFetch.ts` | #87: SSRF-safe, pinned, bounded profile retrieval |
+| `src/admission.ts` | #87/#90: participant admission registry — nonce/idempotency, v1/v2 verification, identity cache, UIA §9 records, append-only store |
+| `src/identityPublication.ts` | #90: strict identity-publication v0 parsing, binding rule and profile-reference extraction |
+| `src/federationFetch.ts` | #87/#90: SSRF-safe, pinned, bounded profile and identity-publication retrieval |
 | `src/participantProfile.ts` | #87/#78: strict Participant Profile v0 parsing, schema validation and canonical JCS URN |
 | `src/assessors.ts` | assessor registry: who may vouch, and with which key |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
@@ -704,7 +713,7 @@ trust token.
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
 | `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
-| `docs/FEDERATION-ADMISSION.md` | #87: admission endpoints, fetch safety, local acceptance store and limitations |
+| `docs/FEDERATION-ADMISSION.md` | #87/#90: admission endpoints, identity publication/binding, fetch safety, local acceptance store and limitations |
 | `docs/POLICY-AS-CONTRACT.md` | the gateway checks its own policy declaration |
 | `docs/ADVERSARIAL-REVIEW.md` | an attempt to break the guarantees from the outside, and what held |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
