@@ -66,6 +66,8 @@ export const ADMISSION_SELF_ASSERTED_BASIS = "self_asserted" as const;
 export const ADMISSION_RESOLVED_BASIS = "resolved" as const;
 export const IDENTITY_POSITIVE_CACHE_TTL_MS = 300_000;
 export const IDENTITY_NEGATIVE_CACHE_TTL_MS = 60_000;
+export const MAX_IDENTITY_POSITIVE_CACHE_ENTRIES = 1024;
+export const MAX_IDENTITY_NEGATIVE_CACHE_ENTRIES = 1024;
 export const ADMISSION_OPERATOR_TOKEN_ENV = "GATEWAY_ADMISSION_OPERATOR_TOKEN";
 export const ADMISSION_CONTEXT_SCOPE = "probation";
 export const ADMISSION_POLICY_RULE_REF = "federation:admission:probation:v0.1";
@@ -1158,6 +1160,16 @@ interface NegativeIdentityCacheEntry {
   readonly expires_at: number;
 }
 
+export type IdentityResolutionStage = "fetch" | "publication" | "binding";
+
+export interface IdentityResolutionFailure {
+  readonly stage: IdentityResolutionStage;
+  /** Precise internal reason for operator logs (never returned for collapsed fetch failures). */
+  readonly reason: string;
+  /** Closed client-facing refusal reason. */
+  readonly reported: AdmissionRefusalReason;
+}
+
 export interface AdmissionRegistryOptions {
   readonly store: AdmissionStore;
   readonly uia?: UiaModule;
@@ -1168,6 +1180,12 @@ export interface AdmissionRegistryOptions {
   readonly fetchIdentityPublication?: AdmissionIdentityPublicationFetcher;
   readonly acceptingDomain?: string;
   readonly onInternalError?: (error: unknown) => void;
+  /** Operator-only observer for precise identity resolution failure reasons. */
+  readonly onIdentityResolutionFailure?: (failure: IdentityResolutionFailure) => void;
+  /** Maximum retained positive identity cache entries (default 1024). */
+  readonly maxIdentityPositiveCacheEntries?: number;
+  /** Maximum retained negative identity cache entries (default 1024). */
+  readonly maxIdentityNegativeCacheEntries?: number;
   /** Maximum challenge entries retained in memory (default MAX_OUTSTANDING_CHALLENGES). */
   readonly maxOutstandingChallenges?: number;
   /**
@@ -1206,8 +1224,11 @@ export class AdmissionRegistry {
   private readonly fetchIdentityPublication: AdmissionIdentityPublicationFetcher;
   private readonly acceptingDomain: string;
   private readonly onInternalError: ((error: unknown) => void) | undefined;
+  private readonly onIdentityResolutionFailure: ((failure: IdentityResolutionFailure) => void) | undefined;
   private readonly maxOutstandingChallenges: number;
   private readonly maxAcceptanceRecords: number;
+  private readonly maxIdentityPositiveCacheEntries: number;
+  private readonly maxIdentityNegativeCacheEntries: number;
   private readonly operatorToken: string | undefined;
   private readonly nonces = new Map<string, NonceState>();
   private readonly idempotency = new Map<string, IdempotencyEntry>();
@@ -1226,6 +1247,7 @@ export class AdmissionRegistry {
       options.fetchIdentityPublication ?? ((homeDomain: string) => fetchIdentityPublication(homeDomain));
     this.acceptingDomain = options.acceptingDomain ?? GATEWAY_DOMAIN;
     this.onInternalError = options.onInternalError;
+    this.onIdentityResolutionFailure = options.onIdentityResolutionFailure;
     const requestedMax = options.maxOutstandingChallenges ?? MAX_OUTSTANDING_CHALLENGES;
     this.maxOutstandingChallenges = Number.isFinite(requestedMax)
       ? Math.max(1, Math.floor(requestedMax))
@@ -1234,6 +1256,16 @@ export class AdmissionRegistry {
     this.maxAcceptanceRecords = Number.isFinite(requestedRecordMax)
       ? Math.max(1, Math.floor(requestedRecordMax))
       : MAX_ACCEPTANCE_RECORDS;
+    const requestedPositiveCacheMax =
+      options.maxIdentityPositiveCacheEntries ?? MAX_IDENTITY_POSITIVE_CACHE_ENTRIES;
+    this.maxIdentityPositiveCacheEntries = Number.isFinite(requestedPositiveCacheMax)
+      ? Math.max(1, Math.floor(requestedPositiveCacheMax))
+      : MAX_IDENTITY_POSITIVE_CACHE_ENTRIES;
+    const requestedNegativeCacheMax =
+      options.maxIdentityNegativeCacheEntries ?? MAX_IDENTITY_NEGATIVE_CACHE_ENTRIES;
+    this.maxIdentityNegativeCacheEntries = Number.isFinite(requestedNegativeCacheMax)
+      ? Math.max(1, Math.floor(requestedNegativeCacheMax))
+      : MAX_IDENTITY_NEGATIVE_CACHE_ENTRIES;
     this.operatorToken =
       options.operatorToken !== undefined && options.operatorToken.trim().length > 0
         ? options.operatorToken
@@ -1330,6 +1362,15 @@ export class AdmissionRegistry {
     return this.nonces.size;
   }
 
+  /** Current retained identity cache entries (expired entries swept first). */
+  identityCacheCounts(): { readonly positive: number; readonly negative: number } {
+    this.pruneIdentityCaches(this.now());
+    return {
+      positive: this.identityPositiveByKey.size,
+      negative: this.identityNegativeByDomain.size,
+    };
+  }
+
   listAcceptances(): readonly AcceptanceView[] {
     return acceptanceViews(this.store);
   }
@@ -1372,7 +1413,67 @@ export class AdmissionRegistry {
     return { ok: true, event: validatedEvent };
   }
 
+  private reportIdentityResolutionFailure(
+    stage: IdentityResolutionStage,
+    reason: string,
+    reported: AdmissionRefusalReason,
+  ): void {
+    try {
+      this.onIdentityResolutionFailure?.({ stage, reason, reported });
+    } catch {
+      // A logging sink failure must never change the refusal.
+    }
+  }
+
+  private removePositiveIdentityEntry(key: string): void {
+    const entry = this.identityPositiveByKey.get(key);
+    if (entry === undefined) return;
+    this.identityPositiveByKey.delete(key);
+    if (this.identityLatestKeyByParticipant.get(entry.participant_id) === key) {
+      this.identityLatestKeyByParticipant.delete(entry.participant_id);
+    }
+  }
+
+  /**
+   * Reclaim every expired identity cache entry, including entries whose keys
+   * are never revisited again, so TTLs are enforced independently of access.
+   */
+  private pruneIdentityCaches(now: number): void {
+    for (const [key, entry] of this.identityPositiveByKey) {
+      if (entry.expires_at <= now) this.removePositiveIdentityEntry(key);
+    }
+    for (const [domain, entry] of this.identityNegativeByDomain) {
+      if (entry.expires_at <= now) this.identityNegativeByDomain.delete(domain);
+    }
+  }
+
+  private setPositiveIdentityCache(participantId: string, resolved: ResolvedIdentity, now: number): void {
+    this.pruneIdentityCaches(now);
+    const cacheKey = `${participantId}\u0000${resolved.publication_digest}`;
+    const previousKey = this.identityLatestKeyByParticipant.get(participantId);
+    if (previousKey !== undefined) this.removePositiveIdentityEntry(previousKey);
+    if (this.identityPositiveByKey.has(cacheKey)) this.removePositiveIdentityEntry(cacheKey);
+    while (this.identityPositiveByKey.size >= this.maxIdentityPositiveCacheEntries) {
+      const oldest = this.identityPositiveByKey.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.removePositiveIdentityEntry(oldest);
+    }
+    this.identityPositiveByKey.set(cacheKey, {
+      ...resolved,
+      participant_key: cacheKey,
+      expires_at: now + IDENTITY_POSITIVE_CACHE_TTL_MS,
+    });
+    this.identityLatestKeyByParticipant.set(participantId, cacheKey);
+  }
+
   private cacheNegativeIdentity(domain: string, reason: AdmissionRefusalReason, now: number): void {
+    this.pruneIdentityCaches(now);
+    this.identityNegativeByDomain.delete(domain);
+    while (this.identityNegativeByDomain.size >= this.maxIdentityNegativeCacheEntries) {
+      const oldest = this.identityNegativeByDomain.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.identityNegativeByDomain.delete(oldest);
+    }
     this.identityNegativeByDomain.set(domain, {
       reason,
       expires_at: now + IDENTITY_NEGATIVE_CACHE_TTL_MS,
@@ -1398,10 +1499,11 @@ export class AdmissionRegistry {
     | { readonly ok: true; readonly resolved: ResolvedIdentity }
     | { readonly ok: false; readonly reason: AdmissionRefusalReason }
   > {
-    const now = this.now();
+    const startedAt = this.now();
     const derived = deriveIdentityHomeDomain(participantId);
     if (!derived.ok) return { ok: false, reason: derived.reason };
     const homeDomain = derived.homeDomain;
+    this.pruneIdentityCaches(startedAt);
 
     // Positive cache: keyed by participant_id + publication digest. The latest
     // entry per participant is looked up by its pair key; a stale entry is
@@ -1409,7 +1511,7 @@ export class AdmissionRegistry {
     const latestKey = this.identityLatestKeyByParticipant.get(participantId);
     const cachedEntry = latestKey === undefined ? undefined : this.identityPositiveByKey.get(latestKey);
     if (cachedEntry !== undefined) {
-      if (cachedEntry.expires_at > now) {
+      if (cachedEntry.expires_at > startedAt) {
         const binding = checkIdentityBinding({
           homeDomain,
           participantId,
@@ -1417,36 +1519,48 @@ export class AdmissionRegistry {
           participant: cachedEntry.participant,
           descriptor: cachedEntry.descriptor,
         });
-        if (!binding.ok) return { ok: false, reason: binding.reason };
+        if (!binding.ok) {
+          this.reportIdentityResolutionFailure("binding", binding.reason, binding.reason);
+          return { ok: false, reason: binding.reason };
+        }
         return { ok: true, resolved: cachedEntry };
       }
-      this.identityPositiveByKey.delete(latestKey as string);
-      this.identityLatestKeyByParticipant.delete(participantId);
+      this.removePositiveIdentityEntry(latestKey as string);
     }
 
-    // Negative cache: 60 s, keyed by domain. An unreachable domain and an
-    // unknown participant both surface as identity_fetch_failed (no oracle).
+    // Negative cache: 60 s, keyed by domain. It stores the collapsed
+    // client-facing reason; an unreachable domain and an unknown participant
+    // both surface as identity_fetch_failed (no oracle).
     const negative = this.identityNegativeByDomain.get(homeDomain);
     if (negative !== undefined) {
-      if (negative.expires_at > now) return { ok: false, reason: negative.reason };
+      if (negative.expires_at > startedAt) return { ok: false, reason: negative.reason };
       this.identityNegativeByDomain.delete(homeDomain);
     }
 
     const fetched: IdentityFetchResult = await this.fetchIdentityPublication(homeDomain);
+    // The TTL clock starts once the fetch has completed, not when it began.
+    const completedAt = this.now();
+    this.pruneIdentityCaches(completedAt);
     if (!fetched.ok) {
-      this.cacheNegativeIdentity(homeDomain, fetched.reason, now);
-      return { ok: false, reason: fetched.reason };
+      // Collapse every identity-resolution transport/classification failure to
+      // one client-facing reason and negative-cache entry; keep the precise
+      // reason for operator logs only.
+      this.reportIdentityResolutionFailure("fetch", fetched.reason, "identity_fetch_failed");
+      this.cacheNegativeIdentity(homeDomain, "identity_fetch_failed", completedAt);
+      return { ok: false, reason: "identity_fetch_failed" };
     }
 
     const publicationUrl = homeDomainFromPublicationUrl(fetched.url);
     if (!publicationUrl.ok) {
-      this.cacheNegativeIdentity(homeDomain, publicationUrl.reason, now);
-      return { ok: false, reason: publicationUrl.reason };
+      this.reportIdentityResolutionFailure("fetch", publicationUrl.reason, "identity_fetch_failed");
+      this.cacheNegativeIdentity(homeDomain, "identity_fetch_failed", completedAt);
+      return { ok: false, reason: "identity_fetch_failed" };
     }
 
     const parsed = parseIdentityPublication(fetched.bytes, uia);
     if (!parsed.ok) {
-      this.cacheNegativeIdentity(homeDomain, parsed.reason, now);
+      this.reportIdentityResolutionFailure("publication", parsed.reason, parsed.reason);
+      this.cacheNegativeIdentity(homeDomain, parsed.reason, completedAt);
       return { ok: false, reason: parsed.reason };
     }
 
@@ -1461,10 +1575,11 @@ export class AdmissionRegistry {
       descriptor: parsed.descriptor,
     });
     if (!binding.ok) {
+      this.reportIdentityResolutionFailure("binding", binding.reason, binding.reason);
       // Domain-level mismatches are negative-cached; a version mismatch is a
       // request-specific refusal and must not poison the domain cache.
       if (binding.reason === "identity_domain_mismatch") {
-        this.cacheNegativeIdentity(homeDomain, binding.reason, now);
+        this.cacheNegativeIdentity(homeDomain, binding.reason, completedAt);
       }
       return { ok: false, reason: binding.reason };
     }
@@ -1477,13 +1592,7 @@ export class AdmissionRegistry {
       participant: parsed.participant,
       descriptor: parsed.descriptor,
     };
-    const cacheKey = `${participantId}\u0000${parsed.publicationDigest}`;
-    this.identityPositiveByKey.set(cacheKey, {
-      ...resolved,
-      participant_key: cacheKey,
-      expires_at: now + IDENTITY_POSITIVE_CACHE_TTL_MS,
-    });
-    this.identityLatestKeyByParticipant.set(participantId, cacheKey);
+    this.setPositiveIdentityCache(participantId, resolved, completedAt);
     this.identityNegativeByDomain.delete(homeDomain);
     return { ok: true, resolved };
   }

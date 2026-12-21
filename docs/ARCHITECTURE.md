@@ -251,7 +251,9 @@ the resolved v2 path: publication fetch from
 `/.well-known/agent-federation/identity.json` through the same fetch envelope,
 pilot binding (host, `home_domain`, `participant:<home_domain>`, record and
 descriptor ids), v2 canonical signing statement, single profile reference, and
-a 300 s positive / 60 s negative identity cache; resolved v2 registration needs
+bounded 300 s positive / 60 s negative identity caches (expired entries swept,
+deterministic FIFO eviction, collapsed caller-facing fetch failures with precise
+operator-log only); resolved v2 registration needs
 no operator token while inline v1 stays token-only and `self_asserted`. It
 persists exact UIA §9.1 `LocalAcceptanceRecord` plus §9.3 lifecycle events in
 append-only JSONL with a commit-intent log for crash-consistent

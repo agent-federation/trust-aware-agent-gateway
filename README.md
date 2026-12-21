@@ -446,8 +446,10 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
     proof-of-possession signature over the v2 canonical statement including the
     UIA §7.1 descriptor hash, takes the single declared profile reference,
     fetches and canonical-hashes the Participant Profile v0, and returns the
-    exact UIA §9.1 record. Positive resolution cache 300 s, negative cache 60 s;
-    unreachable and unknown domains both surface as `identity_fetch_failed`;
+    exact UIA §9.1 record. Bounded positive resolution cache 300 s, bounded
+    negative cache 60 s; all publication fetch/classification failures and
+    unreachable/unknown domains surface to callers as `identity_fetch_failed`
+    (precise reason logged server-side only);
   - **inline v1 (deprecated pilot valve):** requires the
     `GATEWAY_ADMISSION_OPERATOR_TOKEN` bearer token (closed with
     `registration_disabled` when unset), validates caller-supplied UIA records

@@ -149,8 +149,8 @@ exception text is ever returned):
 | `participant_id_mismatch` / `identity_version_id_mismatch` | v1 presented records and request ids disagree |
 | `profile_ref_invalid` / `profile_ref_not_declared` | v1 malformed profile hash ref or missing from `declared_protocols` |
 | `identity_url_invalid` | `participant_id` does not derive a valid `participant:<home_domain>` publication URL |
-| `identity_fetch_failed` | publication fetch/transport failed; an unreachable domain and an unknown participant produce the same refusal (no oracle) |
-| `identity_publication_invalid` | publication is not strict v0 JSON (unknown field, bad format, encoding/duplicate/depth/size violation or malformed envelope) |
+| `identity_fetch_failed` | any publication fetch/classification/transport failure (redirect, private/metadata address, oversized, slow, bad media type, DNS/connection/non-200) collapses to this single caller-facing reason; the precise reason is logged server-side only, so unreachable and unknown domains are indistinguishable (no oracle) |
+| `identity_publication_invalid` | publication is not strict v0 JSON (unknown field, bad format, encoding/duplicate/depth violation or malformed envelope) |
 | `identity_domain_mismatch` | URL host, `participant_record.home_domain`, `participant_id`, participant record id and descriptor owner do not satisfy the binding rule |
 | `identity_version_mismatch` | published descriptor id differs from the requested `identity_version_id` |
 | `identity_profile_ref_missing` / `identity_profile_ref_ambiguous` | `declared_protocols` has zero or more than one `urn:agent-federation:profile:sha256:` entry on the resolved path |
@@ -267,11 +267,17 @@ digest is `urn:hash:sha256:<hex>` over the RFC 8785 JCS canonical form of the
 validated envelope (the same canonicalisation and SHA-256 primitives as the
 profile path; no second hashing or JSON scheme).
 
-Fetch failures reuse the distinct safety reasons from the shared envelope
-(`profile_redirect`, `profile_private_address`, `profile_metadata_address`,
-`profile_body_too_large`, `profile_timeout`, `profile_content_type_invalid`);
-malformed publication URLs are `identity_url_invalid` and generic transport or
-non-200 failures collapse to `identity_fetch_failed`.
+The fetch layer keeps distinct internal classifications from the shared
+envelope (`profile_redirect`, `profile_private_address`,
+`profile_metadata_address`, `profile_body_too_large`, `profile_timeout`,
+`profile_content_type_invalid`, transport/non-200 failures), but for the
+resolved registration caller and the negative cache **every** identity
+publication fetch/classification failure collapses to `identity_fetch_failed`;
+the precise reason is written to operator logs only. This keeps an
+unauthenticated resolved endpoint from becoming a DNS/network reconnaissance
+oracle for which domains exist or how they resolve. A request whose
+`participant_id` does not derive a valid publication URL is refused before any
+I/O with `identity_url_invalid`.
 
 ### Binding rule (pilot)
 
@@ -322,10 +328,18 @@ must equal the declared reference (`profile_hash_mismatch` otherwise).
 - positive identity cache: TTL **300 s**, keyed by `participant_id` +
   publication digest; a cache hit still re-checks binding, signature, profile
   and supersession, and the TTL is never extended by a hit;
-- negative cache: TTL **60 s**, keyed by domain;
+- negative cache: TTL **60 s**, keyed by domain, storing the collapsed
+  `identity_fetch_failed` refusal for transport/classification failures;
+- both caches have explicit maximum sizes (1024 entries each by default,
+  configurable on `AdmissionRegistryOptions`), sweep every expired entry on
+  insert/access regardless of whether its key is revisited, and evict the
+  oldest entry deterministically (FIFO) before insertion so the bound is never
+  exceeded; TTLs start when the fetch completes, not when it began;
 - version mismatches are request-specific and are not negative-cached;
 - an unreachable domain and an unknown participant both surface as
-  `identity_fetch_failed` (no oracle for which domains exist).
+  `identity_fetch_failed` (no oracle for which domains exist), and two
+  different fetch failure classes produce the same caller-facing response
+  while operator logs retain the precise reason.
 
 ## Profile retrieval, strict v0 parsing and fetch safety
 

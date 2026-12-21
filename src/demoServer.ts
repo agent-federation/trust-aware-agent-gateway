@@ -778,6 +778,15 @@ export function createHandler(
         exception: exceptionDetail(error),
       });
     },
+    onIdentityResolutionFailure: (failure) => {
+      safeLog(logger, {
+        route: "/federation",
+        outcome: "identity_resolution_refused",
+        stage: failure.stage,
+        reason: failure.reason,
+        reported: failure.reported,
+      });
+    },
   });
 
   // Issue #62: the rollback floor comes from the append-only ledger, so a
