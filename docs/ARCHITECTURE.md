@@ -33,6 +33,12 @@ discover_agents (MCP, src/mcpServer.ts) — Issue #15, read-only discovery
 human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
   local acceptance records consulted as explicit evidence by later evaluations
 
+participant admission registry (src/admission.ts) — Issue #87, separate from
+  evaluate_delegation: GET /federation/challenge, POST /federation/register,
+  UIA §9.1 records + §9.3 lifecycle events in an append-only local store,
+  discover_agents read-only acceptance state; profile fetch via
+  src/federationFetch.ts (HTTPS-only, pinned, bounded, no redirects)
+
 explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
   ├─ CB run A: proposed invocation   (temp workspace, --no-write)
   ├─ CB run B: reference example     (same project, temp workspace, --no-write)
@@ -226,6 +232,22 @@ grants no authority, satisfies no identity rule, is never self-attestation
 (the accepting domain is the gateway's local demo anchor), and every decision
 that used it remains explainable, audited and revocable through the UIA
 lifecycle.
+
+## Participant admission registry (Issue #87, Slice 1)
+
+Separate verifier-only path: it never issues authority, never holds a signing
+key and never affects `evaluate_delegation`, its decision vocabulary or the
+evidence statuses. It validates UIA `ParticipantRecord`/`IdentityVersionDescriptor`
+records structurally, verifies an ed25519 proof-of-possession signature over
+the RFC 8785 canonical statement (including the UIA §7.1 descriptor hash),
+fetches the opaque profile from the participant's `home_domain` with HTTPS-only
+resolve-then-pin SSRF protections and bounds, verifies its bytes against
+`profileHashRef`, and persists exact UIA §9.1 `LocalAcceptanceRecord` plus §9.3
+lifecycle events in append-only JSONL. Nonces (120 s, single-use, atomic) and
+idempotency are in-process; lifecycle revoke/supersede append events and never
+mutate the record. `discover_agents` exposes local acceptance state read-only;
+the operator list/revoke path is `scripts/admission.ts`. See
+[docs/FEDERATION-ADMISSION.md](FEDERATION-ADMISSION.md).
 
 ## Determinism and reproducibility
 

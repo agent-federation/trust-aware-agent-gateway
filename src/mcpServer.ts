@@ -11,6 +11,13 @@ import {
   DISCOVERY_LIMITATIONS,
   searchLiveCandidates,
 } from "./adapters/wellknownLive.js";
+import {
+  type AcceptanceView,
+  type AdmissionStore,
+  acceptanceViews,
+  DEFAULT_ADMISSION_STORE_DIR,
+  FileAdmissionStore,
+} from "./admission.js";
 import { formatConformance } from "./conformance.js";
 import { evaluateDelegation } from "./orchestrator.js";
 
@@ -98,10 +105,35 @@ export interface GatewayServerOptions {
    */
   readonly cbRepoRoot?: string;
   readonly uiaRoot?: string;
+  /**
+   * Local acceptance store exposed read-only by `discover_agents` (Issue #87).
+   * Defaults to the gateway's local `data/admission` store; tests inject a
+   * memory or temporary store.
+   */
+  readonly admissionStore?: AdmissionStore;
+}
+
+/** Standing caveat attached to local acceptance state in discovery output. */
+export const LOCAL_ACCEPTANCE_LIMITATION =
+  "Local acceptances are local UIA LocalAcceptanceRecords: recognition in a context, not authority, not a grant, and not discovery ranking.";
+
+function localAcceptanceExposure(store: AdmissionStore): {
+  readonly local_acceptances: readonly AcceptanceView[] | null;
+  readonly limitation: string | null;
+} {
+  try {
+    return { local_acceptances: acceptanceViews(store), limitation: null };
+  } catch {
+    return {
+      local_acceptances: null,
+      limitation: "Local acceptance state is unavailable: the local acceptance store could not be read.",
+    };
+  }
 }
 
 export function createGatewayServer(options: GatewayServerOptions = {}): McpServer {
   const liveSearch = options.liveSearch ?? searchLiveCandidates;
+  const admissionStore = options.admissionStore ?? new FileAdmissionStore(DEFAULT_ADMISSION_STORE_DIR);
   const server = new McpServer({ name: GATEWAY_NAME, version: GATEWAY_VERSION });
   server.registerTool(
     "evaluate_delegation",
@@ -170,11 +202,19 @@ export function createGatewayServer(options: GatewayServerOptions = {}): McpServ
       title: "Discover candidate agents (read-only)",
       description:
         "Search the Wellknown index for live candidate agents/tools with evidence labels " +
-        "(declared publisher metadata vs observed liveness). Discovery context for a human: " +
+        "(declared publisher metadata vs observed liveness). Also exposes local acceptance " +
+        "state read-only (local recognition, not authority). Discovery context for a human: " +
         "ranking is not trust, and this tool never selects targets for evaluate_delegation.",
       inputSchema: DiscoverInputSchema,
     },
     async (input: DiscoverInput) => {
+      const exposure = localAcceptanceExposure(admissionStore);
+      const limitations = [
+        ...DISCOVERY_LIMITATIONS,
+        LOCAL_ACCEPTANCE_LIMITATION,
+        ...(exposure.limitation === null ? [] : [exposure.limitation]),
+      ];
+      const localAcceptances = exposure.local_acceptances;
       // Live discovery is opt-in like the smoke: without the flag the tool
       // returns an explicit unavailable state instead of touching the network.
       if (process.env.GATEWAY_WELLKNOWN_LIVE !== "1") {
@@ -185,7 +225,8 @@ export function createGatewayServer(options: GatewayServerOptions = {}): McpServ
               text: JSON.stringify({
                 outcome: "unavailable",
                 reason: "Live discovery is disabled; set GATEWAY_WELLKNOWN_LIVE=1 to opt in.",
-                limitations: DISCOVERY_LIMITATIONS,
+                limitations,
+                local_acceptances: localAcceptances,
               }),
             },
           ],
@@ -200,7 +241,8 @@ export function createGatewayServer(options: GatewayServerOptions = {}): McpServ
               text: JSON.stringify({
                 outcome: outcome.kind,
                 reason: outcome.reason,
-                limitations: DISCOVERY_LIMITATIONS,
+                limitations,
+                local_acceptances: localAcceptances,
               }),
             },
           ],
@@ -214,7 +256,8 @@ export function createGatewayServer(options: GatewayServerOptions = {}): McpServ
               {
                 outcome: "candidates",
                 candidates: outcome.candidates,
-                limitations: DISCOVERY_LIMITATIONS,
+                limitations,
+                local_acceptances: localAcceptances,
               },
               null,
               2,

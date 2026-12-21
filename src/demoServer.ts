@@ -23,6 +23,18 @@ import path from "node:path";
 // hosted demo. Imported here rather than in liveDiscovery because the MCP surface
 // is a demo concern, not part of the evaluation path.
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { loadUia } from "./adapters/uiaAdapter.js";
+import {
+  ADMISSION_REFUSAL_REASONS,
+  type AdmissionProfileFetcher,
+  type AdmissionRefusal,
+  AdmissionRegistry,
+  type AdmissionStore,
+  admissionRefusalHttpStatus,
+  admissionRefusalMessage,
+  DEFAULT_ADMISSION_STORE_DIR,
+  FileAdmissionStore,
+} from "./admission.js";
 import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from "./assessors.js";
 import {
   FileAuditLedger,
@@ -66,6 +78,8 @@ export const MAX_REQUEST_BYTES = 16 * 1024;
  * authorizes the content, not the size.
  */
 export const MAX_TRUST_SNAPSHOT_BYTES = 64 * 1024;
+/** Upper bound for one POST /federation/register body (request + UIA records). */
+export const MAX_ADMISSION_BODY_BYTES = 64 * 1024;
 /** Upper bound for invocations in one request; the UI sends one. */
 export const MAX_INVOCATIONS = 8;
 export const MAX_INVOCATION_ID_LENGTH = 64;
@@ -211,6 +225,8 @@ export interface DemoServerOptions {
   readonly checkoutCacheDir?: string;
   /** Repo-relative path of the trust-config snapshot. Default: fixtures/trust-snapshot.json. */
   readonly trustSnapshotPath?: string;
+  /** Directory of the local acceptance store (Issue #87). Default: data/admission. */
+  readonly admissionStoreDir?: string;
   /**
    * TEST SEAM: an authority set whose private halves a test controls, so a
    * hot-reload can be exercised end to end. Production omits it and the pinned
@@ -545,6 +561,12 @@ export interface DemoServerDeps {
    */
   readonly persistTrustSnapshot?: (entry: TrustSnapshotHeadEntry, ledgerPath: string) => void;
   readonly auditView?: (ledgerPath: string, tail: number) => AuditView;
+  /** Local acceptance store for admission and `discover_agents` visibility. */
+  readonly admissionStore?: AdmissionStore;
+  /** Clock injection for admission challenges/decisions (tests). */
+  readonly admissionNow?: () => number;
+  /** Profile fetch injection for admission tests (never needed in production). */
+  readonly profileFetch?: AdmissionProfileFetcher;
 }
 
 export interface DemoServer {
@@ -733,6 +755,21 @@ export function createHandler(
    */
   const runtimeNow = (): number => options.now ?? Date.now();
   const trustSource = options.trustSnapshotPath ?? DEFAULT_TRUST_SNAPSHOT_PATH;
+  const admissionStore =
+    deps.admissionStore ?? new FileAdmissionStore(options.admissionStoreDir ?? DEFAULT_ADMISSION_STORE_DIR);
+  const admission = new AdmissionRegistry({
+    store: admissionStore,
+    uiaProvider: () => loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot }),
+    now: deps.admissionNow ?? runtimeNow,
+    ...(deps.profileFetch === undefined ? {} : { fetchProfile: deps.profileFetch }),
+    onInternalError: (error) => {
+      safeLog(logger, {
+        route: "/federation",
+        outcome: "internal_error",
+        exception: exceptionDetail(error),
+      });
+    },
+  });
 
   // Issue #62: the rollback floor comes from the append-only ledger, so a
   // restart does not reset it. An equivocation (two digests at one epoch) is
@@ -879,6 +916,20 @@ export function createHandler(
 
   const toResponse = (result: HttpResult): Response =>
     new Response(result.body, { status: result.status, headers: result.headers });
+
+  /** Machine-readable admission refusal: static message, never exception text. */
+  function admissionRefusalResponse(outcome: AdmissionRefusal): Response {
+    const reasons = outcome.reasons.filter((reason): reason is (typeof ADMISSION_REFUSAL_REASONS)[number] =>
+      (ADMISSION_REFUSAL_REASONS as readonly string[]).includes(reason),
+    );
+    const primary = reasons[0] ?? "internal_error";
+    return toResponse(
+      failure(admissionRefusalHttpStatus(primary), primary, admissionRefusalMessage(primary), {
+        reasons: reasons.length > 0 ? reasons : ["internal_error"],
+        ...(outcome.problems === undefined ? {} : { problems: [...outcome.problems] }),
+      }),
+    );
+  }
 
   async function handleEvaluate(request: Request, requestId: string): Promise<Response> {
     const startedAt = Date.now();
@@ -1283,6 +1334,44 @@ export function createHandler(
           );
         }
       }
+      // Issue #87: participant admission registry (separate verifier-only path).
+      // Not part of evaluate_delegation; no authority, token or signing key is
+      // ever issued by these routes.
+      if (route === "/federation/challenge") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        return toResponse(json(200, admission.issueChallenge()));
+      }
+      if (route === "/federation/register") {
+        if (method !== "POST") {
+          return toResponse(failure(405, "method_not_allowed", "POST only."));
+        }
+        const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+        if (mediaType !== "application/json") {
+          return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
+        }
+        const body = await readBoundedBody(request, MAX_ADMISSION_BODY_BYTES);
+        if (!body.ok) {
+          return toResponse(
+            failure(
+              413,
+              "request_too_large",
+              `Request body exceeds ${String(MAX_ADMISSION_BODY_BYTES)} bytes.`,
+            ),
+          );
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(body.text);
+        } catch {
+          return toResponse(failure(400, "invalid_json", "Request body is not valid JSON."));
+        }
+        const outcome = await admission.register(parsed);
+        if (!outcome.ok) return admissionRefusalResponse(outcome);
+        return toResponse(json(200, outcome.record));
+      }
+
       // Streamable-HTTP MCP surface (same tools as the stdio server).
       //
       // Stateless by design: no session id, so nothing accumulates per client —
@@ -1312,6 +1401,7 @@ export function createHandler(
         const mcpServer = createMcpGatewayServer({
           cbRepoRoot: options.cbRepoRoot,
           uiaRoot: options.uiaRoot,
+          admissionStore,
         });
         // `enableJsonResponse`: answer each JSON-RPC request with a plain JSON
         // body instead of an SSE stream. Streaming buys nothing for a stateless
