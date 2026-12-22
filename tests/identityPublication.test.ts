@@ -1,5 +1,5 @@
 // Identity publication v0 parsing, binding and profile-reference tests
-// (Issue #89/#90, Slice 2).
+// (Issues #89/#90 Slice 2, #92 Slice 3 profile_ref adoption).
 
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ import {
   type IdentityPublicationFailureReason,
   parseIdentityPublication,
 } from "../src/identityPublication.js";
-import { profileBytesOf } from "../src/participantProfile.js";
+import { canonicalProfileFromBytes, profileBytesOf } from "../src/participantProfile.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
@@ -32,6 +32,31 @@ const HOME_DOMAIN = "participant.example";
 const PARTICIPANT_ID = `participant:${HOME_DOMAIN}`;
 const VERSION_ID = "idv:participant.example@1";
 const PROFILE_REF = `urn:agent-federation:profile:sha256:${"a".repeat(64)}`;
+const PROFILE_TEXT =
+  '{"profile_version":"0.1.0","role":"worker","capabilities":[],"interfaces":[],"constraints":{}}';
+const PROFILE_DOCUMENT = canonicalProfileFromBytes(profileBytesOf(PROFILE_TEXT));
+if (!PROFILE_DOCUMENT.ok) throw new Error("test fixture profile invalid");
+const PROFILE_REFERENCE = {
+  media_type: "application/json",
+  canonicalization: "RFC8785-JCS",
+  hash: { algorithm: "sha256", value: PROFILE_DOCUMENT.sha256 },
+} as const;
+
+function projectedDescriptorHash(descriptorValue: Record<string, unknown>, version: "v1" | "v2"): string {
+  const base = {
+    id: descriptorValue.id,
+    participant_id: descriptorValue.participant_id,
+    version_label: descriptorValue.version_label,
+    version_scheme: descriptorValue.version_scheme,
+    declared_protocols: descriptorValue.declared_protocols,
+    public_credentials: descriptorValue.public_credentials,
+    lineage: descriptorValue.lineage,
+    published_at: descriptorValue.published_at,
+  };
+  const projection = version === "v1" ? base : { ...base, profile_ref: descriptorValue.profile_ref };
+  const hex = createHash("sha256").update(canonicalizeToBytes(projection)).digest("hex");
+  return `urn:hash:sha256:${hex}`;
+}
 
 function requireUia(): UiaModule {
   if (uia === null) throw new Error("UIA checkout unavailable");
@@ -158,6 +183,83 @@ describe("identity publication strict parsing", () => {
       .digest("hex");
     expect(parsed.publicationDigest).toBe(`urn:hash:sha256:${expectedHex}`);
   });
+
+  uiaTest(
+    "profile_ref descriptor validates, hashes with Projection v2, and v1 stays on Projection v1",
+    () => {
+      const library = requireUia();
+      const legacyDescriptor = descriptor();
+      const profileRefDescriptor = descriptor({
+        declared_protocols: ["mcp"],
+        profile_ref: PROFILE_REFERENCE,
+      });
+
+      const legacyParsed = parseIdentityPublication(
+        publicationBytes(publicationEnvelope(participantRecord(), legacyDescriptor)),
+        library,
+      );
+      expect(legacyParsed.ok).toBe(true);
+      if (!legacyParsed.ok) return;
+      expect(legacyParsed.descriptor.profile_ref).toBeUndefined();
+      const expectedV1 = projectedDescriptorHash(legacyDescriptor, "v1");
+      expect(legacyParsed.descriptorHash).toBe(expectedV1);
+
+      const profileRefParsed = parseIdentityPublication(
+        publicationBytes(publicationEnvelope(participantRecord(), profileRefDescriptor)),
+        library,
+      );
+      expect(profileRefParsed.ok).toBe(true);
+      if (!profileRefParsed.ok) return;
+      expect(profileRefParsed.descriptor.profile_ref).toEqual(PROFILE_REFERENCE);
+      const expectedV2 = projectedDescriptorHash(profileRefDescriptor, "v2");
+      expect(profileRefParsed.descriptorHash).toBe(expectedV2);
+      expect(expectedV2).not.toBe(projectedDescriptorHash(profileRefDescriptor, "v1"));
+    },
+  );
+
+  uiaTest(
+    "profile_ref and the legacy URN are mutually exclusive and malformed profile_ref is refused",
+    () => {
+      const library = requireUia();
+      const bothBytes = publicationBytes(
+        publicationEnvelope(
+          participantRecord(),
+          descriptor({
+            declared_protocols: ["mcp", PROFILE_REF],
+            profile_ref: PROFILE_REFERENCE,
+          }),
+        ),
+      );
+      expect(parseIdentityPublication(bothBytes, library)).toEqual({
+        ok: false,
+        reason: "identity_descriptor_invalid",
+      });
+
+      for (const malformed of [
+        { ...PROFILE_REFERENCE, uri: "https://participant.example/profile.json" },
+        { ...PROFILE_REFERENCE, hash: { algorithm: "sha256", value: "A".repeat(64) } },
+        {
+          ...PROFILE_REFERENCE,
+          hash: { algorithm: "sha256", value: "not-hex" },
+        },
+        { ...PROFILE_REFERENCE, media_type: "text/plain" },
+        { ...PROFILE_REFERENCE, canonicalization: "RAW" },
+        { ...PROFILE_REFERENCE, hash: { algorithm: "md5", value: "a".repeat(64) } },
+      ]) {
+        expect(
+          parseIdentityPublication(
+            publicationBytes(
+              publicationEnvelope(
+                participantRecord(),
+                descriptor({ declared_protocols: ["mcp"], profile_ref: malformed }),
+              ),
+            ),
+            library,
+          ),
+        ).toEqual({ ok: false, reason: "identity_descriptor_invalid" });
+      }
+    },
+  );
 
   uiaTest("unknown fields, bad format, duplicate keys, depth, encoding and size are refused", () => {
     const library = requireUia();
@@ -301,25 +403,73 @@ describe("identity binding rule", () => {
 });
 
 describe("identity descriptor profile reference", () => {
-  test("requires exactly one well-formed profile hash reference in declared_protocols", () => {
-    expect(extractIdentityProfileRef(["mcp", PROFILE_REF])).toEqual({
+  test("legacy urn requires exactly one well-formed profile hash reference in declared_protocols", () => {
+    expect(extractIdentityProfileRef({ declared_protocols: ["mcp", PROFILE_REF] })).toEqual({
       ok: true,
       profileHashRef: PROFILE_REF,
     });
-    expect(extractIdentityProfileRef(["mcp"])).toEqual({
+    expect(extractIdentityProfileRef({ declared_protocols: ["mcp"] })).toEqual({
       ok: false,
       reason: "identity_profile_ref_missing",
     });
     expect(
-      extractIdentityProfileRef([PROFILE_REF, `urn:agent-federation:profile:sha256:${"b".repeat(64)}`]),
+      extractIdentityProfileRef({
+        declared_protocols: [PROFILE_REF, `urn:agent-federation:profile:sha256:${"b".repeat(64)}`],
+      }),
     ).toEqual({ ok: false, reason: "identity_profile_ref_ambiguous" });
-    expect(extractIdentityProfileRef([PROFILE_REF, PROFILE_REF])).toEqual({
+    expect(extractIdentityProfileRef({ declared_protocols: [PROFILE_REF, PROFILE_REF] })).toEqual({
       ok: false,
       reason: "identity_profile_ref_ambiguous",
     });
-    expect(extractIdentityProfileRef(["urn:agent-federation:profile:sha256:not-hex"])).toEqual({
+    expect(
+      extractIdentityProfileRef({ declared_protocols: ["urn:agent-federation:profile:sha256:not-hex"] }),
+    ).toEqual({
       ok: false,
       reason: "profile_ref_invalid",
     });
+  });
+
+  test("profile_ref and the legacy URN mapping produce the same profile hash reference for the same bytes", () => {
+    const legacy = extractIdentityProfileRef({
+      declared_protocols: ["mcp", PROFILE_DOCUMENT.urn],
+    });
+    const normative = extractIdentityProfileRef({
+      declared_protocols: ["mcp"],
+      profile_ref: PROFILE_REFERENCE,
+    });
+    expect(normative).toEqual({ ok: true, profileHashRef: PROFILE_DOCUMENT.urn });
+    expect(normative).toEqual(legacy);
+    expect(PROFILE_REFERENCE.hash.value).toBe(PROFILE_DOCUMENT.sha256);
+  });
+
+  test("malformed profile_ref is profile_ref_invalid and both sources are ambiguous", () => {
+    for (const malformed of [
+      { ...PROFILE_REFERENCE, uri: "https://participant.example/profile.json" },
+      { ...PROFILE_REFERENCE, hash: { algorithm: "sha256", value: "A".repeat(64) } },
+      { ...PROFILE_REFERENCE, hash: { algorithm: "sha256", value: "not-hex" } },
+      { ...PROFILE_REFERENCE, media_type: "text/plain" },
+      { ...PROFILE_REFERENCE, canonicalization: "RAW" },
+      { ...PROFILE_REFERENCE, hash: { algorithm: "md5", value: "a".repeat(64) } },
+    ]) {
+      expect(extractIdentityProfileRef({ profile_ref: malformed })).toEqual({
+        ok: false,
+        reason: "profile_ref_invalid",
+      });
+    }
+    expect(
+      extractIdentityProfileRef({
+        declared_protocols: ["mcp", PROFILE_REF],
+        profile_ref: PROFILE_REFERENCE,
+      }),
+    ).toEqual({ ok: false, reason: "identity_profile_ref_ambiguous" });
+  });
+
+  test("an explicit undefined profile_ref is treated as absent and uses the legacy alias", () => {
+    expect(
+      extractIdentityProfileRef({
+        declared_protocols: ["mcp", PROFILE_REF],
+        profile_ref: undefined,
+      }),
+    ).toEqual({ ok: true, profileHashRef: PROFILE_REF });
   });
 });

@@ -444,9 +444,12 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
     same SSRF-safe fetch envelope, strict-parses/validates them, applies the
     domain/participant/version binding rule, verifies the ed25519
     proof-of-possession signature over the v2 canonical statement including the
-    UIA §7.1 descriptor hash, takes the single declared profile reference,
-    fetches and canonical-hashes the Participant Profile v0, and returns the
-    exact UIA §9.1 record. Bounded positive resolution cache 300 s, bounded
+    UIA §7.1/§7.3 descriptor hash (Projection v2 when `profile_ref` is present),
+    uses the descriptor's `profile_ref` (or, during the deprecation window, the
+    single legacy profile URN in `declared_protocols`, removed in the next major
+    revision of UIA-CORE-001), fetches and
+    canonical-hashes the Participant Profile v0, and returns the exact UIA §9.1
+    record. Bounded positive resolution cache 300 s, bounded
     negative cache 60 s; all publication fetch/classification failures and
     unreachable/unknown domains surface to callers as `identity_fetch_failed`
     (precise reason logged server-side only);
@@ -502,7 +505,7 @@ network, so it never gates a push.
 |---|---|---|
 | Bun | 1.4.2 (`packageManager`) | CI/runtime parity |
 | Contract Builder | `feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33` (`main` inside the build window) | engine `0.1.0`; submission pin per Issue #21 (previously `6f0d906e` at Slice 6, re-pinned for CI [#356](https://github.com/agent-federation/contract-builder/pull/356), [#357](https://github.com/agent-federation/contract-builder/pull/357)) |
-| UIA | `ffe2e91c033100c84ecf6414ab180a45b32ed058` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.3.3; re-pinned for CI ([#92](https://github.com/agent-federation/uia/pull/92)) |
+| UIA | `be0b5c49f54c6219ff4aef68bf7b128f41bc135c` | `uia-core-001-refimpl` 0.1.0, CORE-001 rev 0.4.0 (`profile_ref`, Projection v2); re-pinned for Slice 3 ([uia#100](https://github.com/agent-federation/uia/pull/100); previously `ffe2e91` rev 0.3.3) |
 | MCP SDK | `@modelcontextprotocol/sdk` 1.32.2 | locked via `bun.lock` |
 | Wellknown | fixture bundle only (core demo) | live smoke opt-in via `GATEWAY_WELLKNOWN_LIVE=1`; docs revalidated 2026-12-12 (API v1 shapes, anonymous 30 req/min) |
 
@@ -715,7 +718,7 @@ trust token.
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
 | `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
-| `docs/FEDERATION-ADMISSION.md` | #87/#90: admission endpoints, identity publication/binding, fetch safety, local acceptance store and limitations |
+| `docs/FEDERATION-ADMISSION.md` | #87/#90/#92: admission endpoints, identity publication/binding, `profile_ref`/URN alias, fetch safety, local acceptance store and limitations |
 | `docs/POLICY-AS-CONTRACT.md` | the gateway checks its own policy declaration |
 | `docs/ADVERSARIAL-REVIEW.md` | an attempt to break the guarantees from the outside, and what held |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |

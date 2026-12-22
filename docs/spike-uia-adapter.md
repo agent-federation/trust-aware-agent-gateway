@@ -4,6 +4,10 @@ Spike report for Issue #5 Slice 3. All cases verified by loading the real UIA
 reference library in-process (`../uia/src/index.ts`) with Bun and running the
 frozen `demo.strict` proof evaluation.
 
+> **Later pin:** Slice 3 (Issue #92) moves the UIA pin in `docs/pins.json` to
+> `be0b5c4` (CORE-001 rev 0.4.0, `profile_ref` / Projection v2). This section
+> records the 2026-12-12 spike revision; `docs/pins.json` is authoritative.
+
 ## UIA revision at spike time
 
 - Checkout `../uia`, `main` at commit `ffe2e91c033100c84ecf6414ab180a45b32ed058`,

@@ -611,7 +611,7 @@ function reproducibilityMetadata(
   return {
     gatewaySource: "trust-aware-agent-gateway (this checkout; pinned at submission)",
     cbSource: "contract-builder (pinned SHA at build-window start; see docs/spike-cb-adapter.md)",
-    uiaSource: "uia ffe2e91 rev 0.3.3 (pinned at submission; see docs/spike-uia-adapter.md)",
+    uiaSource: "uia be0b5c4 rev 0.4.0 (pinned in docs/pins.json; see docs/spike-uia-adapter.md)",
     wellknownSource: "wellknown-fixture (no network in this MVP)",
     // Issue #22: trust anchors are data. The decision names the registry it was
     // read from and the ids that were allowed to vouch, so a decision is

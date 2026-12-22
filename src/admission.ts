@@ -8,15 +8,17 @@
 //
 // Registration verifies:
 // - structural validity of the presented UIA ParticipantRecord (§3.1) and
-//   IdentityVersionDescriptor (§3.2) using the pinned UIA validators;
+//   IdentityVersionDescriptor (§3.2, including profile_ref §3.2.1) using the
+//   pinned UIA validators;
 // - the participant/identity ids agree with the request and with each other;
-// - the descriptor's UIA §7.1 hash (computed by the library, never a second
+// - the descriptor's UIA §7.1/§7.3 hash (computed by the library, never a second
 //   scheme) is part of the signed statement;
 // - a proof-of-possession signature by an ed25519 key from the descriptor's
 //   `public_credentials` with an AUTHENTICATION/SIGNING usage and valid time;
 // - the Participant Profile v0 at the participant home_domain's fixed path,
 //   fetched with the SSRF-safe fetcher, strictly parsed/schema-validated and
-//   hashed over its RFC 8785 JCS canonical form against `profileHashRef`;
+//   hashed over its RFC 8785 JCS canonical form against the descriptor's
+//   `profile_ref.hash.value` when present, or the legacy profile URN alias;
 // - the operator bearer-token gate (`registration_disabled` when no token is
 //   configured); Slice 1 acceptances are self-asserted, not identity-resolved.
 //
@@ -143,7 +145,8 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   participant_id_mismatch: "The participant_id does not match the presented UIA records.",
   identity_version_id_mismatch:
     "The identity_version_id does not match the presented UIA identity descriptor.",
-  profile_ref_invalid: "The profileHashRef is not a content-addressed profile reference.",
+  profile_ref_invalid:
+    "The profile reference is not a content-addressed profile reference (profile_ref or profileHashRef).",
   profile_ref_not_declared: "The profileHashRef is not declared in declared_protocols.",
   identity_url_invalid: "The participant_id does not identify a valid home_domain publication URL.",
   identity_fetch_failed: "The identity publication could not be fetched; the participant is not resolved.",
@@ -152,9 +155,8 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   identity_version_mismatch:
     "The published identity descriptor id does not match the requested identity_version_id.",
   identity_profile_ref_missing:
-    "The identity descriptor does not declare one profile hash reference in declared_protocols.",
-  identity_profile_ref_ambiguous:
-    "The identity descriptor declares more than one profile hash reference in declared_protocols.",
+    "The identity descriptor does not declare a profile reference (profile_ref or a legacy URN in declared_protocols).",
+  identity_profile_ref_ambiguous: "The identity descriptor declares more than one profile reference source.",
   no_verification_key:
     "No usable ed25519 key in the descriptor's public_credentials can verify the registration.",
   signature_invalid: "The registration proof-of-possession signature is invalid.",
@@ -171,7 +173,8 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   profile_body_too_large: "The profile response exceeds the bounded body size.",
   profile_timeout: "The profile fetch exceeded the bounded time budget.",
   profile_fetch_failed: "The profile could not be fetched.",
-  profile_hash_mismatch: "The fetched profile canonical form does not hash to profileHashRef.",
+  profile_hash_mismatch:
+    "The fetched profile canonical form does not hash to the descriptor's profile reference.",
   admission_store_full: "The local acceptance store has reached its configured record bound.",
   acceptance_not_found: "The acceptance_id is not present in the local acceptance store.",
   acceptance_already_terminated: "The acceptance is already in a terminal lifecycle state.",
@@ -1646,10 +1649,7 @@ export class AdmissionRegistry {
         return finishRefusal("signature_invalid");
       }
 
-      const declared = Array.isArray(resolved.descriptor.declared_protocols)
-        ? resolved.descriptor.declared_protocols
-        : [];
-      const profileRefResult = extractIdentityProfileRef(declared);
+      const profileRefResult = extractIdentityProfileRef(resolved.descriptor);
       if (!profileRefResult.ok) return finishRefusal(profileRefResult.reason);
 
       const fetchedProfile = await this.fetchProfile(derived.homeDomain);
@@ -1742,12 +1742,27 @@ export class AdmissionRegistry {
       if (descriptor.id !== request.identity_version_id) {
         return finishRefusal("identity_version_id_mismatch");
       }
+      const declared = Array.isArray(descriptor.declared_protocols) ? descriptor.declared_protocols : [];
+      // The inline request-level profileHashRef remains required by the v1
+      // wire shape and is signed/fingerprinted, so its shape is always checked
+      // even when descriptor.profile_ref supersedes its value.
       if (!isProfileHashRef(request.profileHashRef)) {
         return finishRefusal("profile_ref_invalid");
       }
-      const declared = Array.isArray(descriptor.declared_protocols) ? descriptor.declared_protocols : [];
-      if (!declared.includes(request.profileHashRef)) {
-        return finishRefusal("profile_ref_not_declared");
+      let profileHashRef: string;
+      if (descriptor.profile_ref !== undefined) {
+        // profile_ref (CORE-001 Rev 0.4.0 §3.2.1) is authoritative when
+        // present. The inline request-level profileHashRef stays in the v1
+        // signed statement only for wire compatibility (deprecated residue);
+        // it is shape-validated above but its value is not consulted.
+        const profileRefResult = extractIdentityProfileRef(descriptor);
+        if (!profileRefResult.ok) return finishRefusal(profileRefResult.reason);
+        profileHashRef = profileRefResult.profileHashRef;
+      } else {
+        if (!declared.includes(request.profileHashRef)) {
+          return finishRefusal("profile_ref_not_declared");
+        }
+        profileHashRef = request.profileHashRef;
       }
       let descriptorHash: string;
       try {
@@ -1783,7 +1798,7 @@ export class AdmissionRegistry {
       if (!fetched.ok) return finishRefusal(fetched.reason);
       const canonicalProfile = canonicalProfileFromBytes(fetched.bytes);
       if (!canonicalProfile.ok) return finishRefusal(canonicalProfile.reason);
-      if (canonicalProfile.urn !== request.profileHashRef) {
+      if (canonicalProfile.urn !== profileHashRef) {
         return finishRefusal("profile_hash_mismatch");
       }
 
