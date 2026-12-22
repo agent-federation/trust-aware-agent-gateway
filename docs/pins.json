@@ -6,9 +6,9 @@
     "note": "submission pin (2026-12-12, inside the build window), per Issue #21; previously 6f0d906e at Slice 6, re-pinned for CI (#356: test-friendly checkout, #357: no cached install tree)"
   },
   "uia": {
-    "sha": "ffe2e91c033100c84ecf6414ab180a45b32ed058",
+    "sha": "be0b5c49f54c6219ff4aef68bf7b128f41bc135c",
     "package": "uia-core-001-refimpl 0.1.0",
-    "revision": "0.3.3"
+    "revision": "0.4.0"
   },
   "mcpSdk": "@modelcontextprotocol/sdk 1.32.2",
   "wellknown": "fixture bundle only (fixtures/wellknown/observations.json); no network"

@@ -1,4 +1,4 @@
-// Participant admission registry tests (Issue #87, Slice 1).
+// Participant admission registry tests (Issue #87 Slice 1, #90 Slice 2, #92 Slice 3).
 //
 // Exercises the real pinned UIA library for structural validation, §7.1
 // descriptor hashing, §9.1 acceptance records and §9.3 lifecycle transitions.
@@ -71,6 +71,11 @@ const PROFILE_BYTES = profileBytesOf(PROFILE_TEXT);
 const PROFILE_DIGEST = canonicalProfileFromBytes(PROFILE_BYTES);
 if (!PROFILE_DIGEST.ok) throw new Error("test fixture profile invalid");
 const PROFILE_HASH_REF = PROFILE_DIGEST.urn;
+const PROFILE_REFERENCE = {
+  media_type: "application/json",
+  canonicalization: "RFC8785-JCS",
+  hash: { algorithm: "sha256", value: PROFILE_DIGEST.sha256 },
+} as const;
 const OPERATOR_TOKEN = "test-operator-token";
 const OPERATOR_AUTH = `Bearer ${OPERATOR_TOKEN}`;
 const RESOLVED_DOMAIN = "resolved.example";
@@ -647,6 +652,68 @@ describe("admission acceptance records and persistence", () => {
       expect(outcome.ok).toBe(true);
     },
   );
+
+  uiaTest("profile_ref registers inline and is the authoritative reference when present", async () => {
+    const legacyHarness = makeHarness();
+    const legacy = await registerWithChallenge(legacyHarness, { idempotencyKey: "legacy-parity" });
+    expect(legacy.outcome.ok).toBe(true);
+    if (!legacy.outcome.ok) return;
+
+    const profileRefDescriptor = descriptorFor({
+      declared_protocols: ["mcp"],
+      profile_ref: PROFILE_REFERENCE,
+    });
+    const modernHarness = makeHarness();
+    const modern = await registerWithChallenge(modernHarness, {
+      identity_version_descriptor: profileRefDescriptor,
+      // The legacy request-level field is kept for the v1 wire signature, but
+      // profile_ref is authoritative when present.
+      profileHashRef: `urn:agent-federation:profile:sha256:${"c".repeat(64)}`,
+      idempotencyKey: "profile-ref-inline",
+    });
+    expect(modern.outcome.ok).toBe(true);
+    if (!modern.outcome.ok) return;
+    expect(Object.keys(modern.outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
+    expect(modern.outcome.record.subject_version_id).toBe(VERSION_ID);
+    expect(modernHarness.fetchCalls()).toBe(1);
+    expect(legacy.outcome.record.subject_version_id).toBe(modern.outcome.record.subject_version_id);
+    expect(PROFILE_REFERENCE.hash.value).toBe(PROFILE_DIGEST.sha256);
+    expect(`urn:agent-federation:profile:sha256:${PROFILE_REFERENCE.hash.value}`).toBe(PROFILE_HASH_REF);
+  });
+
+  uiaTest("inline profile_ref rejects both sources, malformed profile_ref and digest mismatch", async () => {
+    const harness = makeHarness();
+    const both = await registerWithChallenge(harness, {
+      identity_version_descriptor: descriptorFor({
+        declared_protocols: ["mcp", PROFILE_HASH_REF],
+        profile_ref: PROFILE_REFERENCE,
+      }),
+      skipSign: true,
+      idempotencyKey: "inline-both-profile-sources",
+    });
+    expect(both.outcome).toMatchObject({ ok: false, reasons: ["identity_descriptor_invalid"] });
+
+    const malformed = await registerWithChallenge(harness, {
+      identity_version_descriptor: descriptorFor({
+        declared_protocols: ["mcp"],
+        profile_ref: { ...PROFILE_REFERENCE, hash: { algorithm: "sha256", value: "not-hex" } },
+      }),
+      skipSign: true,
+      idempotencyKey: "inline-malformed-profile-ref",
+    });
+    expect(malformed.outcome).toMatchObject({ ok: false, reasons: ["identity_descriptor_invalid"] });
+
+    const mismatchHarness = makeHarness();
+    const mismatch = await registerWithChallenge(mismatchHarness, {
+      identity_version_descriptor: descriptorFor({
+        declared_protocols: ["mcp"],
+        profile_ref: { ...PROFILE_REFERENCE, hash: { algorithm: "sha256", value: "b".repeat(64) } },
+      }),
+      idempotencyKey: "inline-profile-ref-mismatch",
+    });
+    expect(mismatch.outcome).toMatchObject({ ok: false, reasons: ["profile_hash_mismatch"] });
+    expect(mismatchHarness.store.listRecords()).toHaveLength(0);
+  });
 
   uiaTest("invalid profile documents are refused with distinct content reasons", async () => {
     const cases: readonly { readonly label: string; readonly bytes: Uint8Array; readonly reason: string }[] =
@@ -2172,6 +2239,111 @@ describe("resolved identity registration (Slice 2)", () => {
     const mismatchResult = await registerResolved(mismatch, { idempotencyKey: "resolved-hash-mismatch" });
     expect(mismatchResult.outcome).toMatchObject({ ok: false, reasons: ["profile_hash_mismatch"] });
   });
+
+  uiaTest("resolved path accepts profile_ref with Projection v2 and parity with the legacy URN", async () => {
+    const profileRefDescriptor = resolvedDescriptor({
+      declared_protocols: ["mcp"],
+      profile_ref: PROFILE_REFERENCE,
+    });
+    const modern = makeHarness({
+      operatorToken: null,
+      fetchIdentityPublication: identityFetchFor(
+        publicationBytes(publicationEnvelope(resolvedParticipantRecord(), profileRefDescriptor)),
+      ),
+    });
+    const modernResult = await registerResolved(modern, {
+      descriptor: profileRefDescriptor,
+      idempotencyKey: "resolved-profile-ref",
+    });
+    expect(modernResult.outcome.ok).toBe(true);
+    if (!modernResult.outcome.ok) return;
+    expect(Object.keys(modernResult.outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
+    expect(modernResult.outcome.record.subject_version_id).toBe(RESOLVED_VERSION_ID);
+    const view = modern.registry.listAcceptances()[0] as AcceptanceView;
+    expect(view.identity_basis).toBe(ADMISSION_RESOLVED_BASIS);
+    expect(view.identity_publication_url).toBe(RESOLVED_PUBLICATION_URL);
+    expect(view.identity_publication_digest).toBe(
+      expectedPublicationDigest(resolvedParticipantRecord(), profileRefDescriptor),
+    );
+    expect(Object.keys(view).sort()).toEqual(
+      [
+        ...ACCEPTANCE_FIELDS,
+        "lifecycle_state",
+        "identity_basis",
+        "identity_publication_url",
+        "identity_publication_digest",
+        "identity_resolved_at",
+      ].sort(),
+    );
+
+    const legacy = makeHarness();
+    const legacyResult = await registerResolved(legacy, {
+      idempotencyKey: "resolved-legacy-parity",
+    });
+    expect(legacyResult.outcome.ok).toBe(true);
+    if (!legacyResult.outcome.ok) return;
+    expect(legacyResult.outcome.record.subject_version_id).toBe(
+      modernResult.outcome.record.subject_version_id,
+    );
+    expect(PROFILE_REFERENCE.hash.value).toBe(PROFILE_DIGEST.sha256);
+    expect(`urn:agent-federation:profile:sha256:${PROFILE_REFERENCE.hash.value}`).toBe(PROFILE_HASH_REF);
+  });
+
+  uiaTest(
+    "resolved path rejects both profile sources, malformed profile_ref and profile_ref mismatch",
+    async () => {
+      const bothDescriptor = resolvedDescriptor({
+        declared_protocols: ["mcp", PROFILE_HASH_REF],
+        profile_ref: PROFILE_REFERENCE,
+      });
+      const both = makeHarness({
+        fetchIdentityPublication: identityFetchFor(
+          publicationBytes(publicationEnvelope(resolvedParticipantRecord(), bothDescriptor)),
+        ),
+      });
+      const bothResult = await registerResolved(both, {
+        descriptor: bothDescriptor,
+        skipSign: true,
+        idempotencyKey: "resolved-both-profile-sources",
+      });
+      expect(bothResult.outcome).toMatchObject({ ok: false, reasons: ["identity_descriptor_invalid"] });
+
+      const malformedDescriptor = resolvedDescriptor({
+        declared_protocols: ["mcp"],
+        profile_ref: { ...PROFILE_REFERENCE, hash: { algorithm: "sha256", value: "A".repeat(64) } },
+      });
+      const malformed = makeHarness({
+        fetchIdentityPublication: identityFetchFor(
+          publicationBytes(publicationEnvelope(resolvedParticipantRecord(), malformedDescriptor)),
+        ),
+      });
+      const malformedResult = await registerResolved(malformed, {
+        descriptor: malformedDescriptor,
+        skipSign: true,
+        idempotencyKey: "resolved-malformed-profile-ref",
+      });
+      expect(malformedResult.outcome).toMatchObject({
+        ok: false,
+        reasons: ["identity_descriptor_invalid"],
+      });
+
+      const wrongRefDescriptor = resolvedDescriptor({
+        declared_protocols: ["mcp"],
+        profile_ref: { ...PROFILE_REFERENCE, hash: { algorithm: "sha256", value: "c".repeat(64) } },
+      });
+      const mismatch = makeHarness({
+        fetchIdentityPublication: identityFetchFor(
+          publicationBytes(publicationEnvelope(resolvedParticipantRecord(), wrongRefDescriptor)),
+        ),
+      });
+      const mismatchResult = await registerResolved(mismatch, {
+        descriptor: wrongRefDescriptor,
+        idempotencyKey: "resolved-profile-ref-mismatch",
+      });
+      expect(mismatchResult.outcome).toMatchObject({ ok: false, reasons: ["profile_hash_mismatch"] });
+      expect(mismatch.store.listRecords()).toHaveLength(0);
+    },
+  );
 
   uiaTest("registration v2 signature binds the request fields and descriptor hash", async () => {
     const wrongKey = makeHarness();

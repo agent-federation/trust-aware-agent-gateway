@@ -1,7 +1,13 @@
-# Participant admission registry (Slices 1-2, verifier-only)
+# Participant admission registry (Slices 1-3, verifier-only)
 
-Implementation of Issues #87 (Slice 1) and #90 (Slice 2), following the design
-decision recorded in Issue #89 and the admission registry design in Issue #86.
+Implementation of Issues #87 (Slice 1), #90 (Slice 2) and #92 (Slice 3),
+following the design decision recorded in Issue #89 and the admission registry
+design in Issue #86. Slice 3 adopts UIA-CORE-001 Rev 0.4.0 `profile_ref` and
+Projection v2 while keeping the legacy profile URN alias for its deprecation
+window. The alias end condition is the next major revision of UIA-CORE-001
+after Rev 0.4.0 (the window recorded by UIA-CORE-001 and
+`agent-federation/.github` `specs/participant-profile.md` §1.1); no calendar
+expiry date is fixed.
 This is a **local acceptance registry**, separate from `evaluate_delegation`:
 it records a local acceptance under the `probation` context and issues no
 authority.
@@ -11,6 +17,30 @@ capability credentials, and never invokes a target agent**. Admission output is
 the pinned UIA library's `LocalAcceptanceRecord` (UIA-CORE-001 §9.1) and
 lifecycle events (§9.3) — no new record type and no second identity hashing
 scheme.
+
+**Profile reference (`profile_ref` / legacy alias).** A descriptor attaches the
+Participant Profile with the normative `profile_ref` field (UIA-CORE-001
+Rev 0.4.0 §3.2.1):
+
+```json
+{
+  "media_type": "application/json",
+  "canonicalization": "RFC8785-JCS",
+  "hash": { "algorithm": "sha256", "value": "<64 lowercase hex>" }
+}
+```
+
+`profile_ref.hash.value` is the authoritative SHA-256 over the profile
+document's RFC 8785 JCS canonical form; `uri` and any other field are rejected.
+The profile bytes are still fetched from
+`https://<home_domain>/.well-known/agent-federation/profile.json` exactly as
+before. During the deprecation window the legacy
+`urn:agent-federation:profile:sha256:<hex>` entry in `declared_protocols` stays
+accepted and maps to the same digest. The alias is removed in the next major
+revision of UIA-CORE-001 after Rev 0.4.0; no calendar expiry date is set.
+`profile_ref` and the legacy URN are mutually exclusive: a descriptor carrying
+both is rejected by the pinned UIA validator (`identity_descriptor_invalid`),
+not resolved by precedence.
 
 **Two registration paths, two bases.** The v1 inline-records path still requires
 the operator bearer token and is labelled `identity_basis: "self_asserted"` for
@@ -80,13 +110,25 @@ constant time.
     "participant_id": "participant:demo.agent",
     "version_label": "1.0.0",
     "version_scheme": "SEMVER_2",
-    "declared_protocols": ["mcp", "urn:agent-federation:profile:sha256:<...>"],
+    "declared_protocols": ["mcp"],
+    "profile_ref": {
+      "media_type": "application/json",
+      "canonicalization": "RFC8785-JCS",
+      "hash": { "algorithm": "sha256", "value": "<64 lowercase hex>" }
+    },
     "public_credentials": ["... UIA CredentialDescriptor with algorithm_family ed25519 ..."],
     "lineage": [],
     "published_at": 0
   }
 }
 ```
+
+The legacy v1 variant omits `profile_ref` and puts
+`urn:agent-federation:profile:sha256:<64 lowercase hex>` in
+`declared_protocols`; `profileHashRef` remains a required field of the inline
+request and signed statement for wire compatibility. When `profile_ref` is
+present it is authoritative on both paths and the request-level `profileHashRef`
+does not override it.
 
 **v2 resolved path (no operator token, `resolved`).** Request:
 
@@ -102,10 +144,11 @@ constant time.
 
 The gateway derives `home_domain` from `participant_id`, resolves the identity
 publication from that domain, validates both UIA records and the binding rule,
-computes the UIA §7.1 descriptor hash, verifies the signature against a valid
-`public_credentials` ed25519 key, extracts the single profile reference from
-`declared_protocols`, fetches and canonicalises the profile, and only then
-writes the exact §9.1 `LocalAcceptanceRecord`.
+computes the UIA §7.1/§7.3 descriptor hash, verifies the signature against a
+valid `public_credentials` ed25519 key, uses the descriptor's `profile_ref` when
+present (otherwise the single legacy profile URN from `declared_protocols`),
+fetches and canonicalises the profile, and only then writes the exact §9.1
+`LocalAcceptanceRecord`.
 
 On acceptance from either path the response is the exact nine-field UIA §9.1
 record (the basis, URL, digest and resolution time are NOT fields of the
@@ -145,21 +188,21 @@ exception text is ever returned):
 | `nonce_unknown` / `nonce_expired` / `nonce_replayed` | challenge nonce missing, older than 120 s, or already used |
 | `challenge_capacity_exhausted` | all retained challenge capacity is in-flight; retry after settlement/expiry |
 | `idempotency_conflict` | `idempotencyKey` reused for a different request |
-| `participant_record_invalid` / `identity_descriptor_invalid` | UIA structural boundary validation failed |
+| `participant_record_invalid` / `identity_descriptor_invalid` | UIA structural boundary validation failed (including malformed `profile_ref` or both profile sources present) |
 | `participant_id_mismatch` / `identity_version_id_mismatch` | v1 presented records and request ids disagree |
-| `profile_ref_invalid` / `profile_ref_not_declared` | v1 malformed profile hash ref or missing from `declared_protocols` |
+| `profile_ref_invalid` / `profile_ref_not_declared` | malformed profile reference, or a legacy v1 `profileHashRef` missing from `declared_protocols` |
 | `identity_url_invalid` | `participant_id` does not derive a valid `participant:<home_domain>` publication URL |
 | `identity_fetch_failed` | any publication fetch/classification/transport failure (redirect, private/metadata address, oversized, slow, bad media type, DNS/connection/non-200) collapses to this single caller-facing reason; the precise reason is logged server-side only, so unreachable and unknown domains are indistinguishable (no oracle) |
 | `identity_publication_invalid` | publication is not strict v0 JSON (unknown field, bad format, encoding/duplicate/depth violation or malformed envelope) |
 | `identity_domain_mismatch` | URL host, `participant_record.home_domain`, `participant_id`, participant record id and descriptor owner do not satisfy the binding rule |
 | `identity_version_mismatch` | published descriptor id differs from the requested `identity_version_id` |
-| `identity_profile_ref_missing` / `identity_profile_ref_ambiguous` | `declared_protocols` has zero or more than one `urn:agent-federation:profile:sha256:` entry on the resolved path |
+| `identity_profile_ref_missing` / `identity_profile_ref_ambiguous` | resolved descriptor has no profile reference (neither `profile_ref` nor a legacy `urn:agent-federation:profile:sha256:` entry) or more than one source |
 | `no_verification_key` / `signature_invalid` | no usable ed25519 credential, or signature does not verify |
 | `profile_url_not_home_domain` / `profile_scheme_not_https` / `profile_content_type_invalid` / `profile_redirect` | fetch safety refusals |
 | `profile_private_address` / `profile_metadata_address` | resolved address is non-public or a metadata endpoint |
 | `profile_body_too_large` / `profile_timeout` / `profile_fetch_failed` | response bounds or network failure |
 | `profile_invalid_encoding` / `profile_invalid_json` / `profile_too_deep` / `profile_schema_invalid` | strict profile parsing/validation refusal |
-| `profile_hash_mismatch` | canonical JCS profile form does not hash to `profileHashRef` |
+| `profile_hash_mismatch` | canonical JCS profile form does not hash to the descriptor's profile reference (`profile_ref.hash.value` or the legacy URN/`profileHashRef`) |
 | `admission_store_full` | local acceptance record bound reached; registration refused without mutating prior state |
 | `acceptance_not_found` / `acceptance_already_terminated` | operator revoke target or lifecycle state |
 | `lifecycle_transition_rejected` | UIA lifecycle policy rejected the transition |
@@ -203,13 +246,18 @@ v1 inline path:
    `identity_version_descriptor` through the UIA boundary validators;
 4. ids agree (`participant_record.id`, descriptor `participant_id`, descriptor
    `id` vs the request ids);
-5. `profileHashRef` is well formed and appears in `declared_protocols`;
-6. §7.1 descriptor hash is computed and the canonical statement signature is
+5. `profile_ref` is used when present (its `hash.value` is authoritative);
+   otherwise `profileHashRef` is well formed and appears in
+   `declared_protocols`. A descriptor carrying both `profile_ref` and the legacy
+   URN is rejected by the UIA validator (`identity_descriptor_invalid`);
+6. §7.1/§7.3 descriptor hash is computed (Projection v2 when `profile_ref` is
+   present, Projection v1 otherwise) and the canonical statement signature is
    verified against an ed25519 key in `public_credentials`;
 7. the profile is fetched from `https://<home_domain>/.well-known/agent-federation/profile.json`
    with the fetch-safety envelope below, strict-parsed/schema-validated and
-   hashed over its RFC 8785 JCS canonical form, then compared to
-   `profileHashRef`;
+   hashed over its RFC 8785 JCS canonical form, then compared to the
+   authoritative profile reference (`profile_ref.hash.value` or the legacy
+   `profileHashRef`);
 8. under the in-process commit lock, an immutable `LocalAcceptanceRecord` is
    committed and any non-terminal previous acceptance for the same
    `subject_version_id` gets a `REVOKED` lifecycle event with
@@ -224,11 +272,13 @@ v2 resolved path:
 4. resolve and strictly validate the publication from that domain (positive
    300 s / negative 60 s cache), apply the binding rule
    (`identity_domain_mismatch` / `identity_version_mismatch`);
-5. compute the UIA §7.1 descriptor hash and verify the v2 signature against a
+5. compute the UIA §7.1/§7.3 descriptor hash (Projection v2 when `profile_ref`
+   is present, Projection v1 otherwise) and verify the v2 signature against a
    valid ed25519 key in `public_credentials`;
-6. take exactly one profile hash reference from `declared_protocols`
-   (`identity_profile_ref_missing` / `identity_profile_ref_ambiguous`), fetch
-   the profile with the same envelope and compare the canonical JCS URN
+6. resolve the descriptor's profile reference — `profile_ref.hash.value` when
+   present, otherwise exactly one legacy URN from `declared_protocols`
+   (`identity_profile_ref_missing` / `identity_profile_ref_ambiguous`) — fetch
+   the profile with the same envelope and compare the canonical JCS hash
    (`profile_hash_mismatch` on disagreement);
 7. under the same commit lock, commit the exact §9.1 record plus a gateway-local
    projection entry (`identity_basis: "resolved"`, publication URL, publication
@@ -310,18 +360,28 @@ of:
 }
 ```
 
-`descriptor_hash` is the UIA §7.1 `descriptorHash` over the resolved, validated
-descriptor. The signature is verified against an ed25519 `public_credentials`
+`descriptor_hash` is the UIA §7.1/§7.3 `descriptorHash` over the resolved,
+validated descriptor (Projection v2 when `profile_ref` is present, Projection v1
+otherwise). The signature is verified against an ed25519 `public_credentials`
 key with `AUTHENTICATION` or `SIGNING` usage valid at the decision instant. The
 gateway verifies only; it never generates or holds a signing key.
 
-The resolved descriptor's `declared_protocols` must contain exactly one
+The resolved descriptor's profile reference is `profile_ref` when present
+(CORE-001 Rev 0.4.0 §3.2.1: exact `media_type`, `canonicalization` and
+`hash.algorithm` values, 64 lowercase hex `hash.value`). Otherwise
+`declared_protocols` must contain exactly one legacy
 `urn:agent-federation:profile:sha256:<64 lowercase hex>` entry
 (`identity_profile_ref_missing` when absent, `identity_profile_ref_ambiguous`
-when more than one). The profile is then fetched from
+when more than one). `profile_ref` and the legacy URN are mutually exclusive: a
+descriptor carrying both is rejected by the UIA validator
+(`identity_descriptor_invalid`). The alias remains accepted during the
+deprecation window and is removed in the next major revision of UIA-CORE-001
+after Rev 0.4.0 (no calendar expiry date is set). The profile is then fetched
+from
 `https://<home_domain>/.well-known/agent-federation/profile.json` using the
-existing fetch envelope and canonical JCS profile path, and the computed URN
-must equal the declared reference (`profile_hash_mismatch` otherwise).
+existing fetch envelope and canonical JCS profile path, and the computed SHA-256
+must equal `profile_ref.hash.value` (or the legacy URN) (`profile_hash_mismatch`
+otherwise).
 
 ### Resolution cache and refusal indistinguishability
 
@@ -358,7 +418,8 @@ identity/keys/credentials/authority/acceptance content), bounds size to
 **16,384 bytes** and nesting to **8 containers**, canonicalizes the document
 with RFC 8785 JCS (`src/participantProfile.ts` reuses `src/canonical.ts`), and
 computes SHA-256 over the canonical UTF-8 bytes for
-`urn:agent-federation:profile:sha256:<lowercase hex>`. A content hash mismatch
+`profile_ref.hash.value` (or the legacy
+`urn:agent-federation:profile:sha256:<lowercase hex>`). A content hash mismatch
 is a rejection, never a warning.
 
 | Failure | Reason code |
@@ -376,7 +437,7 @@ is a rejection, never a warning.
 | malformed JSON, duplicate member or non-JCS-safe value | `profile_invalid_json` |
 | nesting depth exceeds 8 containers | `profile_too_deep` |
 | v0 schema or declaration-boundary violation | `profile_schema_invalid` |
-| canonical form does not hash to `profileHashRef` | `profile_hash_mismatch` |
+| canonical form does not hash to `profile_ref.hash.value` / legacy `profileHashRef` | `profile_hash_mismatch` |
 
 Every resolved address is checked before connecting; any blocked answer
 refuses the fetch (no picking a favourable record). The connection is pinned
@@ -410,7 +471,11 @@ fails closed:
 `it-start`, `superagent-agent-federation`), their canonical strings and URNs
 (copied from `agent-federation/.github` commit `239e48f`). The parity test
 proves the gateway computes the same URN from the pretty-printed published
-file bytes (`raw bytes` digest differs; canonical JCS digest matches).
+file bytes (`raw bytes` digest differs; canonical JCS digest matches). Slice 3
+adds parity between the two reference forms: the same profile bytes yield the
+same SHA-256 through `profile_ref.hash.value` and through the legacy URN
+mapping, descriptors without `profile_ref` still validate and hash on Projection
+v1, and a descriptor carrying both sources is refused.
 
 ## Local acceptance store
 
@@ -479,13 +544,18 @@ bun scripts/admission.ts revoke --id <acceptanceId> --reason "operator withdrew 
 
 ## Record-shape sources
 
-- UIA-CORE-001 rev 0.3.3 `LocalAcceptanceRecord` (§9.1),
+- UIA-CORE-001 rev 0.4.0 `LocalAcceptanceRecord` (§9.1),
   `LocalAcceptanceLifecycleEvent` (§9.3), `ParticipantRecord` (§3.1),
-  `IdentityVersionDescriptor` (§3.2), `CredentialDescriptor` (§4.2) and
-  descriptor hash (§7.1) come from the pinned UIA checkout
-  (`docs/pins.json`). No fields are invented for those records.
-- `profileHashRef` and profile validation follow the merged
-  `agent-federation/.github#78` Participant Profile v0 specification.
+  `IdentityVersionDescriptor` (§3.2), `ProfileReference` (§3.2.1),
+  `CredentialDescriptor` (§4.2), descriptor hash and Projection v1/v2 (§7.1/§7.3)
+  come from the pinned UIA checkout (`docs/pins.json`). No fields are invented
+  for those records.
+- Profile validation and canonical hashing follow the merged
+  `agent-federation/.github#78` Participant Profile v0 specification; the
+  `profile_ref` attachment and the legacy URN alias follow UIA-CORE-001
+  Rev 0.4.0 and `agent-federation/.github` `specs/participant-profile.md` §1.1
+  (`.github#80`, squash `27ed536`); the alias ends at the next major revision of
+  UIA-CORE-001 after Rev 0.4.0, with no calendar expiry date fixed.
 
 ## Visibility
 
@@ -528,8 +598,11 @@ reporting an empty list.
 `tests/admission.test.ts` (operator gate, challenge cap, canonical profile and
 content failure matrix, concurrency lock, cap bound, fault-injected store
 recovery, resolved v2 registration, impersonation/binding, caching, projection
-persistence and no-token HTTP path), `tests/identityPublication.test.ts`
-(publication strict parsing, binding rule, profile-reference extraction),
+persistence, no-token HTTP path, and `profile_ref` registration/parity/both-
+sources rejection on both inline and resolved paths),
+`tests/identityPublication.test.ts` (publication strict parsing, binding rule,
+`profile_ref`/legacy URN profile-reference extraction and Projection v1/v2
+hash selection),
 `tests/federationFetch.test.ts` (SSRF/IPv6/content-type matrix, identity
 publication 64 KiB path and local loopback TLS pinning),
 `tests/participantProfile.test.ts` (known-answer parity and strict

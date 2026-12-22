@@ -33,7 +33,7 @@ discover_agents (MCP, src/mcpServer.ts) — Issue #15, read-only discovery
 human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
   local acceptance records consulted as explicit evidence by later evaluations
 
-participant admission registry (src/admission.ts) — Issues #87/#90, separate
+participant admission registry (src/admission.ts) — Issues #87/#90/#92, separate
   from evaluate_delegation: GET /federation/challenge, POST /federation/register
   (v1 inline token-gated self_asserted + v2 resolved zero-step without the
   operator token), UIA §9.1 records + §9.3 lifecycle events in an append-only
@@ -237,20 +237,25 @@ grants no authority, satisfies no identity rule, is never self-attestation
 that used it remains explainable, audited and revocable through the UIA
 lifecycle.
 
-## Participant admission registry (Issues #87/#90, Slices 1-2)
+## Participant admission registry (Issues #87/#90/#92, Slices 1-3)
 
 Separate verifier-only path: it never issues authority, never holds a signing
 key and never affects `evaluate_delegation`, its decision vocabulary or the
 evidence statuses. It validates UIA `ParticipantRecord`/`IdentityVersionDescriptor`
 records structurally, verifies an ed25519 proof-of-possession signature over
-the RFC 8785 canonical statement (including the UIA §7.1 descriptor hash), and
+the RFC 8785 canonical statement (including the UIA §7.1/§7.3 descriptor hash),
+adopts CORE-001 Rev 0.4.0 `profile_ref` with the legacy `declared_protocols`
+URN alias during the deprecation window (removed in the next major revision of
+UIA-CORE-001; both present is rejected; descriptors without `profile_ref` stay
+on Projection v1), and
 fetches the Participant Profile v0 from the participant's `home_domain` with
 HTTPS-only resolve-then-pin SSRF protections, strict JSON/schema validation,
 RFC 8785 JCS canonical hashing and size/time/content-type bounds. Slice 2 adds
 the resolved v2 path: publication fetch from
 `/.well-known/agent-federation/identity.json` through the same fetch envelope,
 pilot binding (host, `home_domain`, `participant:<home_domain>`, record and
-descriptor ids), v2 canonical signing statement, single profile reference, and
+descriptor ids), v2 canonical signing statement, single profile reference
+(`profile_ref` or the legacy URN alias), and
 bounded 300 s positive / 60 s negative identity caches (expired entries swept,
 deterministic FIFO eviction, collapsed caller-facing fetch failures with precise
 operator-log only); resolved v2 registration needs
