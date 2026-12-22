@@ -1743,18 +1743,22 @@ export class AdmissionRegistry {
         return finishRefusal("identity_version_id_mismatch");
       }
       const declared = Array.isArray(descriptor.declared_protocols) ? descriptor.declared_protocols : [];
+      // The inline request-level profileHashRef remains required by the v1
+      // wire shape and is signed/fingerprinted, so its shape is always checked
+      // even when descriptor.profile_ref supersedes its value.
+      if (!isProfileHashRef(request.profileHashRef)) {
+        return finishRefusal("profile_ref_invalid");
+      }
       let profileHashRef: string;
       if (descriptor.profile_ref !== undefined) {
         // profile_ref (CORE-001 Rev 0.4.0 §3.2.1) is authoritative when
         // present. The inline request-level profileHashRef stays in the v1
-        // signed statement only for wire compatibility and is not consulted.
+        // signed statement only for wire compatibility (deprecated residue);
+        // it is shape-validated above but its value is not consulted.
         const profileRefResult = extractIdentityProfileRef(descriptor);
         if (!profileRefResult.ok) return finishRefusal(profileRefResult.reason);
         profileHashRef = profileRefResult.profileHashRef;
       } else {
-        if (!isProfileHashRef(request.profileHashRef)) {
-          return finishRefusal("profile_ref_invalid");
-        }
         if (!declared.includes(request.profileHashRef)) {
           return finishRefusal("profile_ref_not_declared");
         }

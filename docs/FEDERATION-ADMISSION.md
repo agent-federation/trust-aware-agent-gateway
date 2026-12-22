@@ -126,9 +126,10 @@ constant time.
 The legacy v1 variant omits `profile_ref` and puts
 `urn:agent-federation:profile:sha256:<64 lowercase hex>` in
 `declared_protocols`; `profileHashRef` remains a required field of the inline
-request and signed statement for wire compatibility. When `profile_ref` is
+request and signed statement for wire compatibility. Its shape is still
+validated (`profile_ref_invalid` when malformed), but when `profile_ref` is
 present it is authoritative on both paths and the request-level `profileHashRef`
-does not override it.
+value does not override it.
 
 **v2 resolved path (no operator token, `resolved`).** Request:
 
@@ -556,6 +557,10 @@ bun scripts/admission.ts revoke --id <acceptanceId> --reason "operator withdrew 
   Rev 0.4.0 and `agent-federation/.github` `specs/participant-profile.md` §1.1
   (`.github#80`, squash `27ed536`); the alias ends at the next major revision of
   UIA-CORE-001 after Rev 0.4.0, with no calendar expiry date fixed.
+- `src/identityPublication.ts`'s `isProfileReference` is a defensive mirror of
+  the pinned UIA validator's CORE-001 Rev 0.4.0 §3.2.1 boundary for unvalidated
+  callers; the pinned UIA validator remains authoritative and both must be
+  reviewed together when the UIA pin moves.
 
 ## Visibility
 

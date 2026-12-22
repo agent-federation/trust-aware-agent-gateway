@@ -259,7 +259,13 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
   return keys.length === expected.length && expected.every((key) => keys.includes(key));
 }
 
-/** Strict CORE-001 §3.2.1 ProfileReference boundary (unknown fields rejected). */
+/**
+ * Strict CORE-001 Rev 0.4.0 §3.2.1 ProfileReference boundary (unknown fields
+ * rejected). This is a defensive mirror of the pinned UIA validator's
+ * `profile_ref` rules for unvalidated callers; the UIA validator remains the
+ * authoritative boundary and both must be reviewed together when the UIA pin
+ * moves.
+ */
 export function isProfileReference(value: unknown): value is ProfileReference {
   if (!isPlainObject(value)) return false;
   if (!hasExactKeys(value, PROFILE_REFERENCE_FIELDS)) return false;
@@ -294,13 +300,16 @@ export type IdentityProfileRefResult =
  * - When `profile_ref` is present (Issue #92, CORE-001 Rev 0.4.0 §3.2.1), its
  *   `hash.value` is authoritative; the validator rejects a descriptor carrying
  *   both `profile_ref` and the legacy URN, so this is an extra defensive check.
+ *   A present-`undefined` property is rejected earlier by the UIA strict-JSON
+ *   boundary; treating `undefined` as absent here keeps extraction consistent
+ *   with the admission paths' `profile_ref !== undefined` check.
  * - Otherwise the legacy `urn:agent-federation:profile:sha256:<hex>` alias in
  *   `declared_protocols` stays accepted during the deprecation window: exactly
  *   one entry, well formed.
  */
 export function extractIdentityProfileRef(descriptor: Record<string, unknown>): IdentityProfileRefResult {
   const declared = Array.isArray(descriptor.declared_protocols) ? descriptor.declared_protocols : [];
-  if (Object.hasOwn(descriptor, "profile_ref")) {
+  if (descriptor.profile_ref !== undefined) {
     if (legacyProfileUrnOf(declared) !== undefined) {
       return { ok: false, reason: "identity_profile_ref_ambiguous" };
     }

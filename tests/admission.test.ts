@@ -713,6 +713,20 @@ describe("admission acceptance records and persistence", () => {
     });
     expect(mismatch.outcome).toMatchObject({ ok: false, reasons: ["profile_hash_mismatch"] });
     expect(mismatchHarness.store.listRecords()).toHaveLength(0);
+
+    const malformedRequestRef = await registerWithChallenge(harness, {
+      identity_version_descriptor: descriptorFor({
+        declared_protocols: ["mcp"],
+        profile_ref: PROFILE_REFERENCE,
+      }),
+      profileHashRef: "not-a-profile-ref",
+      skipSign: true,
+      idempotencyKey: "inline-malformed-request-profile-ref",
+    });
+    expect(malformedRequestRef.outcome).toMatchObject({
+      ok: false,
+      reasons: ["profile_ref_invalid"],
+    });
   });
 
   uiaTest("invalid profile documents are refused with distinct content reasons", async () => {

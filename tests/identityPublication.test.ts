@@ -463,4 +463,13 @@ describe("identity descriptor profile reference", () => {
       }),
     ).toEqual({ ok: false, reason: "identity_profile_ref_ambiguous" });
   });
+
+  test("an explicit undefined profile_ref is treated as absent and uses the legacy alias", () => {
+    expect(
+      extractIdentityProfileRef({
+        declared_protocols: ["mcp", PROFILE_REF],
+        profile_ref: undefined,
+      }),
+    ).toEqual({ ok: true, profileHashRef: PROFILE_REF });
+  });
 });
