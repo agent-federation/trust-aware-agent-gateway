@@ -118,7 +118,7 @@ export interface GatewayServerOptions {
 
 /** Standing caveat attached to local acceptance state in discovery output. */
 export const LOCAL_ACCEPTANCE_LIMITATION =
-  "Local acceptances are self-declared records admitted through the operator registration gate: not a verified identity, not recognition of the claimed participant_id, not authority, not a grant, and not discovery ranking. Each carries identity_basis self_asserted; results are the latest N with a total count.";
+  "Local acceptances are local recognition records, not authority, not a grant, and not discovery ranking (ranking is not trust). Inline self-declared records admitted through the operator registration gate carry identity_basis self_asserted; domain-bound identity publications resolved from the participant's home_domain carry identity_basis resolved with publication URL, digest and resolution time. Results are the latest N with a total count.";
 
 function localAcceptanceExposure(
   store: AdmissionStore,
@@ -210,8 +210,8 @@ export function createGatewayServer(options: GatewayServerOptions = {}): McpServ
       description:
         "Search the Wellknown index for live candidate agents/tools with evidence labels " +
         "(declared publisher metadata vs observed liveness). Also exposes bounded local " +
-        "acceptance state read-only: self-declared records, not a verified identity or recognition " +
-        "of the claimed participant_id. Discovery context for a human: ranking is not trust, " +
+        "acceptance state read-only with its recorded identity_basis (resolved or self_asserted); " +
+        "local recognition only. Discovery context for a human: ranking is not trust, " +
         "and this tool never selects targets for evaluate_delegation.",
       inputSchema: DiscoverInputSchema,
     },

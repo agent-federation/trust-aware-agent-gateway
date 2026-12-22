@@ -96,6 +96,23 @@ describe("invariant: the gateway never holds a signing key", () => {
     expect(offenders).toEqual([]);
   });
 
+  test("the admission v2 path holds no signing key", () => {
+    // The gateway verifies participant proofs; it never generates or uses a
+    // private signing key, including on the resolved identity path.
+    const admissionModules = [
+      "src/admission.ts",
+      "src/identityPublication.ts",
+      "src/federationFetch.ts",
+      "scripts/admission.ts",
+    ];
+    for (const file of admissionModules) {
+      const text = readRepoFile(file);
+      expect(text, file).not.toMatch(
+        /\bcreatePrivateKey\b|\bgenerateKeyPair(?:Sync)?\b|\bprivateKey\b|\bcryptoSign\b|\bsign\s*\(/,
+      );
+    }
+  });
+
   test("admission and discovery responses carry no credential, token or signing material", async () => {
     // Issue #87: the verifier-only admission path must never turn a response
     // into a credential/token or leak key/signature material. Assert on real
@@ -104,7 +121,8 @@ describe("invariant: the gateway never holds a signing key", () => {
     const { tmpdir } = await import("node:os");
     const { createHandler } = await import("../src/demoServer.js");
     const { createGatewayServer } = await import("../src/mcpServer.js");
-    const { FileAdmissionStore, registrationSigningPayload } = await import("../src/admission.js");
+    const { FileAdmissionStore, registrationSigningPayload, resolvedRegistrationSigningPayload } =
+      await import("../src/admission.js");
     const { canonicalProfileFromBytes, profileBytesOf } = await import("../src/participantProfile.js");
     const { defaultUiaRoot, loadUia } = await import("../src/adapters/uiaAdapter.js");
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
@@ -130,6 +148,7 @@ describe("invariant: the gateway never holds a signing key", () => {
     const invariantProfileRef = invariantDigest.urn;
     const invariantOperatorToken = "invariant-operator-token";
     const invariantAuth = `Bearer ${invariantOperatorToken}`;
+    let invariantIdentityBytes: Uint8Array | null = null;
 
     const forbiddenKey =
       /(?:token|secret|password|credential|signature|authorization|bearer|private.?key|public.?key)/i;
@@ -191,6 +210,14 @@ describe("invariant: the gateway never holds a signing key", () => {
             url: "https://participant.invariant/.well-known/agent-federation/profile.json",
             bytes: invariantProfile,
           }),
+          identityPublicationFetch: async () =>
+            invariantIdentityBytes === null
+              ? { ok: false, reason: "identity_fetch_failed" }
+              : {
+                  ok: true,
+                  url: "https://participant.invariant/.well-known/agent-federation/identity.json",
+                  bytes: invariantIdentityBytes,
+                },
           logger: () => undefined,
         },
       );
@@ -284,6 +311,107 @@ describe("invariant: the gateway never holds a signing key", () => {
           ].sort(),
         );
         checkResponse("register success", successBody);
+
+        // Resolved v2 path: no operator token, publication fetched from the
+        // participant home_domain, exact §9.1 record response. No token,
+        // credential, signature or key material appears in any response.
+        const resolvedHomeDomain = "participant.invariant";
+        const resolvedParticipantId = `participant:${resolvedHomeDomain}`;
+        const resolvedVersionId = "idv:participant.invariant@1";
+        const resolvedParticipant = {
+          id: resolvedParticipantId,
+          kind: "AGENT",
+          home_domain: resolvedHomeDomain,
+          registered_at: 1_799_999_000_000,
+        };
+        const resolvedDescriptor = {
+          id: resolvedVersionId,
+          participant_id: resolvedParticipantId,
+          version_label: "1.0.0",
+          version_scheme: "SEMVER_2",
+          declared_protocols: ["mcp", invariantProfileRef],
+          public_credentials: [
+            {
+              credential_id: "cred:demo.invariant",
+              issuer_domain: "domain:participant.invariant",
+              usage: ["AUTHENTICATION"],
+              algorithm_family: "ed25519",
+              public_key_canonical: publicKeyCanonical,
+              not_before: 1_799_999_000_000,
+            },
+          ],
+          lineage: [],
+          published_at: 1_799_999_000_000,
+        };
+        invariantIdentityBytes = new TextEncoder().encode(
+          JSON.stringify({
+            format: "agent-federation/identity-publication/v0",
+            participant_record: resolvedParticipant,
+            identity_version_descriptor: resolvedDescriptor,
+          }),
+        );
+        const resolvedChallenge = await handler(new Request("http://localhost:8080/federation/challenge"));
+        const resolvedChallengeBody = (await resolvedChallenge.json()) as { nonce: string };
+        const resolvedFields = {
+          participant_id: resolvedParticipantId,
+          identity_version_id: resolvedVersionId,
+          nonce: resolvedChallengeBody.nonce,
+          idempotencyKey: "invariant-resolved-success",
+        };
+        const resolvedDescriptorHash = uia.descriptorHash(resolvedDescriptor);
+        const resolvedPayload = resolvedRegistrationSigningPayload(
+          { ...resolvedFields, signature: "" },
+          resolvedDescriptorHash,
+        );
+        const resolvedSignature = Buffer.from(
+          cryptoSign(null, Buffer.from(resolvedPayload), keypair.privateKey),
+        ).toString("base64url");
+        const resolvedSuccess = await handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...resolvedFields, signature: resolvedSignature }),
+          }),
+        );
+        expect(resolvedSuccess.status).toBe(200);
+        const resolvedSuccessBody = (await resolvedSuccess.json()) as Record<string, unknown>;
+        expect(Object.keys(resolvedSuccessBody).sort()).toEqual(
+          [
+            "acceptance_id",
+            "subject_version_id",
+            "accepting_domain",
+            "context_scope",
+            "grounding_assessments",
+            "decision",
+            "policy_rule_ref",
+            "decided_by_principal",
+            "decided_at",
+          ].sort(),
+        );
+        checkResponse("resolved register success", resolvedSuccessBody);
+
+        // A victim participant_id claimed against an attacker-controlled
+        // publication is refused with identity_domain_mismatch and leaks
+        // nothing but the closed reason.
+        const refusedChallenge = await handler(new Request("http://localhost:8080/federation/challenge"));
+        const refusedChallengeBody = (await refusedChallenge.json()) as { nonce: string };
+        const refusedResolved = await handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              participant_id: "participant:victim.invariant",
+              identity_version_id: "idv:victim.invariant@1",
+              nonce: refusedChallengeBody.nonce,
+              idempotencyKey: "invariant-resolved-refusal",
+              signature: "A".repeat(86),
+            }),
+          }),
+        );
+        expect(refusedResolved.status).toBe(400);
+        const refusedBody = (await refusedResolved.json()) as Record<string, unknown>;
+        expect((refusedBody.error as { code: string }).code).toBe("identity_domain_mismatch");
+        checkResponse("resolved refusal", refusedBody);
       }
 
       const unknownNonce = await handler(
@@ -342,25 +470,53 @@ describe("invariant: the gateway never holds a signing key", () => {
             limit: number;
             acceptances: Record<string, unknown>[];
           };
-          expect(page.total).toBe(invariantUiaAvailable ? 2 : 1);
-          expect(page.acceptances).toHaveLength(invariantUiaAvailable ? 2 : 1);
+          expect(page.total).toBe(invariantUiaAvailable ? 3 : 1);
+          expect(page.acceptances).toHaveLength(invariantUiaAvailable ? 3 : 1);
           expect(page.acceptances[0]?.lifecycle_state).toBe("ACTIVE");
-          expect(page.acceptances[0]?.identity_basis).toBe("self_asserted");
-          expect(Object.keys(page.acceptances[0] ?? {}).sort()).toEqual(
-            [
-              "acceptance_id",
-              "subject_version_id",
-              "accepting_domain",
-              "context_scope",
-              "grounding_assessments",
-              "decision",
-              "policy_rule_ref",
-              "decided_by_principal",
-              "decided_at",
-              "lifecycle_state",
-              "identity_basis",
-            ].sort(),
-          );
+          if (invariantUiaAvailable) {
+            expect(page.acceptances[0]?.identity_basis).toBe("resolved");
+            expect(Object.keys(page.acceptances[0] ?? {}).sort()).toEqual(
+              [
+                "acceptance_id",
+                "subject_version_id",
+                "accepting_domain",
+                "context_scope",
+                "grounding_assessments",
+                "decision",
+                "policy_rule_ref",
+                "decided_by_principal",
+                "decided_at",
+                "lifecycle_state",
+                "identity_basis",
+                "identity_publication_url",
+                "identity_publication_digest",
+                "identity_resolved_at",
+              ].sort(),
+            );
+            expect(page.acceptances[0]?.identity_publication_url).toBe(
+              "https://participant.invariant/.well-known/agent-federation/identity.json",
+            );
+            expect(page.acceptances[0]?.identity_publication_digest).toMatch(
+              /^urn:hash:sha256:[0-9a-f]{64}$/,
+            );
+          } else {
+            expect(page.acceptances[0]?.identity_basis).toBe("self_asserted");
+            expect(Object.keys(page.acceptances[0] ?? {}).sort()).toEqual(
+              [
+                "acceptance_id",
+                "subject_version_id",
+                "accepting_domain",
+                "context_scope",
+                "grounding_assessments",
+                "decision",
+                "policy_rule_ref",
+                "decided_by_principal",
+                "decided_at",
+                "lifecycle_state",
+                "identity_basis",
+              ].sort(),
+            );
+          }
         } finally {
           if (previous === undefined) delete process.env.GATEWAY_WELLKNOWN_LIVE;
           else process.env.GATEWAY_WELLKNOWN_LIVE = previous;

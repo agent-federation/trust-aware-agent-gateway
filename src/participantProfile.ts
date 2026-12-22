@@ -134,7 +134,7 @@ function hasUnpairedSurrogate(value: string): boolean {
   return false;
 }
 
-function decodeStrictUtf8(bytes: Uint8Array): string | null {
+export function decodeStrictUtf8(bytes: Uint8Array): string | null {
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     return null;
   }
@@ -165,7 +165,7 @@ export function parseStrictJson(
   return { ok: true, value };
 }
 
-function maxDepthOf(value: unknown, depth: number): number {
+export function maxDepthOf(value: unknown, depth: number): number {
   if (Array.isArray(value)) {
     let deepest = depth;
     for (const item of value) {
@@ -473,7 +473,7 @@ export function canonicalProfileFromBytes(bytes: Uint8Array): CanonicalProfileRe
   };
 }
 
-function containsUnpairedSurrogate(value: unknown): boolean {
+export function containsUnpairedSurrogate(value: unknown): boolean {
   if (typeof value === "string") return hasUnpairedSurrogate(value);
   if (Array.isArray(value)) return value.some(containsUnpairedSurrogate);
   if (isPlainObject(value)) {

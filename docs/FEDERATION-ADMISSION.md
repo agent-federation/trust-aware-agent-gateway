@@ -1,10 +1,10 @@
-# Participant admission registry (Slice 1, verifier-only)
+# Participant admission registry (Slices 1-2, verifier-only)
 
-Implementation of Issue #87, following the design in Issue #86 and the owner
-scope amendment recorded on #87/#88 (identity binding is tracked separately as
-#89). This is a **local acceptance registry**, separate from
-`evaluate_delegation`: it records a local, operator-gated acceptance under the
-`probation` context and issues no authority.
+Implementation of Issues #87 (Slice 1) and #90 (Slice 2), following the design
+decision recorded in Issue #89 and the admission registry design in Issue #86.
+This is a **local acceptance registry**, separate from `evaluate_delegation`:
+it records a local acceptance under the `probation` context and issues no
+authority.
 
 The gateway still **never holds a signing key, never issues tokens or
 capability credentials, and never invokes a target agent**. Admission output is
@@ -12,13 +12,16 @@ the pinned UIA library's `LocalAcceptanceRecord` (UIA-CORE-001 §9.1) and
 lifecycle events (§9.3) — no new record type and no second identity hashing
 scheme.
 
-**Slice 1 basis: self-asserted.** The presented `ParticipantRecord` and
-`IdentityVersionDescriptor` are supplied by the caller and validated
-structurally only. No identity resolver exists in this slice (#89 will define
-publication/resolution); `POST /federation/register` is therefore closed behind
-an operator bearer token, and every `discover_agents` acceptance entry carries
-`identity_basis: "self_asserted"`. An entry is not a verified identity and is
-not presented as recognition of the claimed `participant_id`.
+**Two registration paths, two bases.** The v1 inline-records path still requires
+the operator bearer token and is labelled `identity_basis: "self_asserted"` for
+its deprecation window: the caller supplies `ParticipantRecord` and
+`IdentityVersionDescriptor` inline and they are validated structurally only.
+The v2 resolved path needs **no operator token**: the gateway derives the
+participant's `home_domain` from `participant_id`, fetches the UIA records from
+the participant's own domain, validates them and the binding rule, and records
+`identity_basis: "resolved"` with the resolution URL, publication digest and
+resolution time. Neither basis is authority, a grant, or recognition beyond
+what was verified.
 
 ## Endpoints (in-process, hosted demo server)
 
@@ -46,19 +49,22 @@ May stay open without an operator token. Returns exactly:
 
 ### `POST /federation/register`
 
-**Operator gate.** The endpoint requires `Authorization: Bearer <token>` where
-the token comes from the gateway environment variable
-`GATEWAY_ADMISSION_OPERATOR_TOKEN` and is compared in constant time.
+The request shape selects the path: a body containing any of `participant_record`,
+`identity_version_descriptor` or `profileHashRef` is the v1 inline path; the
+five-field v2 body is the resolved path. Both require content type
+`application/json` and a body bounded to 64 KiB.
 
-- If no token is configured, the response is `registration_disabled` (HTTP
-  503) and the route does nothing: no body parse, no nonce consumption, no
-  store access.
+**v1 inline path (operator gate, `self_asserted`).** It requires
+`Authorization: Bearer <token>` where the token comes from the gateway
+environment variable `GATEWAY_ADMISSION_OPERATOR_TOKEN` and is compared in
+constant time.
+
+- If no token is configured, the v1 refusal is `registration_disabled` (HTTP
+  503) with no nonce consumption and no store access.
 - A missing or wrong bearer token is `registration_unauthorized` (HTTP 401,
   `WWW-Authenticate: Bearer`) and also does no work.
-- This is a temporary pilot valve while identity binding is unresolved, not the
-  federation model; the target remains zero-step domain-bound onboarding.
-
-With the gate passed, content type `application/json`, body bounded to 64 KiB:
+- This path stays token-only and `self_asserted` during deprecation; it is not
+  the federation model.
 
 ```json
 {
@@ -82,7 +88,28 @@ With the gate passed, content type `application/json`, body bounded to 64 KiB:
 }
 ```
 
-On acceptance the response is the exact nine-field UIA §9.1 record:
+**v2 resolved path (no operator token, `resolved`).** Request:
+
+```json
+{
+  "participant_id": "participant:<home_domain>",
+  "identity_version_id": "idv:...",
+  "nonce": "<from GET /federation/challenge>",
+  "idempotencyKey": "<client retry key>",
+  "signature": "<base64url Ed25519 signature over the v2 canonical statement>"
+}
+```
+
+The gateway derives `home_domain` from `participant_id`, resolves the identity
+publication from that domain, validates both UIA records and the binding rule,
+computes the UIA §7.1 descriptor hash, verifies the signature against a valid
+`public_credentials` ed25519 key, extracts the single profile reference from
+`declared_protocols`, fetches and canonicalises the profile, and only then
+writes the exact §9.1 `LocalAcceptanceRecord`.
+
+On acceptance from either path the response is the exact nine-field UIA §9.1
+record (the basis, URL, digest and resolution time are NOT fields of the
+record; they belong to the discovery projection):
 
 ```json
 {
@@ -104,8 +131,8 @@ Transport errors use the same JSON error shape (`invalid_json`,
 `request_too_large`). Internal exception text, paths, environment details and
 tokens are never returned or logged.
 
-`grounding_assessments` is empty in Slice 1: this path produces no assessment
-artifacts and does not claim PAP conformance.
+`grounding_assessments` is empty on both admission paths: this surface produces
+no assessment artifacts and does not claim PAP conformance.
 
 Closed refusal reason vocabulary (all client-visible reasons; no internal
 exception text is ever returned):
@@ -119,8 +146,14 @@ exception text is ever returned):
 | `challenge_capacity_exhausted` | all retained challenge capacity is in-flight; retry after settlement/expiry |
 | `idempotency_conflict` | `idempotencyKey` reused for a different request |
 | `participant_record_invalid` / `identity_descriptor_invalid` | UIA structural boundary validation failed |
-| `participant_id_mismatch` / `identity_version_id_mismatch` | presented records and request ids disagree |
-| `profile_ref_invalid` / `profile_ref_not_declared` | malformed profile hash ref or missing from `declared_protocols` |
+| `participant_id_mismatch` / `identity_version_id_mismatch` | v1 presented records and request ids disagree |
+| `profile_ref_invalid` / `profile_ref_not_declared` | v1 malformed profile hash ref or missing from `declared_protocols` |
+| `identity_url_invalid` | `participant_id` does not derive a valid `participant:<home_domain>` publication URL |
+| `identity_fetch_failed` | any publication fetch/classification/transport failure (redirect, private/metadata address, oversized, slow, bad media type, DNS/connection/non-200) collapses to this single caller-facing reason; the precise reason is logged server-side only, so unreachable and unknown domains are indistinguishable (no oracle) |
+| `identity_publication_invalid` | publication is not strict v0 JSON (unknown field, bad format, encoding/duplicate/depth violation or malformed envelope) |
+| `identity_domain_mismatch` | URL host, `participant_record.home_domain`, `participant_id`, participant record id and descriptor owner do not satisfy the binding rule |
+| `identity_version_mismatch` | published descriptor id differs from the requested `identity_version_id` |
+| `identity_profile_ref_missing` / `identity_profile_ref_ambiguous` | `declared_protocols` has zero or more than one `urn:agent-federation:profile:sha256:` entry on the resolved path |
 | `no_verification_key` / `signature_invalid` | no usable ed25519 credential, or signature does not verify |
 | `profile_url_not_home_domain` / `profile_scheme_not_https` / `profile_content_type_invalid` / `profile_redirect` | fetch safety refusals |
 | `profile_private_address` / `profile_metadata_address` | resolved address is non-public or a metadata endpoint |
@@ -162,6 +195,8 @@ is used.
 
 ### Verification order
 
+v1 inline path:
+
 1. operator bearer-token gate (`registration_disabled` / `registration_unauthorized`);
 2. nonce exists, is unexpired and still issued (reserved atomically);
 3. structural validation of `participant_record` and
@@ -180,10 +215,131 @@ is used.
    `subject_version_id` gets a `REVOKED` lifecycle event with
    `transition_reason: "superseded_by:<new id>"`.
 
+v2 resolved path:
+
+1. no operator token gate;
+2. nonce exists, is unexpired and still issued (reserved atomically);
+3. derive `home_domain` from `participant_id` (`identity_url_invalid` if not a
+   valid `participant:<home_domain>`);
+4. resolve and strictly validate the publication from that domain (positive
+   300 s / negative 60 s cache), apply the binding rule
+   (`identity_domain_mismatch` / `identity_version_mismatch`);
+5. compute the UIA §7.1 descriptor hash and verify the v2 signature against a
+   valid ed25519 key in `public_credentials`;
+6. take exactly one profile hash reference from `declared_protocols`
+   (`identity_profile_ref_missing` / `identity_profile_ref_ambiguous`), fetch
+   the profile with the same envelope and compare the canonical JCS URN
+   (`profile_hash_mismatch` on disagreement);
+7. under the same commit lock, commit the exact §9.1 record plus a gateway-local
+   projection entry (`identity_basis: "resolved"`, publication URL, publication
+   digest, resolution time) and supersede any non-terminal previous acceptance
+   for the same `subject_version_id` with exactly one `REVOKED` event.
+
 `idempotencyKey` binds the completed outcome to the exact request: a retry
 with the same key and same bytes returns the same record or refusal without
 new work; the same key with different bytes is `idempotency_conflict`.
 Idempotency state is in-process.
+
+## Identity publication and resolution (Slice 2, pilot)
+
+A participant publishes its two UIA records at the fixed location on its own
+`home_domain`:
+
+```text
+GET https://<home_domain>/.well-known/agent-federation/identity.json
+```
+
+```json
+{
+  "format": "agent-federation/identity-publication/v0",
+  "participant_record": { "...": "UIA ParticipantRecord §3.1" },
+  "identity_version_descriptor": { "...": "UIA IdentityVersionDescriptor §3.2" }
+}
+```
+
+The fetch reuses the profile fetch-safety envelope in `src/federationFetch.ts`
+(HTTPS only, no redirects, resolve-then-pin, every resolved address classified,
+64 KiB, 5 s total, `application/json`, strict UTF-8 without BOM) and strict
+JSON with duplicate-member rejection, unknown envelope fields rejected and
+nesting depth ≤ 8. The UIA boundary validators validate both records; the UIA
+§7.1 `descriptorHash` is computed by the pinned library, and the publication
+digest is `urn:hash:sha256:<hex>` over the RFC 8785 JCS canonical form of the
+validated envelope (the same canonicalisation and SHA-256 primitives as the
+profile path; no second hashing or JSON scheme).
+
+The fetch layer keeps distinct internal classifications from the shared
+envelope (`profile_redirect`, `profile_private_address`,
+`profile_metadata_address`, `profile_body_too_large`, `profile_timeout`,
+`profile_content_type_invalid`, transport/non-200 failures), but for the
+resolved registration caller and the negative cache **every** identity
+publication fetch/classification failure collapses to `identity_fetch_failed`;
+the precise reason is written to operator logs only. This keeps an
+unauthenticated resolved endpoint from becoming a DNS/network reconnaissance
+oracle for which domains exist or how they resolve. A request whose
+`participant_id` does not derive a valid publication URL is refused before any
+I/O with `identity_url_invalid`.
+
+### Binding rule (pilot)
+
+- the URL host is the participant's `home_domain`;
+- `participant_record.home_domain` must equal that host (lowercase);
+- `participant_id` must equal `participant:<home_domain>`;
+- `participant_record.id` must equal `participant_id`;
+- `identity_version_descriptor.participant_id` must equal `participant_record.id`;
+- `identity_version_descriptor.id` must equal the requested
+  `identity_version_id`.
+
+The first five violations are `identity_domain_mismatch`; the descriptor-id
+violation is `identity_version_mismatch`. This is what makes zero-step
+registration safe against claiming someone else's id: without control of the
+domain you cannot satisfy the binding.
+
+### Registration v2 signature
+
+The signed statement is the RFC 8785 JCS canonicalisation (`src/canonical.ts`)
+of:
+
+```json
+{
+  "type": "agent-federation:registration:v2",
+  "participant_id": "...",
+  "identity_version_id": "...",
+  "nonce": "...",
+  "idempotencyKey": "...",
+  "descriptor_hash": "urn:hash:sha256:<...>"
+}
+```
+
+`descriptor_hash` is the UIA §7.1 `descriptorHash` over the resolved, validated
+descriptor. The signature is verified against an ed25519 `public_credentials`
+key with `AUTHENTICATION` or `SIGNING` usage valid at the decision instant. The
+gateway verifies only; it never generates or holds a signing key.
+
+The resolved descriptor's `declared_protocols` must contain exactly one
+`urn:agent-federation:profile:sha256:<64 lowercase hex>` entry
+(`identity_profile_ref_missing` when absent, `identity_profile_ref_ambiguous`
+when more than one). The profile is then fetched from
+`https://<home_domain>/.well-known/agent-federation/profile.json` using the
+existing fetch envelope and canonical JCS profile path, and the computed URN
+must equal the declared reference (`profile_hash_mismatch` otherwise).
+
+### Resolution cache and refusal indistinguishability
+
+- positive identity cache: TTL **300 s**, keyed by `participant_id` +
+  publication digest; a cache hit still re-checks binding, signature, profile
+  and supersession, and the TTL is never extended by a hit;
+- negative cache: TTL **60 s**, keyed by domain, storing the collapsed
+  `identity_fetch_failed` refusal for transport/classification failures;
+- both caches have explicit maximum sizes (1024 entries each by default,
+  configurable on `AdmissionRegistryOptions`), sweep every expired entry on
+  insert/access regardless of whether its key is revisited, and evict the
+  oldest entry deterministically (FIFO) before insertion so the bound is never
+  exceeded; TTLs start when the fetch completes, not when it began;
+- version mismatches are request-specific and are not negative-cached;
+- an unreachable domain and an unknown participant both surface as
+  `identity_fetch_failed` (no oracle for which domains exist), and two
+  different fetch failure classes produce the same caller-facing response
+  while operator logs retain the precise reason.
 
 ## Profile retrieval, strict v0 parsing and fetch safety
 
@@ -259,15 +415,20 @@ file bytes (`raw bytes` digest differs; canonical JCS digest matches).
 ## Local acceptance store
 
 The store lives in `data/admission/` by default (overridable in
-`DemoServerOptions.admissionStoreDir` / embedding options) and is three
-append-only JSONL files:
+`DemoServerOptions.admissionStoreDir` / embedding options) and is append-only
+JSONL files:
 
 - `acceptances.jsonl` — exact UIA §9.1 `LocalAcceptanceRecord` objects;
 - `lifecycle-events.jsonl` — exact UIA §9.3 `LocalAcceptanceLifecycleEvent`
   objects (`ACTIVE | SUSPENDED | REINSTATED | REVOKED | EXPIRED`);
 - `transactions.jsonl` — commit-intent log for crash-consistent multi-append
   changes (not an identity record type; it references the exact §9.1 record
-  and §9.3 events committed together).
+  and §9.3 events committed together, plus the optional identity projection);
+- `identity-projections.jsonl` — gateway-local discovery projection metadata
+  keyed by `acceptance_id` (`identity_basis`, and for resolved acceptances
+  `identity_publication_url`, `identity_publication_digest`,
+  `identity_resolved_at`). It is not a UIA record type and never adds fields to
+  the §9.1 record.
 
 **Commit protocol and recovery.** A logical change (for example a supersession
 that revokes prior acceptances and records the replacement, or an operator
@@ -301,7 +462,8 @@ successful load the file-backed store serves reads from its parsed in-memory
 cache rather than re-parsing the full file per request. Lifecycle events are
 one per superseded/revoked acceptance; `transactions.jsonl` grows by one
 commit-intent line per committed change and may be archived when the store is
-rotated offline.
+rotated offline. Projection metadata is committed under the same intent log so
+recovery stays atomic with the record and lifecycle events.
 
 An operator's local list/revoke path is the CLI, not an unauthenticated HTTP
 route:
@@ -333,34 +495,43 @@ bounded projection) with:
 - `total` — total stored acceptance records;
 - `limit` — maximum entries returned (`DISCOVERY_ACCEPTANCE_LIMIT`, 50);
 - `acceptances` — the latest `limit` records (newest first), each the exact
-  §9.1 record plus `lifecycle_state` and `identity_basis: "self_asserted"`.
+  §9.1 record plus `lifecycle_state` and `identity_basis`. Self-asserted v1
+  entries carry `identity_basis: "self_asserted"`; resolved v2 entries carry
+  `identity_basis: "resolved"` plus `identity_publication_url`,
+  `identity_publication_digest` and `identity_resolved_at`. The record itself
+  is never extended.
 
-A standing limitation states these are self-declared records admitted through
-the operator registration gate: not a verified identity, not recognition of
-the claimed `participant_id`, not authority, grants or discovery ranking. The
-tool never selects targets and never mutates acceptance state. If the local
-store cannot be read, `local_acceptances` is `null` with a limitation rather
-than silently reporting an empty list.
+A standing limitation states these are local recognition records, not authority,
+grants or discovery ranking (ranking is not trust): self-declared inline records
+admitted through the operator registration gate carry `self_asserted`, while
+domain-bound publications resolved from the participant's `home_domain` carry
+`resolved` with the publication URL, digest and resolution time. The tool never
+selects targets and never mutates acceptance state. If the local store cannot
+be read, `local_acceptances` is `null` with a limitation rather than silently
+reporting an empty list.
 
 ## Not in this slice
 
-- Identity publication/resolution and byte comparison against records
-  published at `home_domain` (Slice 2, Issue #89), `did:web` binding,
-  `member` / `trusted` scopes, interaction receipts, and multi-gateway
-  convergence;
+- `did:web` binding (uia#96), portable attestations, `member` / `trusted`
+  scopes, interaction receipts, and multi-gateway convergence;
 - any authority grant, signed token, portable credential, gateway signing key,
   or target-agent invocation;
-- durable nonce/idempotency state across restarts (records and events are
-  durable; challenge/idempotency state is in-process);
+- durable nonce/idempotency/cache state across restarts (records, events and
+  projection metadata are durable; challenge, idempotency and identity caches
+  are in-process);
 - rate limiting/quota enforcement (split per Issue #86: edge per-IP limit and
   future per-participant gateway quota).
 
 ## Checks
 
-`bun run check` runs typecheck, lint and the test suite. New tests:
+`bun run check` runs typecheck, lint and the test suite. Tests:
 `tests/admission.test.ts` (operator gate, challenge cap, canonical profile and
 content failure matrix, concurrency lock, cap bound, fault-injected store
-recovery), `tests/federationFetch.test.ts` (SSRF/IPv6/content-type matrix and
-local loopback TLS pinning), `tests/participantProfile.test.ts` (known-answer
-parity and strict JSON/schema limits), and the extended response invariant in
+recovery, resolved v2 registration, impersonation/binding, caching, projection
+persistence and no-token HTTP path), `tests/identityPublication.test.ts`
+(publication strict parsing, binding rule, profile-reference extraction),
+`tests/federationFetch.test.ts` (SSRF/IPv6/content-type matrix, identity
+publication 64 KiB path and local loopback TLS pinning),
+`tests/participantProfile.test.ts` (known-answer parity and strict
+JSON/schema limits), and the extended response/signing-key invariants in
 `tests/repositoryInvariants.test.ts`.

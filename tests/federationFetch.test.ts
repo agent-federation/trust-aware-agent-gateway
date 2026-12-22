@@ -16,8 +16,12 @@ import {
   type AddressClass,
   classifyIpAddress,
   createPinnedLookup,
+  deriveIdentityPublicationUrl,
   deriveProfileUrl,
+  fetchIdentityPublication,
   fetchParticipantProfile,
+  IDENTITY_PUBLICATION_MAX_BYTES,
+  IDENTITY_PUBLICATION_PATH,
   type PinnedRequest,
   type PinnedRequestParams,
   PROFILE_MAX_BYTES,
@@ -477,5 +481,125 @@ describe("fetchParticipantProfile safety matrix", () => {
     });
     expect(result).toEqual({ ok: false, reason: "profile_url_not_home_domain" });
     expect(asked).toBe(false);
+  });
+});
+
+describe("identity publication fetch safety matrix", () => {
+  test("uses the fixed identity publication path with the 64 KiB / 5 s envelope", async () => {
+    const bytes = profileBytesOf('{"format":"agent-federation/identity-publication/v0"}');
+    const { request, calls } = requestFor(bytes);
+    const result = await fetchIdentityPublication("participant.example", {
+      resolve: resolverFor([PUBLIC_V4]),
+      request,
+    });
+    expect(result).toEqual({
+      ok: true,
+      url: `https://participant.example${IDENTITY_PUBLICATION_PATH}`,
+      bytes,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url.href).toBe(`https://participant.example${IDENTITY_PUBLICATION_PATH}`);
+    expect(calls[0]?.maxBytes).toBe(IDENTITY_PUBLICATION_MAX_BYTES);
+    expect(IDENTITY_PUBLICATION_MAX_BYTES).toBe(64 * 1024);
+    expect((calls[0]?.timeoutMs ?? 0) > 0).toBe(true);
+  });
+
+  test("accepts a publication larger than the profile bound up to 64 KiB", async () => {
+    const large = new Uint8Array(32 * 1024).fill(0x20);
+    const result = await fetchIdentityPublication("participant.example", {
+      resolve: resolverFor([PUBLIC_V4]),
+      request: requestFor(large).request,
+    });
+    expect(result.ok).toBe(true);
+    const oversized = await fetchIdentityPublication("participant.example", {
+      resolve: resolverFor([PUBLIC_V4]),
+      request: requestFor(new Uint8Array(IDENTITY_PUBLICATION_MAX_BYTES + 1)).request,
+    });
+    expect(oversized).toEqual({ ok: false, reason: "profile_body_too_large" });
+  });
+
+  test("rejects malformed home_domains before any resolution with identity_url_invalid", async () => {
+    let asked = false;
+    const result = await fetchIdentityPublication("https://participant.example/path", {
+      resolve: async () => {
+        asked = true;
+        return [PUBLIC_V4];
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: "identity_url_invalid" });
+    expect(asked).toBe(false);
+    expect(deriveIdentityPublicationUrl("localhost")).toEqual({
+      ok: false,
+      reason: "identity_url_invalid",
+    });
+  });
+
+  test("redirect, private, metadata, oversized and slow publications have distinct reasons", async () => {
+    const base = {
+      resolve: resolverFor([PUBLIC_V4]),
+      request: requestFor(new Uint8Array()).request,
+    };
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        ...base,
+        request: requestFor(new Uint8Array(), 302).request,
+      }),
+    ).toEqual({ ok: false, reason: "profile_redirect" });
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        resolve: resolverFor([{ address: "10.0.0.5", family: 4 }]),
+        request: base.request,
+      }),
+    ).toEqual({ ok: false, reason: "profile_private_address" });
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        resolve: resolverFor([{ address: "169.254.169.254", family: 4 }]),
+        request: base.request,
+      }),
+    ).toEqual({ ok: false, reason: "profile_metadata_address" });
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        ...base,
+        maxBytes: 4,
+        request: requestFor(profileBytesOf("12345")).request,
+      }),
+    ).toEqual({ ok: false, reason: "profile_body_too_large" });
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        resolve: resolverFor([PUBLIC_V6]),
+        request: () => new Promise(() => undefined),
+        timeoutMs: 20,
+      }),
+    ).toEqual({ ok: false, reason: "profile_timeout" });
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        ...base,
+        request: requestFor(profileBytesOf("{}"), 200, "text/plain").request,
+      }),
+    ).toEqual({ ok: false, reason: "profile_content_type_invalid" });
+  });
+
+  test("unreachable or missing publications collapse to identity_fetch_failed", async () => {
+    const request = requestFor(new Uint8Array()).request;
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        resolve: async () => {
+          throw new Error("ENOTFOUND hidden detail");
+        },
+        request,
+      }),
+    ).toEqual({ ok: false, reason: "identity_fetch_failed" });
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        resolve: resolverFor([]),
+        request,
+      }),
+    ).toEqual({ ok: false, reason: "identity_fetch_failed" });
+    expect(
+      await fetchIdentityPublication("participant.example", {
+        resolve: resolverFor([PUBLIC_V4]),
+        request: requestFor(new Uint8Array(), 404).request,
+      }),
+    ).toEqual({ ok: false, reason: "identity_fetch_failed" });
   });
 });

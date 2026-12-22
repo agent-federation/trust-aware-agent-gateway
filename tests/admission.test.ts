@@ -6,7 +6,7 @@
 // matrix itself lives in tests/federationFetch.test.ts.
 
 import { describe, expect, test } from "bun:test";
-import { sign as cryptoSign, generateKeyPairSync, type KeyObject } from "node:crypto";
+import { createHash, sign as cryptoSign, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,7 +17,10 @@ import {
   type AcceptanceView,
   ADMISSION_CONTEXT_SCOPE,
   ADMISSION_POLICY_RULE_REF,
+  ADMISSION_RESOLVED_BASIS,
+  ADMISSION_SELF_ASSERTED_BASIS,
   type AdmissionAcceptanceRecord,
+  type AdmissionIdentityPublicationFetcher,
   type AdmissionLifecycleEvent,
   AdmissionRegistry,
   type AdmissionStore,
@@ -25,18 +28,27 @@ import {
   admissionRefusalHttpStatus,
   type FileAdmissionAppendBoundary,
   FileAdmissionStore,
+  IDENTITY_NEGATIVE_CACHE_TTL_MS,
+  IDENTITY_POSITIVE_CACHE_TTL_MS,
+  type IdentityResolutionFailure,
   isTerminalLifecycleState,
   lifecycleStateOf,
   MemoryAdmissionStore,
   NONCE_TTL_MS,
   parseRegistrationRequest,
+  parseResolvedRegistrationRequest,
   parseRevokeRequest,
   type RegistrationOutcome,
   type RegistrationRequest,
+  type ResolvedRegistrationRequest,
   registrationSigningPayload,
+  resolvedRegistrationSigningPayload,
 } from "../src/admission.js";
+import { canonicalizeToBytes } from "../src/canonical.js";
 import { createHandler } from "../src/demoServer.js";
-import type { ProfileFetchResult } from "../src/federationFetch.js";
+import type { IdentityFetchResult, ProfileFetchResult } from "../src/federationFetch.js";
+import { IDENTITY_PUBLICATION_PATH } from "../src/federationFetch.js";
+import { IDENTITY_PUBLICATION_FORMAT } from "../src/identityPublication.js";
 import { createGatewayServer } from "../src/mcpServer.js";
 import { canonicalProfileFromBytes, profileBytesOf } from "../src/participantProfile.js";
 import { GATEWAY_DOMAIN } from "../src/registry.js";
@@ -61,6 +73,10 @@ if (!PROFILE_DIGEST.ok) throw new Error("test fixture profile invalid");
 const PROFILE_HASH_REF = PROFILE_DIGEST.urn;
 const OPERATOR_TOKEN = "test-operator-token";
 const OPERATOR_AUTH = `Bearer ${OPERATOR_TOKEN}`;
+const RESOLVED_DOMAIN = "resolved.example";
+const RESOLVED_PARTICIPANT_ID = `participant:${RESOLVED_DOMAIN}`;
+const RESOLVED_VERSION_ID = `idv:${RESOLVED_DOMAIN}@1`;
+const RESOLVED_PUBLICATION_URL = `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`;
 
 interface TestKeypair {
   readonly privateKey: KeyObject;
@@ -125,6 +141,103 @@ function descriptorFor(overrides: Record<string, unknown> = {}): Record<string, 
     lineage: [],
     published_at: BASE_TIME - 60_000,
     ...overrides,
+  };
+}
+
+function resolvedParticipantRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return participantRecord({
+    id: RESOLVED_PARTICIPANT_ID,
+    home_domain: RESOLVED_DOMAIN,
+    ...overrides,
+  });
+}
+
+function resolvedDescriptor(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return descriptorFor({
+    id: RESOLVED_VERSION_ID,
+    participant_id: RESOLVED_PARTICIPANT_ID,
+    ...overrides,
+  });
+}
+
+function publicationEnvelope(
+  participant: Record<string, unknown> = resolvedParticipantRecord(),
+  version: Record<string, unknown> = resolvedDescriptor(),
+): Record<string, unknown> {
+  return {
+    format: IDENTITY_PUBLICATION_FORMAT,
+    participant_record: participant,
+    identity_version_descriptor: version,
+  };
+}
+
+function publicationBytes(value: unknown = publicationEnvelope()): Uint8Array {
+  return profileBytesOf(JSON.stringify(value));
+}
+
+function expectedPublicationDigest(
+  participant: Record<string, unknown>,
+  version: Record<string, unknown>,
+): string {
+  const hex = createHash("sha256")
+    .update(
+      canonicalizeToBytes({
+        format: IDENTITY_PUBLICATION_FORMAT,
+        participant_record: participant,
+        identity_version_descriptor: version,
+      }),
+    )
+    .digest("hex");
+  return `urn:hash:sha256:${hex}`;
+}
+
+interface ResolvedRequestOptions {
+  readonly participant_id?: string;
+  readonly identity_version_id?: string;
+  readonly nonce: string;
+  readonly idempotencyKey?: string;
+  readonly signature?: string;
+  readonly signKey?: TestKeypair;
+  readonly descriptorHashOverride?: string;
+  readonly descriptor?: Record<string, unknown>;
+  readonly participant?: Record<string, unknown>;
+  readonly skipSign?: boolean;
+}
+
+function makeResolvedRequest(options: ResolvedRequestOptions): ResolvedRegistrationRequest {
+  const descriptorValue = options.descriptor ?? resolvedDescriptor();
+  const fields = {
+    participant_id: options.participant_id ?? RESOLVED_PARTICIPANT_ID,
+    identity_version_id: options.identity_version_id ?? RESOLVED_VERSION_ID,
+    nonce: options.nonce,
+    idempotencyKey: options.idempotencyKey ?? `resolved-${options.nonce}`,
+  };
+  let signature = options.signature;
+  if (signature === undefined) {
+    if (options.skipSign === true) {
+      signature = "unsigned";
+    } else {
+      try {
+        const hash = options.descriptorHashOverride ?? requireUia().descriptorHash(descriptorValue);
+        const payload = resolvedRegistrationSigningPayload({ ...fields, signature: "" }, hash);
+        signature = Buffer.from(
+          cryptoSign(null, Buffer.from(payload), (options.signKey ?? KEY).privateKey),
+        ).toString("base64url");
+      } catch {
+        signature = "unsigned";
+      }
+    }
+  }
+  return { ...fields, signature };
+}
+
+function identityFetchFor(
+  bytes: Uint8Array = publicationBytes(),
+  domain: string = RESOLVED_DOMAIN,
+): AdmissionIdentityPublicationFetcher {
+  return async (homeDomain: string): Promise<IdentityFetchResult> => {
+    if (homeDomain !== domain) return { ok: false, reason: "identity_fetch_failed" };
+    return { ok: true, url: `https://${domain}${IDENTITY_PUBLICATION_PATH}`, bytes };
   };
 }
 
@@ -193,7 +306,9 @@ interface Harness {
   readonly store: AdmissionStore;
   readonly clock: { value: number };
   readonly errors: unknown[];
+  readonly identityFailures: readonly IdentityResolutionFailure[];
   readonly fetchCalls: () => number;
+  readonly identityFetchCalls: () => number;
 }
 
 function makeHarness(
@@ -201,43 +316,74 @@ function makeHarness(
     readonly store?: AdmissionStore;
     readonly clock?: { value: number };
     readonly fetchProfile?: (homeDomain: string) => Promise<ProfileFetchResult>;
+    readonly fetchIdentityPublication?: AdmissionIdentityPublicationFetcher;
     readonly onInternalError?: (error: unknown) => void;
+    readonly onIdentityResolutionFailure?: (failure: IdentityResolutionFailure) => void;
     readonly maxOutstandingChallenges?: number;
     readonly maxAcceptanceRecords?: number;
-    readonly operatorToken?: string;
+    readonly maxIdentityPositiveCacheEntries?: number;
+    readonly maxIdentityNegativeCacheEntries?: number;
+    readonly operatorToken?: string | null;
   } = {},
 ): Harness {
   const library = requireUia();
   const store = options.store ?? new MemoryAdmissionStore();
   const clock = options.clock ?? { value: BASE_TIME };
   const errors: unknown[] = [];
+  const identityFailures: IdentityResolutionFailure[] = [];
   let calls = 0;
+  let identityCalls = 0;
   const fetchProfile =
     options.fetchProfile ??
     (async (homeDomain: string): Promise<ProfileFetchResult> => {
       calls += 1;
-      if (homeDomain !== HOME_DOMAIN) return { ok: false, reason: "profile_fetch_failed" };
+      if (homeDomain !== HOME_DOMAIN && homeDomain !== RESOLVED_DOMAIN) {
+        return { ok: false, reason: "profile_fetch_failed" };
+      }
       return {
         ok: true,
         url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
         bytes: PROFILE_BYTES,
       };
     });
+  const fetchIdentityPublication = async (homeDomain: string): Promise<IdentityFetchResult> => {
+    identityCalls += 1;
+    return (options.fetchIdentityPublication ?? identityFetchFor())(homeDomain);
+  };
   const registry = new AdmissionRegistry({
     store,
     uia: library,
     now: () => clock.value,
     fetchProfile,
-    operatorToken: options.operatorToken ?? OPERATOR_TOKEN,
+    fetchIdentityPublication,
+    ...(options.operatorToken === null ? {} : { operatorToken: options.operatorToken ?? OPERATOR_TOKEN }),
     onInternalError: options.onInternalError ?? ((error) => errors.push(error)),
+    onIdentityResolutionFailure: (failure) => {
+      identityFailures.push(failure);
+      options.onIdentityResolutionFailure?.(failure);
+    },
     ...(options.maxOutstandingChallenges === undefined
       ? {}
       : { maxOutstandingChallenges: options.maxOutstandingChallenges }),
     ...(options.maxAcceptanceRecords === undefined
       ? {}
       : { maxAcceptanceRecords: options.maxAcceptanceRecords }),
+    ...(options.maxIdentityPositiveCacheEntries === undefined
+      ? {}
+      : { maxIdentityPositiveCacheEntries: options.maxIdentityPositiveCacheEntries }),
+    ...(options.maxIdentityNegativeCacheEntries === undefined
+      ? {}
+      : { maxIdentityNegativeCacheEntries: options.maxIdentityNegativeCacheEntries }),
   });
-  return { registry, store, clock, errors, fetchCalls: () => calls };
+  return {
+    registry,
+    store,
+    clock,
+    errors,
+    identityFailures,
+    fetchCalls: () => calls,
+    identityFetchCalls: () => identityCalls,
+  };
 }
 
 async function registerWithChallenge(
@@ -247,6 +393,20 @@ async function registerWithChallenge(
   const challenge = issueChallenge(harness.registry);
   const request = makeRequest({ ...options, nonce: challenge.nonce });
   const outcome = await submit(harness.registry, request);
+  return { request, outcome };
+}
+
+async function submitResolved(registry: AdmissionRegistry, request: unknown): Promise<RegistrationOutcome> {
+  return registry.register(request);
+}
+
+async function registerResolved(
+  harness: Harness,
+  options: Omit<ResolvedRequestOptions, "nonce"> = {},
+): Promise<{ request: ResolvedRegistrationRequest; outcome: RegistrationOutcome }> {
+  const challenge = issueChallenge(harness.registry);
+  const request = makeResolvedRequest({ ...options, nonce: challenge.nonce });
+  const outcome = await submitResolved(harness.registry, request);
   return { request, outcome };
 }
 
@@ -285,6 +445,21 @@ describe("admission parsing and challenge", () => {
     expect(parseRegistrationRequest({ ...valid, participant_record: "not-object" }).ok).toBe(false);
   });
 
+  test("resolved v2 registration request parsing is strict and rejects inline v1 fields", () => {
+    const valid = {
+      participant_id: RESOLVED_PARTICIPANT_ID,
+      identity_version_id: RESOLVED_VERSION_ID,
+      nonce: "n2",
+      idempotencyKey: "resolved-n2",
+      signature: "signed",
+    };
+    expect(parseResolvedRegistrationRequest(valid).ok).toBe(true);
+    expect(parseResolvedRegistrationRequest({ ...valid, extra: true }).ok).toBe(false);
+    expect(parseResolvedRegistrationRequest({ ...valid, participant_record: {} }).ok).toBe(false);
+    expect(parseResolvedRegistrationRequest({ ...valid, participant_id: "" }).ok).toBe(false);
+    expect(parseResolvedRegistrationRequest(null).ok).toBe(false);
+  });
+
   test("revoke parsing is strict", () => {
     expect(parseRevokeRequest({ acceptance_id: "a", reason: "why", evidence_refs: ["ref"] }).ok).toBe(true);
     expect(parseRevokeRequest({ acceptance_id: "a", reason: "" }).ok).toBe(false);
@@ -292,12 +467,12 @@ describe("admission parsing and challenge", () => {
   });
 
   test("challenge has the exact { nonce, expiresAt } shape and 120s TTL", () => {
-    const harness = makeHarness();
-    const first = issueChallenge(harness.registry);
+    const registry = new AdmissionRegistry({ store: new MemoryAdmissionStore(), now: () => BASE_TIME });
+    const first = issueChallenge(registry);
     expect(Object.keys(first).sort()).toEqual(["expiresAt", "nonce"]);
     expect(first.expiresAt).toBe(BASE_TIME + NONCE_TTL_MS);
     expect(first.nonce.length).toBeGreaterThanOrEqual(32);
-    const second = issueChallenge(harness.registry);
+    const second = issueChallenge(registry);
     expect(second.nonce).not.toBe(first.nonce);
     expect(NONCE_TTL_MS).toBe(120_000);
   });
@@ -1288,6 +1463,7 @@ describe("admission HTTP endpoints", () => {
   function httpHarness(
     options: {
       readonly fetchProfile?: (homeDomain: string) => Promise<ProfileFetchResult>;
+      readonly identityPublicationFetch?: AdmissionIdentityPublicationFetcher;
       readonly operatorToken?: string | null;
     } = {},
   ) {
@@ -1315,6 +1491,9 @@ describe("admission HTTP endpoints", () => {
             url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
             bytes: PROFILE_BYTES,
           })),
+        ...(options.identityPublicationFetch === undefined
+          ? {}
+          : { identityPublicationFetch: options.identityPublicationFetch }),
         logger: (entry) => logs.push(entry),
       },
     );
@@ -1515,6 +1694,122 @@ describe("admission HTTP endpoints", () => {
     }
   });
 
+  uiaTest("HTTP /federation/register accepts a resolved v2 request without an operator token", async () => {
+    const harness = httpHarness({
+      operatorToken: null,
+      identityPublicationFetch: identityFetchFor(),
+    });
+    try {
+      const challengeResponse = await harness.handler(
+        new Request("http://localhost:8080/federation/challenge"),
+      );
+      const challenge = (await challengeResponse.json()) as { nonce: string };
+      const request = makeResolvedRequest({
+        nonce: challenge.nonce,
+        idempotencyKey: "http-resolved-no-token",
+      });
+      const response = await harness.handler(
+        new Request("http://localhost:8080/federation/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(request),
+        }),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(ACCEPTANCE_FIELDS);
+      expect(body.subject_version_id).toBe(RESOLVED_VERSION_ID);
+      expect("identity_basis" in body).toBe(false);
+
+      const stored = acceptanceViews(new FileAdmissionStore(harness.storeDir));
+      expect(stored).toHaveLength(1);
+      const view = stored[0] as AcceptanceView;
+      expect(view.identity_basis).toBe(ADMISSION_RESOLVED_BASIS);
+      expect(view.identity_publication_url).toBe(RESOLVED_PUBLICATION_URL);
+      expect(view.identity_publication_digest).toBe(
+        expectedPublicationDigest(resolvedParticipantRecord(), resolvedDescriptor()),
+      );
+      expect(view.identity_resolved_at).toBe(BASE_TIME);
+
+      // The v1 inline path on the same tokenless server remains disabled.
+      const v1Request = makeRequest({ nonce: "unused", idempotencyKey: "http-v1-disabled" });
+      const disabled = await harness.handler(
+        new Request("http://localhost:8080/federation/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(v1Request),
+        }),
+      );
+      expect(disabled.status).toBe(503);
+      expect(((await disabled.json()) as { error: { code: string } }).error.code).toBe(
+        "registration_disabled",
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  uiaTest("private-address and NXDOMAIN publication failures are indistinguishable to callers", async () => {
+    const attempt = async (
+      reason: "profile_private_address" | "identity_fetch_failed",
+    ): Promise<{
+      readonly status: number;
+      readonly text: string;
+      readonly logs: readonly Record<string, unknown>[];
+    }> => {
+      const harness = httpHarness({
+        operatorToken: null,
+        identityPublicationFetch: async () => ({ ok: false, reason }),
+      });
+      try {
+        const challengeResponse = await harness.handler(
+          new Request("http://localhost:8080/federation/challenge"),
+        );
+        const challenge = (await challengeResponse.json()) as { nonce: string };
+        const request = makeResolvedRequest({
+          nonce: challenge.nonce,
+          idempotencyKey: `oracle-${reason}`,
+        });
+        const response = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(request),
+          }),
+        );
+        return { status: response.status, text: await response.text(), logs: harness.logs };
+      } finally {
+        harness.cleanup();
+      }
+    };
+    const privateAttempt = await attempt("profile_private_address");
+    const nxdomainAttempt = await attempt("identity_fetch_failed");
+    expect(privateAttempt.status).toBe(422);
+    expect(nxdomainAttempt.status).toBe(privateAttempt.status);
+    expect(privateAttempt.text).toBe(nxdomainAttempt.text);
+    const parsed = JSON.parse(privateAttempt.text) as { error: { code: string; reasons: string[] } };
+    expect(parsed.error.code).toBe("identity_fetch_failed");
+    expect(parsed.error.reasons).toEqual(["identity_fetch_failed"]);
+    expect(
+      privateAttempt.logs.some(
+        (entry) =>
+          entry.route === "/federation" &&
+          entry.outcome === "identity_resolution_refused" &&
+          entry.reason === "profile_private_address" &&
+          entry.reported === "identity_fetch_failed",
+      ),
+    ).toBe(true);
+    expect(
+      nxdomainAttempt.logs.some(
+        (entry) =>
+          entry.route === "/federation" &&
+          entry.outcome === "identity_resolution_refused" &&
+          entry.reason === "identity_fetch_failed" &&
+          entry.reported === "identity_fetch_failed",
+      ),
+    ).toBe(true);
+  });
+
   uiaTest("an internal admission failure never leaks exception text to the client", async () => {
     const harness = httpHarness({
       fetchProfile: async () => {
@@ -1547,5 +1842,828 @@ describe("admission HTTP endpoints", () => {
     } finally {
       harness.cleanup();
     }
+  });
+});
+
+describe("resolved identity registration (Slice 2)", () => {
+  uiaTest(
+    "a participant under its own domain registers without an operator token; basis is resolved and §9.1 stays exact",
+    async () => {
+      const harness = makeHarness({ operatorToken: null });
+      const challenge = issueChallenge(harness.registry);
+      const request = makeResolvedRequest({ nonce: challenge.nonce, idempotencyKey: "resolved-first" });
+      const outcome = await harness.registry.register(request, null);
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      expect(Object.keys(outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
+      expect(outcome.record.subject_version_id).toBe(RESOLVED_VERSION_ID);
+      expect(outcome.record.context_scope).toBe("probation");
+      expect(requireUia().createLocalAcceptanceRecord(outcome.record).ok).toBe(true);
+      expect("identity_basis" in outcome.record).toBe(false);
+
+      const views = harness.registry.listAcceptances();
+      expect(views).toHaveLength(1);
+      const view = views[0] as AcceptanceView;
+      expect(view.identity_basis).toBe(ADMISSION_RESOLVED_BASIS);
+      expect(view.lifecycle_state).toBe("ACTIVE");
+      expect(view.identity_publication_url).toBe(RESOLVED_PUBLICATION_URL);
+      expect(view.identity_publication_digest).toBe(
+        expectedPublicationDigest(resolvedParticipantRecord(), resolvedDescriptor()),
+      );
+      expect(view.identity_resolved_at).toBe(BASE_TIME);
+      expect(Object.keys(view).sort()).toEqual(
+        [
+          ...ACCEPTANCE_FIELDS,
+          "lifecycle_state",
+          "identity_basis",
+          "identity_publication_url",
+          "identity_publication_digest",
+          "identity_resolved_at",
+        ].sort(),
+      );
+      expect(harness.identityFetchCalls()).toBe(1);
+      expect(harness.fetchCalls()).toBe(1);
+
+      // The stored §9.1 record itself has exactly nine fields; the basis and
+      // resolution metadata live in the store's projection sidecar.
+      expect(harness.store.listRecords()).toHaveLength(1);
+      expect(Object.keys(harness.store.listRecords()[0] ?? {}).sort()).toEqual(ACCEPTANCE_FIELDS);
+      expect(harness.store.listProjections?.() ?? []).toEqual([
+        {
+          acceptance_id: outcome.record.acceptance_id,
+          identity_basis: ADMISSION_RESOLVED_BASIS,
+          identity_publication_url: RESOLVED_PUBLICATION_URL,
+          identity_publication_digest: expectedPublicationDigest(
+            resolvedParticipantRecord(),
+            resolvedDescriptor(),
+          ),
+          identity_resolved_at: BASE_TIME,
+        },
+      ]);
+    },
+  );
+
+  uiaTest(
+    "the v1 inline path stays token-only and self_asserted while v2 works without a token",
+    async () => {
+      const noToken = makeHarness({ operatorToken: null });
+      const v1Challenge = issueChallenge(noToken.registry);
+      const v1Request = makeRequest({ nonce: v1Challenge.nonce, idempotencyKey: "v1-no-token" });
+      const v1Refused = await noToken.registry.register(v1Request, OPERATOR_AUTH);
+      expect(v1Refused).toMatchObject({ ok: false, reasons: ["registration_disabled"] });
+      expect(noToken.store.listRecords()).toHaveLength(0);
+      // The refused v1 attempt consumed no nonce, so a v2 registration works.
+      const resolved = await registerResolved(noToken, { idempotencyKey: "v2-no-token" });
+      expect(resolved.outcome.ok).toBe(true);
+
+      const withToken = makeHarness();
+      const challenge = issueChallenge(withToken.registry);
+      const request = makeRequest({ nonce: challenge.nonce, idempotencyKey: "v1-token" });
+      const unauthorized = await withToken.registry.register(request, "Bearer wrong-token");
+      expect(unauthorized).toMatchObject({ ok: false, reasons: ["registration_unauthorized"] });
+      const accepted = await withToken.registry.register(request, OPERATOR_AUTH);
+      expect(accepted.ok).toBe(true);
+      const view = withToken.registry.listAcceptances()[0] as AcceptanceView;
+      expect(view.identity_basis).toBe(ADMISSION_SELF_ASSERTED_BASIS);
+      expect(Object.keys(view).sort()).toEqual(
+        [...ACCEPTANCE_FIELDS, "lifecycle_state", "identity_basis"].sort(),
+      );
+    },
+  );
+
+  uiaTest(
+    "impersonation: a victim participant_id served from an attacker domain is refused with identity_domain_mismatch",
+    async () => {
+      const attackerDomain = "attacker.example";
+      const victimId = "participant:victim.example";
+      const attackerPublication = publicationEnvelope(
+        resolvedParticipantRecord({ id: `participant:${attackerDomain}`, home_domain: attackerDomain }),
+        resolvedDescriptor({ participant_id: `participant:${attackerDomain}` }),
+      );
+      const harness = makeHarness({
+        fetchIdentityPublication: async () => ({
+          ok: true,
+          url: `https://${attackerDomain}${IDENTITY_PUBLICATION_PATH}`,
+          bytes: publicationBytes(attackerPublication),
+        }),
+      });
+      const challenge = issueChallenge(harness.registry);
+      const request = makeResolvedRequest({
+        participant_id: victimId,
+        identity_version_id: "idv:victim.example@1",
+        nonce: challenge.nonce,
+        idempotencyKey: "impersonation-victim",
+      });
+      const outcome = await harness.registry.register(request, null);
+      expect(outcome).toMatchObject({ ok: false, reasons: ["identity_domain_mismatch"] });
+      expect(harness.store.listRecords()).toHaveLength(0);
+      expect(harness.store.listEvents()).toHaveLength(0);
+
+      // The same refusal when an attacker-hosted publication names the victim
+      // participant in its UIA record.
+      const attackerParticipant = resolvedParticipantRecord({
+        id: victimId,
+        home_domain: attackerDomain,
+      });
+      const attackerDescriptor = resolvedDescriptor({ participant_id: victimId });
+      const namedVictim = makeHarness({
+        fetchIdentityPublication: identityFetchFor(
+          publicationBytes(publicationEnvelope(attackerParticipant, attackerDescriptor)),
+          attackerDomain,
+        ),
+      });
+      const challenge2 = issueChallenge(namedVictim.registry);
+      const outcome2 = await namedVictim.registry.register(
+        makeResolvedRequest({
+          participant_id: `participant:${attackerDomain}`,
+          identity_version_id: RESOLVED_VERSION_ID,
+          nonce: challenge2.nonce,
+          idempotencyKey: "impersonation-named-victim",
+        }),
+        null,
+      );
+      expect(outcome2).toMatchObject({ ok: false, reasons: ["identity_domain_mismatch"] });
+      expect(namedVictim.store.listRecords()).toHaveLength(0);
+    },
+  );
+
+  uiaTest("publication from the right host naming another participant is refused", async () => {
+    const otherId = "participant:other.example";
+    const namingOther = publicationEnvelope(
+      resolvedParticipantRecord({ id: otherId }),
+      resolvedDescriptor({ participant_id: otherId }),
+    );
+    const wrongParticipant = makeHarness({
+      fetchIdentityPublication: identityFetchFor(publicationBytes(namingOther)),
+    });
+    const first = await registerResolved(wrongParticipant, { idempotencyKey: "naming-other" });
+    expect(first.outcome).toMatchObject({ ok: false, reasons: ["identity_domain_mismatch"] });
+
+    const wrongHome = publicationEnvelope(
+      resolvedParticipantRecord({ home_domain: "attacker.example" }),
+      resolvedDescriptor(),
+    );
+    const wrongDomain = makeHarness({
+      fetchIdentityPublication: identityFetchFor(publicationBytes(wrongHome)),
+    });
+    const second = await registerResolved(wrongDomain, { idempotencyKey: "wrong-home-domain" });
+    expect(second.outcome).toMatchObject({ ok: false, reasons: ["identity_domain_mismatch"] });
+  });
+
+  uiaTest(
+    "descriptor id must match the requested identity_version_id and is not negative-cached",
+    async () => {
+      const publication = publicationEnvelope(
+        resolvedParticipantRecord(),
+        resolvedDescriptor({ id: "idv:resolved.example@2" }),
+      );
+      let corrected = false;
+      const harness = makeHarness({
+        fetchIdentityPublication: async (homeDomain) => {
+          if (homeDomain !== RESOLVED_DOMAIN) return { ok: false, reason: "identity_fetch_failed" };
+          return {
+            ok: true,
+            url: `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
+            bytes: corrected ? publicationBytes() : publicationBytes(publication),
+          };
+        },
+      });
+      const first = await registerResolved(harness, { idempotencyKey: "version-mismatch" });
+      expect(first.outcome).toMatchObject({ ok: false, reasons: ["identity_version_mismatch"] });
+      corrected = true;
+      const second = await registerResolved(harness, { idempotencyKey: "version-corrected" });
+      expect(second.outcome.ok).toBe(true);
+      expect(harness.identityFetchCalls()).toBe(2);
+    },
+  );
+
+  uiaTest(
+    "publication fetch/classification failures collapse to identity_fetch_failed while operator logs keep the precise reason",
+    async () => {
+      const invalidId = makeHarness();
+      const badIdChallenge = issueChallenge(invalidId.registry);
+      const badId = await invalidId.registry.register(
+        makeResolvedRequest({
+          participant_id: "participant:bad..example",
+          identity_version_id: RESOLVED_VERSION_ID,
+          nonce: badIdChallenge.nonce,
+          idempotencyKey: "bad-identity-url",
+        }),
+        null,
+      );
+      expect(badId).toMatchObject({ ok: false, reasons: ["identity_url_invalid"] });
+      expect(invalidId.identityFetchCalls()).toBe(0);
+
+      for (const reason of [
+        "identity_fetch_failed",
+        "profile_redirect",
+        "profile_private_address",
+        "profile_metadata_address",
+        "profile_body_too_large",
+        "profile_timeout",
+        "profile_content_type_invalid",
+      ] as const) {
+        const harness = makeHarness({
+          fetchIdentityPublication: async () => ({ ok: false, reason }),
+        });
+        const result = await registerResolved(harness, { idempotencyKey: `fetch-${reason}` });
+        expect(result.outcome, reason).toMatchObject({
+          ok: false,
+          reasons: ["identity_fetch_failed"],
+        });
+        expect(
+          harness.identityFailures.some(
+            (failure) =>
+              failure.stage === "fetch" &&
+              failure.reason === reason &&
+              failure.reported === "identity_fetch_failed",
+          ),
+          reason,
+        ).toBe(true);
+        expect(harness.store.listRecords()).toHaveLength(0);
+      }
+    },
+  );
+
+  uiaTest("unknown fields and invalid publication records are refused on the resolved path", async () => {
+    const unknownEnvelope = makeHarness({
+      fetchIdentityPublication: identityFetchFor(
+        publicationBytes({ ...publicationEnvelope(), unexpected: true }),
+      ),
+    });
+    expect((await registerResolved(unknownEnvelope)).outcome).toMatchObject({
+      ok: false,
+      reasons: ["identity_publication_invalid"],
+    });
+
+    const unknownParticipantField = makeHarness({
+      fetchIdentityPublication: identityFetchFor(
+        publicationBytes(
+          publicationEnvelope(resolvedParticipantRecord({ extra: true }), resolvedDescriptor()),
+        ),
+      ),
+    });
+    expect((await registerResolved(unknownParticipantField)).outcome).toMatchObject({
+      ok: false,
+      reasons: ["participant_record_invalid"],
+    });
+
+    const invalidJson = makeHarness({
+      fetchIdentityPublication: identityFetchFor(profileBytesOf("{not json")),
+    });
+    expect((await registerResolved(invalidJson)).outcome).toMatchObject({
+      ok: false,
+      reasons: ["identity_publication_invalid"],
+    });
+  });
+
+  uiaTest("resolved path enforces the profile reference rule and canonical profile hash", async () => {
+    const missing = makeHarness({
+      fetchIdentityPublication: identityFetchFor(
+        publicationBytes(
+          publicationEnvelope(
+            resolvedParticipantRecord(),
+            resolvedDescriptor({ declared_protocols: ["mcp"] }),
+          ),
+        ),
+      ),
+    });
+    const missingResult = await missing.registry.register(
+      makeResolvedRequest({
+        nonce: issueChallenge(missing.registry).nonce,
+        descriptor: resolvedDescriptor({ declared_protocols: ["mcp"] }),
+        idempotencyKey: "missing-profile-ref",
+      }),
+      null,
+    );
+    expect(missingResult).toMatchObject({ ok: false, reasons: ["identity_profile_ref_missing"] });
+
+    const secondRef = `urn:agent-federation:profile:sha256:${"b".repeat(64)}`;
+    const ambiguousDescriptor = resolvedDescriptor({
+      declared_protocols: ["mcp", PROFILE_HASH_REF, secondRef],
+    });
+    const ambiguous = makeHarness({
+      fetchIdentityPublication: identityFetchFor(
+        publicationBytes(publicationEnvelope(resolvedParticipantRecord(), ambiguousDescriptor)),
+      ),
+    });
+    const ambiguousResult = await ambiguous.registry.register(
+      makeResolvedRequest({
+        nonce: issueChallenge(ambiguous.registry).nonce,
+        descriptor: ambiguousDescriptor,
+        idempotencyKey: "ambiguous-profile-ref",
+      }),
+      null,
+    );
+    expect(ambiguousResult).toMatchObject({
+      ok: false,
+      reasons: ["identity_profile_ref_ambiguous"],
+    });
+
+    const mismatch = makeHarness({
+      fetchProfile: async () => ({
+        ok: true,
+        url: `https://${RESOLVED_DOMAIN}/.well-known/agent-federation/profile.json`,
+        bytes: profileBytesOf(
+          '{"profile_version":"0.1.0","role":"gateway","capabilities":[],"interfaces":[],"constraints":{}}',
+        ),
+      }),
+    });
+    const mismatchResult = await registerResolved(mismatch, { idempotencyKey: "resolved-hash-mismatch" });
+    expect(mismatchResult.outcome).toMatchObject({ ok: false, reasons: ["profile_hash_mismatch"] });
+  });
+
+  uiaTest("registration v2 signature binds the request fields and descriptor hash", async () => {
+    const wrongKey = makeHarness();
+    expect((await registerResolved(wrongKey, { signKey: OTHER_KEY })).outcome).toMatchObject({
+      ok: false,
+      reasons: ["signature_invalid"],
+    });
+
+    const noCredentials = resolvedDescriptor({ public_credentials: [] });
+    const noKey = makeHarness({
+      fetchIdentityPublication: identityFetchFor(
+        publicationBytes(publicationEnvelope(resolvedParticipantRecord(), noCredentials)),
+      ),
+    });
+    const noKeyOutcome = await noKey.registry.register(
+      makeResolvedRequest({
+        nonce: issueChallenge(noKey.registry).nonce,
+        descriptor: noCredentials,
+        skipSign: true,
+        idempotencyKey: "resolved-no-key",
+      }),
+      null,
+    );
+    expect(noKeyOutcome).toMatchObject({ ok: false, reasons: ["no_verification_key"] });
+
+    const tamperedHarness = makeHarness();
+    const challenge = issueChallenge(tamperedHarness.registry);
+    const signed = makeResolvedRequest({ nonce: challenge.nonce, idempotencyKey: "resolved-tamper" });
+    const tampered = { ...signed, idempotencyKey: "resolved-tampered" };
+    const tamperedOutcome = await tamperedHarness.registry.register(tampered, null);
+    expect(tamperedOutcome).toMatchObject({ ok: false, reasons: ["signature_invalid"] });
+
+    const payload = resolvedRegistrationSigningPayload(
+      {
+        participant_id: RESOLVED_PARTICIPANT_ID,
+        identity_version_id: RESOLVED_VERSION_ID,
+        nonce: "nonce-1",
+        idempotencyKey: "key-1",
+        signature: "",
+      },
+      requireUia().descriptorHash(resolvedDescriptor()),
+    );
+    const parsedPayload = JSON.parse(new TextDecoder().decode(payload)) as Record<string, unknown>;
+    expect(Object.keys(parsedPayload).sort()).toEqual(
+      ["type", "participant_id", "identity_version_id", "nonce", "idempotencyKey", "descriptor_hash"].sort(),
+    );
+    expect(parsedPayload.type).toBe("agent-federation:registration:v2");
+  });
+
+  uiaTest("idempotency, positive 300 s cache and negative 60 s cache bound resolution work", async () => {
+    const harness = makeHarness();
+    const challenge = issueChallenge(harness.registry);
+    const request = makeResolvedRequest({ nonce: challenge.nonce, idempotencyKey: "cache-idempotent" });
+    const first = await harness.registry.register(request, null);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    const replay = await harness.registry.register(request, null);
+    expect(replay.ok).toBe(true);
+    if (replay.ok) expect(replay.record.acceptance_id).toBe(first.record.acceptance_id);
+    expect(harness.identityFetchCalls()).toBe(1);
+    expect(harness.fetchCalls()).toBe(1);
+
+    harness.clock.value = BASE_TIME + 1_000;
+    const second = await registerResolved(harness, { idempotencyKey: "cache-second" });
+    expect(second.outcome.ok).toBe(true);
+    expect(harness.identityFetchCalls()).toBe(1);
+    expect(harness.fetchCalls()).toBe(2);
+    expect(harness.store.listRecords()).toHaveLength(2);
+    expect(harness.store.listEvents()).toHaveLength(1);
+
+    // The positive TTL is 300 s from resolution and is not silently extended
+    // by a cache hit; after it expires the publication is fetched again.
+    harness.clock.value = BASE_TIME + 1_000 + IDENTITY_POSITIVE_CACHE_TTL_MS;
+    const third = await registerResolved(harness, { idempotencyKey: "cache-third" });
+    expect(third.outcome.ok).toBe(true);
+    expect(harness.identityFetchCalls()).toBe(2);
+
+    let available = false;
+    let calls = 0;
+    harness.clock.value = BASE_TIME;
+    const negativeHarness = makeHarness({
+      fetchIdentityPublication: async (homeDomain) => {
+        calls += 1;
+        if (!available || homeDomain !== RESOLVED_DOMAIN) {
+          return { ok: false, reason: "identity_fetch_failed" };
+        }
+        return {
+          ok: true,
+          url: `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
+          bytes: publicationBytes(),
+        };
+      },
+    });
+    const negativeFirst = await registerResolved(negativeHarness, { idempotencyKey: "neg-1" });
+    expect(negativeFirst.outcome).toMatchObject({ ok: false, reasons: ["identity_fetch_failed"] });
+    expect(calls).toBe(1);
+    available = true;
+    const negativeCached = await registerResolved(negativeHarness, { idempotencyKey: "neg-2" });
+    expect(negativeCached.outcome).toMatchObject({ ok: false, reasons: ["identity_fetch_failed"] });
+    expect(calls).toBe(1);
+    negativeHarness.clock.value = BASE_TIME + IDENTITY_NEGATIVE_CACHE_TTL_MS;
+    const recovered = await registerResolved(negativeHarness, { idempotencyKey: "neg-3" });
+    expect(recovered.outcome.ok).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  uiaTest("resolved registrations persist projection metadata without changing the §9.1 record", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-resolved-store-"));
+    try {
+      const store = new FileAdmissionStore(dir);
+      const harness = makeHarness({ store });
+      const { outcome } = await registerResolved(harness, { idempotencyKey: "resolved-persist" });
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      const lines = readFileSync(store.recordsPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(lines).toHaveLength(1);
+      expect(Object.keys(lines[0] ?? {}).sort()).toEqual(ACCEPTANCE_FIELDS);
+      const projectionLines = readFileSync(store.projectionsPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(projectionLines).toHaveLength(1);
+      expect(projectionLines[0]?.identity_basis).toBe(ADMISSION_RESOLVED_BASIS);
+
+      const reloaded = acceptanceViews(new FileAdmissionStore(dir));
+      expect(reloaded).toHaveLength(1);
+      const view = reloaded[0] as AcceptanceView;
+      expect(view.identity_basis).toBe(ADMISSION_RESOLVED_BASIS);
+      expect(view.identity_publication_url).toBe(RESOLVED_PUBLICATION_URL);
+      expect(view.identity_publication_digest).toBe(
+        expectedPublicationDigest(resolvedParticipantRecord(), resolvedDescriptor()),
+      );
+      expect(view.identity_resolved_at).toBe(BASE_TIME);
+      expect(Object.keys(view).sort()).toEqual(
+        [
+          ...ACCEPTANCE_FIELDS,
+          "lifecycle_state",
+          "identity_basis",
+          "identity_publication_url",
+          "identity_publication_digest",
+          "identity_resolved_at",
+        ].sort(),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  uiaTest("resolved supersede emits one REVOKED per previous acceptance under concurrency", async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const harness = makeHarness({
+      fetchProfile: async () => {
+        await gate;
+        return {
+          ok: true,
+          url: `https://${RESOLVED_DOMAIN}/.well-known/agent-federation/profile.json`,
+          bytes: PROFILE_BYTES,
+        };
+      },
+    });
+    const c1 = issueChallenge(harness.registry);
+    const c2 = issueChallenge(harness.registry);
+    const p1 = submitResolved(
+      harness.registry,
+      makeResolvedRequest({ nonce: c1.nonce, idempotencyKey: "resolved-concurrent-1" }),
+    );
+    const p2 = submitResolved(
+      harness.registry,
+      makeResolvedRequest({ nonce: c2.nonce, idempotencyKey: "resolved-concurrent-2" }),
+    );
+    await Promise.resolve();
+    release?.();
+    const [o1, o2] = await Promise.all([p1, p2]);
+    expect(o1.ok).toBe(true);
+    expect(o2.ok).toBe(true);
+    const views = harness.registry.listAcceptances();
+    expect(views).toHaveLength(2);
+    expect(views.filter((view) => view.lifecycle_state === "ACTIVE")).toHaveLength(1);
+    expect(views.filter((view) => view.lifecycle_state === "REVOKED")).toHaveLength(1);
+    expect(harness.store.listEvents()).toHaveLength(1);
+    expect(harness.store.listEvents()[0]?.new_state).toBe("REVOKED");
+    expect(harness.store.listProjections?.() ?? []).toHaveLength(2);
+  });
+});
+
+describe("resolved acceptance visibility in discover_agents", () => {
+  test("discover_agents exposes the resolved projection fields read-only", async () => {
+    const record: AdmissionAcceptanceRecord = {
+      acceptance_id: "acceptance:admission:resolved-visible",
+      subject_version_id: RESOLVED_VERSION_ID,
+      accepting_domain: GATEWAY_DOMAIN,
+      context_scope: "probation",
+      grounding_assessments: [],
+      decision: "ACCEPTED",
+      policy_rule_ref: ADMISSION_POLICY_RULE_REF,
+      decided_by_principal: "gateway:admission-verifier",
+      decided_at: BASE_TIME,
+    };
+    const digest = expectedPublicationDigest(resolvedParticipantRecord(), resolvedDescriptor());
+    const store = new MemoryAdmissionStore();
+    store.commit({
+      record,
+      projection: {
+        acceptance_id: record.acceptance_id,
+        identity_basis: ADMISSION_RESOLVED_BASIS,
+        identity_publication_url: RESOLVED_PUBLICATION_URL,
+        identity_publication_digest: digest,
+        identity_resolved_at: BASE_TIME - 5,
+      },
+    });
+    const server = createGatewayServer({ admissionStore: store });
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const result = await client.callTool({
+        name: "discover_agents",
+        arguments: { query: "demo" },
+      });
+      const payload = JSON.parse(
+        ((result.content as unknown as { text: string }[])[0] as { text: string }).text,
+      ) as {
+        limitations: string[];
+        local_acceptances: {
+          acceptances: AcceptanceView[];
+        };
+      };
+      const exposed = payload.local_acceptances.acceptances[0] as AcceptanceView;
+      expect(exposed.identity_basis).toBe(ADMISSION_RESOLVED_BASIS);
+      expect(exposed.identity_publication_url).toBe(RESOLVED_PUBLICATION_URL);
+      expect(exposed.identity_publication_digest).toBe(digest);
+      expect(exposed.identity_resolved_at).toBe(BASE_TIME - 5);
+      expect(Object.keys(exposed).sort()).toEqual(
+        [
+          ...ACCEPTANCE_FIELDS,
+          "lifecycle_state",
+          "identity_basis",
+          "identity_publication_url",
+          "identity_publication_digest",
+          "identity_resolved_at",
+        ].sort(),
+      );
+      expect(Object.keys(exposed).sort()).not.toContain("participant_record");
+      expect(JSON.stringify(payload)).not.toContain("token");
+      expect(JSON.stringify(payload)).not.toContain("credential");
+      expect(JSON.stringify(payload)).not.toContain("signature");
+      expect(JSON.stringify(payload)).not.toContain("public_key");
+      expect(payload.limitations.some((line) => line.includes("identity_basis resolved"))).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
+describe("resolved registration error and recovery guarantees", () => {
+  uiaTest(
+    "an internal identity-resolution failure releases the nonce and leaks no exception text",
+    async () => {
+      let fail = true;
+      const harness = makeHarness({
+        fetchIdentityPublication: async (homeDomain) => {
+          if (fail) throw new Error("secret /tmp/workspace token=sk-hidden-resolved");
+          return identityFetchFor()(homeDomain);
+        },
+      });
+      const challenge = issueChallenge(harness.registry);
+      const request = makeResolvedRequest({
+        nonce: challenge.nonce,
+        idempotencyKey: "resolved-internal-retry",
+      });
+      const first = await harness.registry.register(request, null);
+      expect(first).toMatchObject({ ok: false, reasons: ["internal_error"] });
+      const serialized = JSON.stringify(first);
+      expect(serialized).not.toContain("secret");
+      expect(serialized).not.toContain("/tmp/workspace");
+      expect(serialized).not.toContain("sk-hidden-resolved");
+      expect(serialized).not.toContain("token");
+      expect(harness.errors).toHaveLength(1);
+      fail = false;
+      const retry = await harness.registry.register(request, null);
+      expect(retry.ok).toBe(true);
+      expect(harness.store.listRecords()).toHaveLength(1);
+    },
+  );
+
+  uiaTest("a projection append fault recovers atomically with the §9.1 record", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-resolved-projection-fault-"));
+    try {
+      let failProjection = true;
+      const store = new FileAdmissionStore(dir, {
+        onBeforeAppend: (boundary) => {
+          if (boundary === "projection" && failProjection) {
+            failProjection = false;
+            throw new Error("injected fault at projection");
+          }
+        },
+      });
+      const harness = makeHarness({ store });
+      const first = await registerResolved(harness, { idempotencyKey: "projection-fault" });
+      expect(first.outcome).toMatchObject({ ok: false, reasons: ["internal_error"] });
+
+      const recoveredStore = new FileAdmissionStore(dir);
+      const reloaded = acceptanceViews(recoveredStore);
+      expect(reloaded).toHaveLength(1);
+      const view = reloaded[0] as AcceptanceView;
+      expect(view.identity_basis).toBe(ADMISSION_RESOLVED_BASIS);
+      expect(view.identity_publication_url).toBe(RESOLVED_PUBLICATION_URL);
+      expect(view.identity_publication_digest).toBe(
+        expectedPublicationDigest(resolvedParticipantRecord(), resolvedDescriptor()),
+      );
+      expect(view.identity_resolved_at).toBe(BASE_TIME);
+      expect(Object.keys(recoveredStore.listRecords()[0] ?? {}).sort()).toEqual(ACCEPTANCE_FIELDS);
+      expect(recoveredStore.listEvents()).toHaveLength(0);
+
+      // Recovery is idempotent across another reload.
+      expect(acceptanceViews(new FileAdmissionStore(dir))).toEqual(reloaded);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("identity resolution cache bounds and expiry", () => {
+  function domainFixture(domain: string): {
+    readonly participantId: string;
+    readonly versionId: string;
+    readonly descriptor: Record<string, unknown>;
+    readonly bytes: Uint8Array;
+  } {
+    const participantId = `participant:${domain}`;
+    const versionId = `idv:${domain}@1`;
+    const participant = resolvedParticipantRecord({ id: participantId, home_domain: domain });
+    const descriptor = resolvedDescriptor({ id: versionId, participant_id: participantId });
+    return {
+      participantId,
+      versionId,
+      descriptor,
+      bytes: publicationBytes(publicationEnvelope(participant, descriptor)),
+    };
+  }
+
+  async function registerDomain(
+    harness: Harness,
+    domain: string,
+    idempotencyKey: string,
+  ): Promise<RegistrationOutcome> {
+    const fixture = domainFixture(domain);
+    const challenge = issueChallenge(harness.registry);
+    const request = makeResolvedRequest({
+      participant_id: fixture.participantId,
+      identity_version_id: fixture.versionId,
+      descriptor: fixture.descriptor,
+      nonce: challenge.nonce,
+      idempotencyKey,
+    });
+    return harness.registry.register(request, null);
+  }
+
+  uiaTest(
+    "positive identity cache is bounded, evicts FIFO and sweeps expired unrevisited entries",
+    async () => {
+      const publications = new Map<string, Uint8Array>();
+      for (const domain of ["p1.example", "p2.example", "p3.example"]) {
+        publications.set(domain, domainFixture(domain).bytes);
+      }
+      const harness = makeHarness({
+        maxIdentityPositiveCacheEntries: 2,
+        maxIdentityNegativeCacheEntries: 2,
+        fetchProfile: async (homeDomain) => ({
+          ok: true,
+          url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
+          bytes: PROFILE_BYTES,
+        }),
+        fetchIdentityPublication: async (homeDomain) => {
+          const bytes = publications.get(homeDomain);
+          if (bytes === undefined) return { ok: false, reason: "identity_fetch_failed" };
+          return { ok: true, url: `https://${homeDomain}${IDENTITY_PUBLICATION_PATH}`, bytes };
+        },
+      });
+      for (const [index, domain] of ["p1.example", "p2.example", "p3.example"].entries()) {
+        const outcome = await registerDomain(harness, domain, `positive-bound-${String(index)}`);
+        expect(outcome.ok, domain).toBe(true);
+        const counts = harness.registry.identityCacheCounts();
+        expect(counts.positive).toBeLessThanOrEqual(2);
+        expect(counts.negative).toBe(0);
+      }
+      expect(harness.identityFetchCalls()).toBe(3);
+      expect(harness.registry.identityCacheCounts()).toEqual({ positive: 2, negative: 0 });
+
+      // p1 was evicted by p3 (FIFO); re-registering p1 fetches again and evicts p2.
+      const p1Again = await registerDomain(harness, "p1.example", "positive-bound-p1-again");
+      expect(p1Again.ok).toBe(true);
+      expect(harness.identityFetchCalls()).toBe(4);
+      // p3 is still retained and is served from cache without a fetch.
+      const p3Cached = await registerDomain(harness, "p3.example", "positive-bound-p3-cached");
+      expect(p3Cached.ok).toBe(true);
+      expect(harness.identityFetchCalls()).toBe(4);
+      expect(harness.registry.identityCacheCounts()).toEqual({ positive: 2, negative: 0 });
+
+      // Expired entries are reclaimed even if their participants are never
+      // queried again.
+      harness.clock.value = BASE_TIME + IDENTITY_POSITIVE_CACHE_TTL_MS;
+      expect(harness.registry.identityCacheCounts()).toEqual({ positive: 0, negative: 0 });
+    },
+  );
+
+  uiaTest(
+    "negative identity cache is bounded, evicts FIFO and sweeps expired unrevisited entries",
+    async () => {
+      const harness = makeHarness({
+        maxIdentityPositiveCacheEntries: 2,
+        maxIdentityNegativeCacheEntries: 2,
+        fetchIdentityPublication: async () => ({ ok: false, reason: "profile_private_address" }),
+      });
+      for (const [index, domain] of ["n1.example", "n2.example", "n3.example"].entries()) {
+        const outcome = await registerDomain(harness, domain, `negative-bound-${String(index)}`);
+        expect(outcome, domain).toMatchObject({ ok: false, reasons: ["identity_fetch_failed"] });
+        const counts = harness.registry.identityCacheCounts();
+        expect(counts.positive).toBe(0);
+        expect(counts.negative).toBeLessThanOrEqual(2);
+      }
+      expect(harness.identityFetchCalls()).toBe(3);
+      expect(harness.registry.identityCacheCounts()).toEqual({ positive: 0, negative: 2 });
+
+      // n1 was evicted by n3; another attempt refetches and evicts n2.
+      const n1Again = await registerDomain(harness, "n1.example", "negative-bound-n1-again");
+      expect(n1Again).toMatchObject({ ok: false, reasons: ["identity_fetch_failed"] });
+      expect(harness.identityFetchCalls()).toBe(4);
+      // n3 is still negative-cached: no new fetch is made.
+      const n3Cached = await registerDomain(harness, "n3.example", "negative-bound-n3-cached");
+      expect(n3Cached).toMatchObject({ ok: false, reasons: ["identity_fetch_failed"] });
+      expect(harness.identityFetchCalls()).toBe(4);
+      expect(harness.registry.identityCacheCounts()).toEqual({ positive: 0, negative: 2 });
+
+      // Expired entries are reclaimed even if their domains are never queried again.
+      harness.clock.value = BASE_TIME + IDENTITY_NEGATIVE_CACHE_TTL_MS;
+      expect(harness.registry.identityCacheCounts()).toEqual({ positive: 0, negative: 0 });
+
+      // A long stream of unique domains never grows either cache beyond its bound.
+      const streamHarness = makeHarness({
+        maxIdentityPositiveCacheEntries: 3,
+        maxIdentityNegativeCacheEntries: 3,
+        fetchIdentityPublication: async () => ({ ok: false, reason: "identity_fetch_failed" }),
+      });
+      for (let index = 0; index < 20; index += 1) {
+        await registerDomain(streamHarness, `stream${String(index)}.example`, `stream-${String(index)}`);
+        const counts = streamHarness.registry.identityCacheCounts();
+        expect(counts.negative).toBeLessThanOrEqual(3);
+        expect(counts.positive).toBe(0);
+      }
+      expect(streamHarness.registry.identityCacheCounts()).toEqual({ positive: 0, negative: 3 });
+    },
+  );
+
+  uiaTest("the negative-cache TTL starts when the fetch completes, not when it begins", async () => {
+    let calls = 0;
+    const harness = makeHarness({
+      fetchIdentityPublication: async (homeDomain) => {
+        calls += 1;
+        if (calls === 1) {
+          // Simulate a 10 s fetch: the 60 s negative TTL must start after it.
+          harness.clock.value = BASE_TIME + 10_000;
+          return { ok: false, reason: "profile_timeout" };
+        }
+        return {
+          ok: true,
+          url: `https://${homeDomain}${IDENTITY_PUBLICATION_PATH}`,
+          bytes: publicationBytes(),
+        };
+      },
+    });
+    const first = await registerResolved(harness, { idempotencyKey: "ttl-clock-1" });
+    expect(first.outcome).toMatchObject({ ok: false, reasons: ["identity_fetch_failed"] });
+    expect(calls).toBe(1);
+
+    // BASE_TIME + 65_000 is past the old (start-based) expiry but still inside
+    // the post-fetch expiry (BASE_TIME + 10_000 + 60_000).
+    harness.clock.value = BASE_TIME + 65_000;
+    const cached = await registerResolved(harness, { idempotencyKey: "ttl-clock-2" });
+    expect(cached.outcome).toMatchObject({ ok: false, reasons: ["identity_fetch_failed"] });
+    expect(calls).toBe(1);
+
+    harness.clock.value = BASE_TIME + 70_000;
+    const refreshed = await registerResolved(harness, { idempotencyKey: "ttl-clock-3" });
+    expect(refreshed.outcome.ok).toBe(true);
+    expect(calls).toBe(2);
   });
 });
