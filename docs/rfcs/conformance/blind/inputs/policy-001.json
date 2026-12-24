@@ -1,0 +1,172 @@
+{
+  "id": "policy-001",
+  "kind": "policy-cases",
+  "note": "Required checks are contract, identity and provenance. Optional discovery_observation never changes the outcome. Expected precedence is rejected > needs_review > accepted.",
+  "cases": [
+    {
+      "id": "P01",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "identity",
+          "status": "ok"
+        },
+        {
+          "check": "provenance",
+          "status": "ok"
+        }
+      ]
+    },
+    {
+      "id": "P02",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "failed"
+        },
+        {
+          "check": "identity",
+          "status": "ok"
+        },
+        {
+          "check": "provenance",
+          "status": "ok"
+        }
+      ]
+    },
+    {
+      "id": "P03",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "identity",
+          "status": "insufficient"
+        },
+        {
+          "check": "provenance",
+          "status": "ok"
+        }
+      ]
+    },
+    {
+      "id": "P04",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "identity",
+          "status": "failed"
+        },
+        {
+          "check": "provenance",
+          "status": "insufficient"
+        }
+      ]
+    },
+    {
+      "id": "P05",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "identity",
+          "status": "ok"
+        }
+      ]
+    },
+    {
+      "id": "P06",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "identity",
+          "status": "ok"
+        },
+        {
+          "check": "provenance",
+          "status": "ok"
+        },
+        {
+          "check": "discovery_observation",
+          "status": "ok"
+        }
+      ]
+    },
+    {
+      "id": "P07",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "identity",
+          "status": "ok"
+        },
+        {
+          "check": "provenance",
+          "status": "ok"
+        },
+        {
+          "check": "discovery_observation",
+          "status": "failed"
+        }
+      ]
+    },
+    {
+      "id": "P08",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "contract",
+          "status": "failed"
+        },
+        {
+          "check": "identity",
+          "status": "ok"
+        },
+        {
+          "check": "provenance",
+          "status": "ok"
+        }
+      ]
+    },
+    {
+      "id": "P09",
+      "checks": [
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "contract",
+          "status": "ok"
+        },
+        {
+          "check": "identity",
+          "status": "ok"
+        },
+        {
+          "check": "provenance",
+          "status": "ok"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "id": "profile-validity-001",
+  "kind": "profile-validity-cases",
+  "note": "A valid base profile plus mutations. Each case expects the profile validator to accept or reject it. Rejection reasons are descriptive; the primary assertion is valid true/false.",
+  "base": {
+    "schema": "tagw.policy-profile/1",
+    "id": "demo.strict",
+    "revision": "v1",
+    "rules": [
+      {
+        "id": "contract",
+        "evidence": {
+          "domain": "contract"
+        },
+        "requirement": "required",
+        "predicate": {
+          "status": "ok"
+        },
+        "on_failed": "rejected",
+        "on_missing": "needs_review",
+        "waivable": false
+      },
+      {
+        "id": "identity",
+        "evidence": {
+          "domain": "identity"
+        },
+        "requirement": "required",
+        "predicate": {
+          "status": "ok"
+        },
+        "on_failed": "rejected",
+        "on_missing": "needs_review",
+        "waivable": false
+      }
+    ],
+    "decision": {
+      "outcomes": [
+        "accepted",
+        "rejected",
+        "needs_review"
+      ],
+      "precedence": [
+        "rejected",
+        "needs_review",
+        "accepted"
+      ],
+      "unknown": "needs_review"
+    },
+    "freshness": {
+      "per_evidence_type": {
+        "uia-continuity-assessment": {
+          "max_age": 3600,
+          "age_basis": "observed_at",
+          "on_missing": "needs_review",
+          "on_stale": "needs_review",
+          "on_unavailable": "needs_review"
+        }
+      }
+    },
+    "conflict": {
+      "default": "needs_review",
+      "per_claim": {}
+    },
+    "allow_operator_acceptance": false
+  },
+  "cases": [
+    {
+      "id": "V01",
+      "mutation": "none"
+    },
+    {
+      "id": "V02",
+      "mutation": "rules.0.on_missing=accepted"
+    },
+    {
+      "id": "V03",
+      "mutation": "rules.0.on_failed=needs_review"
+    },
+    {
+      "id": "V04",
+      "mutation": "decision.precedence=[\"needs_review\",\"rejected\",\"accepted\"]"
+    },
+    {
+      "id": "V05",
+      "mutation": "freshness.per_evidence_type.uia-continuity-assessment.on_stale=accepted"
+    },
+    {
+      "id": "V06",
+      "mutation": "conflict.default=accepted"
+    },
+    {
+      "id": "V07",
+      "mutation": "decision.unknown=accepted"
+    },
+    {
+      "id": "V08",
+      "mutation": "freshness.per_evidence_type.uia-continuity-assessment.on_unavailable=ok"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "id": "canonical-001",
+  "kind": "canonical-cases",
+  "note": "Pre-validation and UTF-16 key ordering per RFC 8785. Invalid values must be rejected, never repaired.",
+  "cases": [
+    {
+      "id": "U01",
+      "note": "UTF-16 code-unit order: U+10000 (surrogate D800) sorts before U+FFFD.",
+      "value": { "\ud800\udc00": 2, "\ufffd": 1 },
+      "expected": { "canonical": "{\"\ud800\udc00\":2,\"\ufffd\":1}" }
+    },
+    {
+      "id": "U02",
+      "value": "e\u0301",
+      "expected": { "error": "not-nfc" }
+    },
+    {
+      "id": "U03",
+      "value": "\ud800",
+      "expected": { "error": "unpaired-surrogate" }
+    },
+    {
+      "id": "U04",
+      "rawValue": "9007199254740992",
+      "expected": { "error": "unsafe-integer" }
+    },
+    {
+      "id": "U05",
+      "value": 9007199254740991,
+      "expected": { "canonical": "9007199254740991" }
+    },
+    {
+      "id": "U06",
+      "value": { "b": 1, "a": "x" },
+      "expected": { "canonical": "{\"a\":\"x\",\"b\":1}" }
+    },
+    {
+      "id": "U07",
+      "value": -0,
+      "expected": { "canonical": "0" }
+    }
+  ]
+}

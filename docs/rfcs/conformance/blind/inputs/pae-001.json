@@ -1,0 +1,22 @@
+{
+  "id": "pae-001",
+  "kind": "pae-cases",
+  "note": "Lengths are UTF-8 byte lengths, not code-unit counts.",
+  "cases": [
+    {
+      "id": "PAE01",
+      "payloadType": "application/vnd.tagw.binding-attestation.v1+json",
+      "payload": "{\"\u043f\u0440\u0438\u0432\u0435\u0442\":\"\ud83d\ude00\"}"
+    },
+    {
+      "id": "PAE02",
+      "payloadType": "x",
+      "payload": "\u00e9"
+    },
+    {
+      "id": "PAE03",
+      "payloadType": "",
+      "payload": ""
+    }
+  ]
+}
