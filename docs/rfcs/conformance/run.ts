@@ -33,6 +33,13 @@ function assertString(value: string): void {
   if (value.normalize("NFC") !== value) throw new Error("not-nfc");
 }
 
+// RFC 8785 orders object member names by UTF-16 code units, not by locale
+// collation. An explicit comparator keeps Array.prototype.sort deterministic
+// and independent of the host locale.
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function jcs(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
@@ -48,7 +55,7 @@ function jcs(value: unknown): string {
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
     return `{${Object.keys(record)
-      .sort()
+      .sort(compareCodeUnits)
       .map((key) => {
         assertString(key);
         return `${JSON.stringify(key)}:${jcs(record[key])}`;
@@ -212,7 +219,7 @@ function validateEvidenceRef(ref: any): string[] {
     if (entry.verified === false && entry.basis !== "declared")
       errors.push(`declared-requires-declared-basis:${role}`);
   }
-  return errors.sort();
+  return errors.sort(compareCodeUnits);
 }
 
 const DECISION_RECORD_REQUIRED = [
@@ -252,7 +259,7 @@ function validateDecisionRecord(record: any): string[] {
   for (const field of ["decision_fingerprint", "evaluation_event_id"])
     if (typeof record[field] === "string" && !/^urn:hash:sha256:[0-9a-f]{64}$/.test(record[field]))
       errors.push(`bad-id:${field}`);
-  return errors.sort();
+  return errors.sort(compareCodeUnits);
 }
 
 function hasDependencyCycle(edges: [string, string][]): boolean {
@@ -310,7 +317,7 @@ function fingerprintValues(input: FingerprintInput) {
   const rule_outcome_digests = [...input.rule_outcomes]
     .sort((a, b) => (a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : 0))
     .map((rule) => digest("tagw.rule-outcome.v1", rule));
-  const evidence_digests = [...input.evidence_digests].sort();
+  const evidence_digests = [...input.evidence_digests].sort(compareCodeUnits);
   const decision_fingerprint = digest("tagw.decision-fingerprint.v1", {
     schema: "tagw.decision-fingerprint/1",
     request_digest,

@@ -69,11 +69,27 @@ def expected_results() -> dict[str, object]:
     return expected
 
 
+def read_output(raw_path: str) -> dict[str, object]:
+    """Read output.json from a regular file inside the current directory.
+
+    compare.py is owner-side tooling run from the blind snapshot directory. It
+    only needs the implementer's output.json, so path arguments that escape the
+    current directory (including through symlinks) are rejected.
+    """
+    root = Path.cwd().resolve()
+    path = (root / raw_path).resolve()
+    if root != path and root not in path.parents:
+        raise SystemExit(f"refusing to read outside {root}: {path}")
+    if not path.is_file():
+        raise SystemExit(f"not a regular file: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
         return 64
-    output = json.loads(Path(sys.argv[1]).read_text())
+    output = read_output(sys.argv[1])
     results = output.get("results", {})
     expected = expected_results()
 
