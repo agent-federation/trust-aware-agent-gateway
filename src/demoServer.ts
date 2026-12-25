@@ -75,7 +75,27 @@ import {
   type TrustSnapshotRuntime,
 } from "./trustSnapshot.js";
 
-export const DEMO_SERVER_VERSION = "0.1.0";
+/**
+ * The package version, read from `package.json` (copied into the image at
+ * `/app/package.json`). A second hard-coded constant went stale: release-please
+ * bumped the manifest and `/healthz` kept reporting `0.1.0` through two
+ * releases, so the deployed build could not be identified from outside
+ * (Issue #126).
+ */
+function readPackageVersion(): string {
+  try {
+    const parsed = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version?: unknown;
+    };
+    return typeof parsed.version === "string" && parsed.version.length > 0 ? parsed.version : "unknown";
+  } catch {
+    // The server still runs if the manifest is unreadable; it just cannot claim
+    // a version, and "unknown" is honest about that.
+    return "unknown";
+  }
+}
+
+export const DEMO_SERVER_VERSION = readPackageVersion();
 
 /** The fixture bundle is pinned to one observation instant (see scripts/demo.ts). */
 export const DEMO_NOW = 1_700_000_000_000;

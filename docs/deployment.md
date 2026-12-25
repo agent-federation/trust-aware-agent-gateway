@@ -210,6 +210,10 @@ curl -fsS https://gateway.zae.life/api/audit | head -c 200     # "chain":"VERIFI
 docker logs --tail 50 tagw-demo
 ```
 
+`/healthz` reports the **package version** (`version`), read from `package.json` inside the image
+rather than a second hard-coded constant. That is how you tell which build is actually serving: after
+a deploy, the version must match the release you intended to ship (Issue #126).
+
 The CI job `image` (`.github/workflows/ci.yml`) builds this Dockerfile, asserts
 the pin labels, runs the container read-only and drives all three scenarios
 through HTTP — the deployment path is tested on every pull request, not only

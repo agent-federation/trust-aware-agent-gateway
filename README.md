@@ -208,7 +208,7 @@ says `error` instead of a startup that says why.
 | `GET /.well-known/agent-federation.json` | agent-federation manifest v0.1.0 core fields plus the participant profile URL, admission endpoints, join path and demo caveat (Issue #96; additive extension of the control-plane schema, see below) |
 | `GET /.well-known/agent-federation/profile.json` | the gateway's own Participant Profile v0 declaration (`role: gateway`; claims, not grants) |
 | `GET /federation/participants` | read-only member directory over the local acceptance store (Issue #118). A row is an **acceptance**, not a person: a participant with two active identity versions appears twice and no version is marked current. Lists `identity_basis: resolved` + non-terminal records only; keyset pagination over `(decided_at, acceptance_id)`, canonical JCS body with a strong `ETag` and weak `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`. An unreadable store is `503 directory_unavailable`, never an empty list. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
-| `GET /healthz` | liveness |
+| `GET /healthz` | liveness and the deployed package version, read from `package.json` (Issue #126) |
 
 Cross-origin API calls are refused (same-origin only), the page ships with a
 `default-src 'none'` content security policy, and responses are `no-store`.
