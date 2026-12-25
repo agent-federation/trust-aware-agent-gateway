@@ -340,9 +340,11 @@ const HTML_HEADERS = {
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
-  // One page, one inline-free script: no third-party code is loaded at all.
+  // The page's own module script plus the analytics snippet (Issue #105): the
+  // only third-party origin allowed is analytics.zae.life, for its script and
+  // the beacon POST it sends. No inline script or style is permitted.
   "content-security-policy":
-    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; style-src 'self'; script-src 'self' https://analytics.zae.life; connect-src 'self' https://analytics.zae.life; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "x-frame-options": "DENY",
 } as const;
 

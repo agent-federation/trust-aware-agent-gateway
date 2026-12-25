@@ -199,9 +199,21 @@ describe("demo server: routes", () => {
     expect(html).toContain("Trust-aware Agent Gateway");
     expect(html).toContain("Audit trail");
     expect(html).toContain("local demo anchor");
-    // No inline script or style: the CSP allows same-origin files only.
+    // No inline script or style: scripts are same-origin plus the analytics origin.
     expect(html).not.toContain("<script>");
-    expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
+    const csp = response.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("script-src 'self' https://analytics.zae.life");
+    expect(csp).toContain("connect-src 'self' https://analytics.zae.life");
+  });
+
+  test("GET / includes the analytics snippet for gateway.zae.life (Issue #105)", async () => {
+    const { handler } = handlerWith();
+    const response = await handler(request("/"));
+    const html = await response.text();
+    expect(html).toContain('src="https://analytics.zae.life/script.js"');
+    expect(html).toContain('data-website-id="9ce01583-a802-4264-9704-b40b1112623e"');
+    expect(html).toContain("defer");
   });
 
   test("GET /app.js and /styles.css are served from public/", async () => {

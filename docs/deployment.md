@@ -40,6 +40,16 @@ browser ──HTTPS──▶ Caddy (TLS, HSTS) ──HTTP──▶ tagw-demo con
   on `/tmp`, a named volume on `/app/data` (the only writable path), published
   **only** on the Docker network the proxy is on.
 
+## Analytics
+
+Issue #105 adds the operator's Umami analytics snippet to `public/index.html`:
+`https://analytics.zae.life/script.js` with website id
+`9ce01583-a802-4264-9704-b40b1112623e`. The page's CSP in
+`src/demoServer.ts` allows that origin for `script-src` and `connect-src` (the
+tracker POSTs to `https://analytics.zae.life/api/send`); it is the only
+third-party origin permitted, and inline scripts/styles stay forbidden. This
+tracks page visits only — the three delegation scenarios remain network-free.
+
 ## Rebuild and redeploy
 
 ```bash
