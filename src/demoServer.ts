@@ -56,6 +56,10 @@ import {
 import { createGatewayServer as createMcpGatewayServer } from "./mcpServer.js";
 import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
 import {
+  ParticipantDeclarationResolver,
+  parseParticipantDeclarationsQuery,
+} from "./participantDeclarations.js";
+import {
   buildParticipantDirectoryPage,
   etagMatches,
   PARTICIPANT_DIRECTORY_CACHE_CONTROL,
@@ -607,6 +611,12 @@ export interface DemoServerDeps {
   readonly auditView?: (ledgerPath: string, tail: number) => AuditView;
   /** Local acceptance store for admission and `discover_agents` visibility. */
   readonly admissionStore?: AdmissionStore;
+  /**
+   * Member-declarations resolver (Issue #122). Production omits it and the
+   * handler builds one over the same store; tests inject one with a fake UIA so
+   * they never need the pinned checkout.
+   */
+  readonly declarationResolver?: ParticipantDeclarationResolver;
   /** Clock injection for admission challenges/decisions (tests). */
   readonly admissionNow?: () => number;
   /** Profile fetch injection for admission tests (never needed in production). */
@@ -803,6 +813,17 @@ export function createHandler(
   const trustSource = options.trustSnapshotPath ?? DEFAULT_TRUST_SNAPSHOT_PATH;
   const admissionStore =
     deps.admissionStore ?? new FileAdmissionStore(options.admissionStoreDir ?? DEFAULT_ADMISSION_STORE_DIR);
+  const declarationResolver =
+    deps.declarationResolver ??
+    new ParticipantDeclarationResolver({
+      store: admissionStore,
+      acceptingDomain: GATEWAY_DOMAIN,
+      loadUia: () => loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot }),
+      ...(deps.profileFetch === undefined ? {} : { fetchProfile: deps.profileFetch }),
+      ...(deps.identityPublicationFetch === undefined
+        ? {}
+        : { fetchIdentityPublication: deps.identityPublicationFetch }),
+    });
   const operatorToken = env[ADMISSION_OPERATOR_TOKEN_ENV];
   const admission = new AdmissionRegistry({
     store: admissionStore,
@@ -1495,6 +1516,39 @@ export function createHandler(
             "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
           },
         });
+      }
+      // Issue #122: a separate declarations representation over the same
+      // admitted rows. Filtering by capability or role narrows one page of
+      // acceptances; it never becomes a second membership rule.
+      if (route === "/federation/participants/declarations") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        try {
+          const query = parseParticipantDeclarationsQuery(url.searchParams);
+          const page = await declarationResolver.page(query);
+          return toResponse(json(200, page));
+        } catch (error) {
+          if (error instanceof ParticipantDirectoryError) {
+            if (error.code === "directory_unavailable") {
+              return toResponse(
+                failure(
+                  503,
+                  "directory_unavailable",
+                  "The participant directory is unavailable.",
+                  {},
+                  {
+                    "cache-control": "no-store",
+                  },
+                ),
+              );
+            }
+            return toResponse(
+              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
+            );
+          }
+          throw error;
+        }
       }
       // Streamable-HTTP MCP surface (same tools as the stdio server).
       //
