@@ -206,6 +206,19 @@ describe("deploy.yml: strict, secret-free SSH transport", () => {
     expect(prep.run).toContain('printf \'%s\\n\' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"');
   });
 
+  test("an optional DEPLOY_PORT selects the SSH port and defaults to 22", () => {
+    const prep = step("Prepare SSH credentials");
+    expect(prep.env?.DEPLOY_PORT).toBe(gh("vars.DEPLOY_PORT"));
+    const run = prep.run ?? "";
+    expect(run).toContain(join("${", "DEPLOY_PORT", ":-22}"));
+    expect(run).toContain("^[0-9]{1,5}$");
+    expect(run).toContain("-lt 1");
+    expect(run).toContain("-gt 65535");
+    expect(run).toContain(join("Port ", shell("deploy_port")));
+    expect(run).not.toMatch(/echo[^\n]*\$\{?DEPLOY_PORT\b/);
+    expect(readFileSync(DOCS_PATH, "utf8")).toContain("DEPLOY_PORT");
+  });
+
   test("copies the reviewed deploy.sh, pulls the exact digest and runs the script", () => {
     const deploy = step("Pull the exact digest");
     expect(deploy.env?.IMAGE_DIGEST_REF).toBe(gh("steps.push.outputs.digest_ref"));
