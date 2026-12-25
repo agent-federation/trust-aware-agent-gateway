@@ -16,6 +16,8 @@ name: Deploy
 #     DEPLOY_KNOWN_HOSTS (the dedicated deploy user's key, never the operator's),
 #     plus a read-only GHCR_READ_TOKEN (and optional GHCR_READ_USER) for the
 #     host to pull the private image;
+#   - optional environment variable DEPLOY_PORT when the host's SSH does not
+#     listen on 22 (defaults to 22);
 #   - the GHCR package stays private; the deploy user can run Docker and logs
 #     out of GHCR in the always() cleanup.
 #
@@ -194,12 +196,21 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
         run: |
           set -euo pipefail
           [[ "${DEPLOY_HOST:-}" =~ ^[A-Za-z0-9.:_-]+$ ]] || { echo "::error::DEPLOY_HOST is missing or malformed"; exit 1; }
           [[ "${DEPLOY_USER:-}" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::DEPLOY_USER is missing or malformed"; exit 1; }
           [[ -n "${DEPLOY_SSH_KEY:-}" ]] || { echo "::error::DEPLOY_SSH_KEY is not set"; exit 1; }
           [[ -n "${DEPLOY_KNOWN_HOSTS:-}" ]] || { echo "::error::DEPLOY_KNOWN_HOSTS is not set"; exit 1; }
+          # DEPLOY_PORT is optional and not a secret: the host may listen on a
+          # non-standard SSH port. Anything that is not a TCP port is refused
+          # before an SSH attempt, not after a timeout.
+          deploy_port="${DEPLOY_PORT:-22}"
+          if ! [[ "$deploy_port" =~ ^[0-9]{1,5}$ ]] || [ "$deploy_port" -lt 1 ] || [ "$deploy_port" -gt 65535 ]; then
+            echo "::error::DEPLOY_PORT must be a TCP port between 1 and 65535"
+            exit 1
+          fi
           ssh_dir="$(mktemp -d "${RUNNER_TEMP:?}/tagw-deploy-ssh.XXXXXX")"
           # Record the directory before writing credentials so the always()
           # cleanup step removes it even if a later line in this step fails.
@@ -213,6 +224,7 @@ jobs:
           cat > "$ssh_dir/config" <<EOF
           Host gateway-production
             HostName ${DEPLOY_HOST}
+            Port ${deploy_port}
             User ${DEPLOY_USER}
             IdentityFile ${ssh_dir}/id_deploy
             IdentitiesOnly yes

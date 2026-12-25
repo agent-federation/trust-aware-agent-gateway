@@ -272,6 +272,9 @@ before the first dispatch:
     --password-stdin`;
   - `GHCR_READ_USER` — optional GitHub username that owns `GHCR_READ_TOKEN`;
     defaults to the dispatching actor (`GITHUB_ACTOR`) when omitted.
+- Optional environment **variable** `DEPLOY_PORT` — the SSH port on
+  `DEPLOY_HOST` (default `22`). It is a variable, not a secret: the port is not
+  a credential. Set it when the host's SSH does not listen on 22.
 - The GHCR package visibility stays **private** (the default for a newly pushed
   package): the host pull authenticates with `GHCR_READ_TOKEN`, so no public
   package is required or assumed.
