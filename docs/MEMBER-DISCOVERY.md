@@ -234,7 +234,7 @@ never merges two acceptances into one row, so the grouping cannot be read as a r
 
 | State | Trigger | What the page shows |
 |---|---|---|
-| empty | `total: 0` | "No participant has been admitted by this gateway yet." plus links to the join path and the admission contract |
+| empty | `totalAcceptances: 0` | "No participant has been admitted by this gateway yet." plus links to the join path and the admission contract |
 | loading | request in flight | skeleton rows, no counts |
 | stale resolution | `identityResolvedAt` older than 24 h | the row stays, with "identity publication last resolved at T" — resolution age, **not** a heartbeat |
 | revoked | record disappears between refreshes | the row disappears; an open detail view says "no longer listed by this gateway" |
@@ -252,11 +252,34 @@ a second membership rule:
 `GET /federation/participants/declarations`
 
 ```json
-{ "schemaVersion": "agent-federation/participant-declarations/v0", "snapshot": {}, "total": 0,
-  "participants": [ { "participantId": "...", "binding": "identity-publication", "declared": true,
-  "role": "worker", "capabilities": ["..."], "profileDigest": "sha256:<hex>", "resolvedAt": 0,
-  "declarationUnavailable": null } ], "nextCursor": null, "limitations": [] }
+{
+  "schemaVersion": "agent-federation/participant-declarations/v0",
+  "snapshot": { "acceptances": 1, "latestDecidedAt": 1766660400000 },
+  "totalAcceptances": 1,
+  "declarations": [
+    {
+      "acceptanceId": "acceptance:admission:<uuid>",
+      "participantId": "participant:agent.example.com",
+      "subjectVersionId": "idv:agent.example.com@1",
+      "binding": "identity-publication",
+      "declared": true,
+      "role": "worker",
+      "capabilities": ["..."],
+      "profileDigest": "sha256:<hex>",
+      "resolvedAt": 1766660400000,
+      "declarationUnavailable": null
+    }
+  ],
+  "nextCursor": null,
+  "limitations": []
+}
 ```
+
+**Row unit.** A declaration row is an acceptance row: this representation is computed over exactly
+the set `GET /federation/participants` would return, keyed by `acceptanceId` and carrying its
+`subjectVersionId`. A participant with two active identity versions therefore has two declaration
+rows, each bound to its own acceptance and its own `profile_ref`; the representation never chooses a
+current version either, for the same reason boundary 9 gives.
 
 **Binding.** To show a declaration as the one covered by the accepted identity version, S3
 re-resolves `identity.json`, verifies it against the stored **identity-publication digest**, extracts
@@ -284,8 +307,8 @@ against the acceptance; it must be labelled and must not set `declared: true`.
   digest of the fetched body, which does not exist before the fetch), TTL 300 s. A failure is not
   cached as "absent".
 - `?capability=<token>&role=<role>` filters **within this representation**; the membership endpoint
-  never grows those parameters. `total` counts candidates examined, not the federation, and the
-  response says so.
+  never grows those parameters. `totalAcceptances` counts candidates examined, not the federation,
+  and the response says so.
 - An unresolvable profile yields `declarationUnavailable` for that row. It never yields "does not
   have this capability" — the gateway does not know that.
 - The same page function can back an additive MCP tool (`list_participant_declarations`). The HTTP
