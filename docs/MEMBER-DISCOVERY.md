@@ -265,7 +265,7 @@ a second membership rule:
       "declared": true,
       "role": "worker",
       "capabilities": ["..."],
-      "profileDigest": "sha256:<hex>",
+      "profileDigest": "urn:agent-federation:profile:sha256:<hex>",
       "resolvedAt": 1766660400000,
       "declarationUnavailable": null
     }
@@ -278,8 +278,16 @@ a second membership rule:
 **Row unit.** A declaration row is an acceptance row: this representation is computed over exactly
 the set `GET /federation/participants` would return, keyed by `acceptanceId` and carrying its
 `subjectVersionId`. A participant with two active identity versions therefore has two declaration
-rows, each bound to its own acceptance and its own `profile_ref`; the representation never chooses a
-current version either, for the same reason boundary 9 gives.
+rows; the representation never chooses a current version either, for the same reason boundary 9
+gives.
+
+**A superseded version cannot be re-bound.** A home domain serves one `identity.json` describing its
+current version. When a participant re-registers under another `identity_version_id`, the older
+acceptance stays `ACTIVE`, but the publication that covered it is no longer served, so the stored
+`identity_publication_digest` no longer matches and that row returns `declarationUnavailable`
+(`identity_publication_mismatch`). This is the fail-closed answer: the acceptance row stays listed,
+only its declaration is unavailable. Serving per-version publications would be a protocol change,
+not a display fix.
 
 **Binding.** To show a declaration as the one covered by the accepted identity version, S3
 re-resolves `identity.json`, verifies it against the stored **identity-publication digest**, extracts
@@ -294,6 +302,10 @@ against the acceptance; it must be labelled and must not set `declared: true`.
   resolve-then-pin) with **per-document bounds**: `identity.json` up to
   `IDENTITY_PUBLICATION_MAX_BYTES` (64 KiB), `profile.json` up to `PROFILE_MAX_BYTES` (16 KiB),
   5 s for each fetch.
+`profileDigest` is the canonical profile URN (`urn:agent-federation:profile:sha256:<hex>`), the same
+form the descriptor's `declared_protocols` carries, so a reader can compare the two without
+re-deriving the prefix.
+
 - The **resolved profile reference** is `profile_ref.hash.value` when the descriptor carries it,
   otherwise exactly one legacy `urn:agent-federation:profile:sha256:<hex>` entry in
   `declared_protocols` during the deprecation window (`extractIdentityProfileRef` resolves both).

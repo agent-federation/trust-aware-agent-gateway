@@ -208,6 +208,7 @@ says `error` instead of a startup that says why.
 | `GET /.well-known/agent-federation.json` | agent-federation manifest v0.1.0 core fields plus the participant profile URL, admission endpoints, join path and demo caveat (Issue #96; additive extension of the control-plane schema, see below) |
 | `GET /.well-known/agent-federation/profile.json` | the gateway's own Participant Profile v0 declaration (`role: gateway`; claims, not grants) |
 | `GET /federation/participants` | read-only member directory over the local acceptance store (Issue #118). A row is an **acceptance**, not a person: a participant with two active identity versions appears twice and no version is marked current. Lists `identity_basis: resolved` + non-terminal records only; keyset pagination over `(decided_at, acceptance_id)`, canonical JCS body with a strong `ETag` and weak `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`. An unreadable store is `503 directory_unavailable`, never an empty list. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
+| `GET /federation/participants/declarations` | capability/role declarations over the **same** acceptance rows, bound to the accepted identity version (Issue #122): re-resolve `identity.json`, compare its digest with the stored one, resolve the descriptor's `profile_ref`, fetch `profile.json` and compare its canonical hash. A declaration that cannot be bound is `declarationUnavailable` with a reason — never a claim dressed as verified, never "capability absent". ≤20 rows, 4 in flight, 15 s budget, 300 s positive-only cache; `?capability=` / `?role=` filter **after** resolution within a page. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
 | `GET /healthz` | liveness and the deployed package version, read from `package.json` (Issue #126) |
 
 Cross-origin API calls are refused (same-origin only), the page ships with a
@@ -504,6 +505,12 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
   limitations in the payload. An unreadable store is `503`, never an empty directory. Design:
   [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md);
 - a local operator CLI: `bun scripts/admission.ts list` / `revoke --id ... --reason ...`.
+- `GET /federation/participants/declarations` — declared role, capability ids and interfaces for the
+  same rows, each **bound** to its accepted identity version (Issue #122). A row whose publication no
+  longer matches the stored digest, whose profile hash differs from the descriptor reference, or that
+  the budget could not reach is reported as `declarationUnavailable`; the row stays listed and the
+  answer never turns "cannot establish" into "does not have it". Filters narrow one page and never
+  become a second membership rule.
 - a read-only participant directory over this store, designed in
   [docs/MEMBER-DISCOVERY.md](docs/MEMBER-DISCOVERY.md) (#99): the JSON page, the
   human view, the capability query and the visibility rule.
