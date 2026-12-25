@@ -12,7 +12,7 @@
 // inside the public --out directory). Refusals are a closed static reason code
 // and fixed message; no path, key material or exception text is echoed.
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defaultUiaRoot, loadUia } from "../src/adapters/uiaAdapter.js";
 import {
@@ -152,6 +152,23 @@ function parseInitArgs(argv: string[]): ParseOutcome {
   };
 }
 
+function realPathForComparison(target: string): string {
+  const absolute = path.resolve(target);
+  const missing: string[] = [];
+  let current = absolute;
+  while (true) {
+    try {
+      const resolved = realpathSync(current);
+      return missing.length === 0 ? resolved : path.join(resolved, ...missing.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 function isInsideDirectory(directory: string, candidate: string): boolean {
   const relative = path.relative(directory, candidate);
   return (
@@ -191,21 +208,36 @@ async function runInit(argv: string[]): Promise<CliOutcome> {
   const outDir = path.resolve(args.out);
   const profilePath = path.resolve(args.profile);
   const keyPath = path.resolve(args.generateKey ?? args.key ?? "");
+  // Resolve real paths so a symlinked --out, key or profile cannot bypass the
+  // public-output and input/output collision checks.
+  const realOutDir = realPathForComparison(outDir);
+  const realProfilePath = realPathForComparison(profilePath);
+  const realKeyPath = realPathForComparison(keyPath);
+  const outputPaths = [
+    realPathForComparison(path.join(outDir, JOIN_IDENTITY_FILE_NAME)),
+    realPathForComparison(path.join(outDir, JOIN_PROFILE_FILE_NAME)),
+  ];
 
-  if (args.generateKey !== undefined) {
-    if (isInsideDirectory(outDir, keyPath)) {
-      return fail(
-        joinInitRefusal(
-          "invalid_request",
-          "The generated key file must be outside the public output directory.",
-        ),
-      );
-    }
-    if (existsSync(keyPath)) {
-      return fail(
-        joinInitRefusal("invalid_request", "The generated key file already exists; refusing to overwrite it."),
-      );
-    }
+  if (outputPaths.includes(realProfilePath)) {
+    return fail(
+      joinInitRefusal("invalid_request", "The profile file must not be one of the output files."),
+    );
+  }
+  if (outputPaths.includes(realKeyPath)) {
+    return fail(
+      joinInitRefusal("invalid_request", "The key file must not be one of the output files."),
+    );
+  }
+  if (isInsideDirectory(realOutDir, realKeyPath)) {
+    return fail(
+      joinInitRefusal("invalid_request", "The key file must be outside the public output directory."),
+    );
+  }
+
+  if (args.generateKey !== undefined && existsSync(keyPath)) {
+    return fail(
+      joinInitRefusal("invalid_request", "The generated key file already exists; refusing to overwrite it."),
+    );
   }
 
   const profile = readProfileBytes(profilePath);

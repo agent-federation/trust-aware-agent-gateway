@@ -519,11 +519,16 @@ the CLI prints that digest and the pinned UIA §7.1/§7.3 descriptor hash. Use
 `--key <file>` instead of `--generate-key` to read an existing key (PKCS#8 PEM
 private key is canonical; SPKI PEM and raw base64url/base64/64-hex public keys
 are also accepted). A generated PKCS#8 PEM private key is written only to the
-explicit `--generate-key` path with mode 0600, never overwritten and never
-inside `--out`. Refusals are static codes and messages with no stack trace or
-path echo; the command performs no network I/O, needs no operator token, and
-makes no authority claim. `join register` is S2 and not implemented. Design and
-resolved choices: [docs/JOIN-ENTRYPOINT.md](docs/JOIN-ENTRYPOINT.md).
+explicit `--generate-key` path with mode 0600 and never overwritten. Any key
+path (existing or generated) that resolves inside `--out` is refused, as is any
+input path that resolves to the `identity.json` or `profile.json` output; real
+paths are compared so symlinks cannot bypass the check. S1 always emits
+`idv:<home_domain>@1`, so repeated runs for one domain with a changed profile or
+key reuse that id — version selection/rotation is deferred to S2 or a follow-up.
+Refusals are static codes and messages with no stack trace or path echo; the
+command performs no network I/O, needs no operator token, and makes no
+authority claim. `join register` is S2 and not implemented. Design and resolved
+choices: [docs/JOIN-ENTRYPOINT.md](docs/JOIN-ENTRYPOINT.md).
 
 ## Checks
 

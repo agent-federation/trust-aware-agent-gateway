@@ -399,6 +399,8 @@ export function buildJoinInit(
   const { publicKeyCanonical } = keyResult.value;
 
   const participantId = `participant:${homeDomain}`;
+  // S1 always emits the initial version id for the domain. Version selection /
+  // rotation (so a changed profile or key does not reuse a published id) is S2.
   const identityVersionId = `idv:${homeDomain}@1`;
 
   const participantRecordInput = {

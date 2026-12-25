@@ -14,7 +14,16 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash, createPrivateKey, sign as cryptoSign, generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultUiaRoot, loadUia, type UiaModule } from "../src/adapters/uiaAdapter.js";
@@ -818,7 +827,7 @@ describe("join init CLI", () => {
           ],
           status: 64,
           code: "invalid_request",
-          message: "The generated key file must be outside the public output directory.",
+          message: "The key file must be outside the public output directory.",
         },
       ];
 
@@ -863,6 +872,149 @@ describe("join init CLI", () => {
       const register = runCli(["register", "--domain", HOME_DOMAIN]);
       expect(register.status).toBe(64);
       expect(parseCliError(register.stderr).code).toBe("invalid_request");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  cliTest("refuses any key inside --out and input/output path collisions using real paths", () => {
+    const dir = makeTempDir();
+    try {
+      const validKeyPath = path.join(dir, "public-key.txt");
+      writeFileSync(validKeyPath, FIXED_PUBLIC_KEY);
+      const outDir = path.join(dir, "out");
+      mkdirSync(outDir, { recursive: true });
+
+      // An existing --key inside --out is refused, not only --generate-key.
+      const insideKey = path.join(outDir, "participant-ed25519.pem");
+      writeFileSync(insideKey, FIXED_PUBLIC_KEY);
+      const existingInside = runCli([
+        "init",
+        "--domain",
+        HOME_DOMAIN,
+        "--out",
+        outDir,
+        "--profile",
+        PROFILE_PATH,
+        "--key",
+        insideKey,
+      ]);
+      expect(existingInside.status).toBe(64);
+      expect(parseCliError(existingInside.stderr)).toEqual({
+        code: "invalid_request",
+        message: "The key file must be outside the public output directory.",
+      });
+      expect(readFileSync(insideKey, "utf8")).toBe(FIXED_PUBLIC_KEY);
+      expect(existsSync(path.join(outDir, JOIN_IDENTITY_FILE_NAME))).toBe(false);
+      expect(existsSync(path.join(outDir, JOIN_PROFILE_FILE_NAME))).toBe(false);
+
+      // A symlinked key outside --out that resolves into --out is refused too.
+      const keyLink = path.join(dir, "key-link.pem");
+      symlinkSync(insideKey, keyLink);
+      const linkedKey = runCli([
+        "init",
+        "--domain",
+        HOME_DOMAIN,
+        "--out",
+        outDir,
+        "--profile",
+        PROFILE_PATH,
+        "--key",
+        keyLink,
+      ]);
+      expect(linkedKey.status).toBe(64);
+      expect(parseCliError(linkedKey.stderr)).toEqual({
+        code: "invalid_request",
+        message: "The key file must be outside the public output directory.",
+      });
+
+      // A symlinked --out still resolves to the same real directory.
+      const outLink = path.join(dir, "out-link");
+      symlinkSync(outDir, outLink);
+      const viaOutLink = runCli([
+        "init",
+        "--domain",
+        HOME_DOMAIN,
+        "--out",
+        outLink,
+        "--profile",
+        PROFILE_PATH,
+        "--key",
+        insideKey,
+      ]);
+      expect(viaOutLink.status).toBe(64);
+      expect(parseCliError(viaOutLink.stderr)).toEqual({
+        code: "invalid_request",
+        message: "The key file must be outside the public output directory.",
+      });
+
+      const originalProfile = readFileSync(PROFILE_PATH);
+      for (const outputName of [JOIN_IDENTITY_FILE_NAME, JOIN_PROFILE_FILE_NAME]) {
+        const collision = path.join(outDir, outputName);
+        writeFileSync(collision, originalProfile);
+        const result = runCli([
+          "init",
+          "--domain",
+          HOME_DOMAIN,
+          "--out",
+          outDir,
+          "--profile",
+          collision,
+          "--key",
+          validKeyPath,
+        ]);
+        expect(result.status, outputName).toBe(64);
+        expect(parseCliError(result.stderr), outputName).toEqual({
+          code: "invalid_request",
+          message: "The profile file must not be one of the output files.",
+        });
+        expect(Buffer.from(readFileSync(collision)).equals(originalProfile), outputName).toBe(true);
+      }
+
+      for (const outputName of [JOIN_IDENTITY_FILE_NAME, JOIN_PROFILE_FILE_NAME]) {
+        const collision = path.join(outDir, outputName);
+        writeFileSync(collision, FIXED_PUBLIC_KEY);
+        const result = runCli([
+          "init",
+          "--domain",
+          HOME_DOMAIN,
+          "--out",
+          outDir,
+          "--profile",
+          PROFILE_PATH,
+          "--key",
+          collision,
+        ]);
+        expect(result.status, outputName).toBe(64);
+        expect(parseCliError(result.stderr), outputName).toEqual({
+          code: "invalid_request",
+          message: "The key file must not be one of the output files.",
+        });
+        expect(readFileSync(collision, "utf8"), outputName).toBe(FIXED_PUBLIC_KEY);
+      }
+
+      // A symlinked profile that resolves to an output path is refused as well.
+      const outProfile = path.join(outDir, JOIN_PROFILE_FILE_NAME);
+      writeFileSync(outProfile, FIXED_PUBLIC_KEY);
+      const profileLink = path.join(dir, "profile-link.json");
+      symlinkSync(outProfile, profileLink);
+      const linkedProfile = runCli([
+        "init",
+        "--domain",
+        HOME_DOMAIN,
+        "--out",
+        outDir,
+        "--profile",
+        profileLink,
+        "--key",
+        validKeyPath,
+      ]);
+      expect(linkedProfile.status).toBe(64);
+      expect(parseCliError(linkedProfile.stderr)).toEqual({
+        code: "invalid_request",
+        message: "The profile file must not be one of the output files.",
+      });
+      expect(readFileSync(outProfile, "utf8")).toBe(FIXED_PUBLIC_KEY);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

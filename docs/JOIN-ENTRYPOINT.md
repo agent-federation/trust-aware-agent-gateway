@@ -165,8 +165,18 @@ bun scripts/join.ts init \
   key from a private seed.
 - `--generate-key <file>` creates a fresh ed25519 key pair and writes its
   PKCS#8 PEM private key to that explicit path with mode 0600. It refuses to
-  overwrite an existing file and refuses a path inside the public `--out`
-  directory. `--key` never writes the key.
+  overwrite an existing file. `--key` never writes the key.
+- Any key path (existing `--key` or generated `--generate-key`) that resolves
+  to a real path inside the public `--out` directory is refused, as is any
+  input file that resolves to the `identity.json` or `profile.json` output
+  path. Real paths are resolved before comparison so a symlink cannot bypass
+  either check; collisions are refused before any file is written or
+  overwritten.
+- S1 always emits `idv:<home_domain>@1` as the identity version id. Running
+  `join init` again for the same domain with a different profile or key
+  therefore reuses that id: do not overwrite a published identity version with
+  different content. Caller-selected version ids / rotation are deferred to S2
+  or a follow-up.
 - Both outputs are written as RFC 8785 JCS bytes: `identity.json` (strict
   `agent-federation/identity-publication/v0`) and `profile.json`. The generated
   UIA records validate through the pinned UIA validators, the publication
