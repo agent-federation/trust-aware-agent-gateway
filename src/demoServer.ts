@@ -1350,6 +1350,29 @@ export function createHandler(
           },
         });
       }
+      // Issue #121: the human page beside the demo page. It is a static file
+      // that fetches GET /federation/participants — it reads no store itself,
+      // writes nothing and never ranks anyone.
+      if (route === "/members") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        return new Response(Bun.file(path.join(PUBLIC_DIR, "members.html")), {
+          headers: { ...HTML_HEADERS },
+        });
+      }
+      if (route === "/members.js") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        return new Response(Bun.file(path.join(PUBLIC_DIR, "members.js")), {
+          headers: {
+            "content-type": "text/javascript; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
       if (route === "/favicon.svg") {
         if (method !== "GET" && method !== "HEAD") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
