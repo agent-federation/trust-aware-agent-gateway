@@ -48,7 +48,7 @@ product even when tests pass:
   `probation`) and any future presence or custodian evidence answer different
   questions. A directory or index states which one it shows and never merges
   them into one list, one score or one membership rule. Design:
-  `docs/MEMBER-DISCOVERY.md`.
+  `docs/MEMBER-DISCOVERY.md`; control-plane id: `INV-SURFACES-NOT-MERGED`.
 
 If a change requires touching any of the above, it needs an explicit issue /
 RFC first (see "Authorization" below) — do not weaken semantics inside an
