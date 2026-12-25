@@ -721,6 +721,7 @@ trust token.
 | `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
 | `docs/FEDERATION-ADMISSION.md` | #87/#90/#92: admission endpoints, identity publication/binding, `profile_ref`/URN alias, fetch safety, local acceptance store and limitations |
+| `docs/JOIN-ENTRYPOINT.md` | #98: gateway join generator design, CLI/API slices and security boundary |
 | `docs/POLICY-AS-CONTRACT.md` | the gateway checks its own policy declaration |
 | `docs/ADVERSARIAL-REVIEW.md` | an attempt to break the guarantees from the outside, and what held |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
