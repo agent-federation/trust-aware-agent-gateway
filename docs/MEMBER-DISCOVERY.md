@@ -147,15 +147,18 @@ Response `200`, `application/json; charset=utf-8`, with `ETag`:
   a free-form field.
 - `total` counts participants matching the filters, not raw records: a revoked record must not
   change a public count.
-- Ordering is recency (`decided_at` descending). There is no other order, no score, no ranking.
+- Ordering is the total order `decided_at DESC, acceptance_id DESC`, and the cursor carries both
+  fields. Without the second key, two acceptances decided in the same millisecond could be skipped
+  or repeated across pages. There is no other order, no score, no ranking.
 - There is no per-response timestamp. `snapshot` describes the data, so it changes only when the
   store changes; a per-request `generatedAt` inside the ETag preimage would make every response a
   new entity and `If-None-Match` could never return `304`.
 - The `200` body is served as **RFC 8785 canonical bytes** (`canonicalizeToBytes`, `src/canonical.ts`),
-  and the `ETag` is the SHA-256 of exactly those bytes, strong form, quoted, per selected
-  representation (path, `limit`, `cursor`). `If-None-Match` compares with strong semantics and a
-  match returns `304` with the same `ETag` and no body. `Cache-Control: public, max-age=60,
-  must-revalidate` on `200`; `Cache-Control: no-store` on errors.
+  and the `ETag` is the SHA-256 of exactly those bytes, emitted in strong form, quoted, per selected
+  representation (path, `limit`, `cursor`). `If-None-Match` is evaluated with **weak** comparison
+  as RFC 9110 §13.1.2 requires, even though this server only emits strong tags: a client or proxy
+  may send `W/"…"`. A match returns `304` with the same `ETag` and no body. `Cache-Control: public,
+  max-age=60, must-revalidate` on `200`; `Cache-Control: no-store` on errors.
 - An unreadable store returns `503` with the same static error shape as every other gateway
   failure, no internal detail:
 
@@ -167,8 +170,11 @@ Response `200`, `application/json; charset=utf-8`, with `ETag`:
   not stop at the decision path. `discover_agents` expresses the same condition as
   `local_acceptances: null` plus a limitation, because a tool has no status code; both surfaces are
   fed by one shared failure state so they cannot disagree.
-- Pagination is keyset-based because the store is append-only. A new acceptance appears at the
-  head; a page walk already in progress does not see it, and never sees a duplicate.
+- Pagination is keyset-based because the store is append-only. The guarantee is **no duplicates**:
+  a row whose `(decided_at, acceptance_id)` sorts ahead of the cursor is not seen by a page walk in
+  progress, while a row that lands behind the cursor (same millisecond, or clock skew on
+  `decided_at`) can still appear on a later page. There is no snapshot isolation, and the response
+  does not claim one.
 
 ## Visibility and consent
 
@@ -187,9 +193,22 @@ the smallest honest act.
   claim consent:
   - **registration-time:** a `visibility` field (`public | unlisted`) on the registration request,
     defaulting to `unlisted`, applying to registrations made after the field exists;
-  - **opt-out:** a participant-initiated change for records admitted earlier — re-registration of the
-    same `participant_id` with `visibility: unlisted`, plus the existing operator revoke
-    (`scripts/admission.ts revoke`), which already exists and needs no new field.
+  - **opt-out:** a participant-initiated change for records admitted earlier — re-registration with
+    `visibility: unlisted`, plus the existing operator revoke (`scripts/admission.ts revoke`).
+
+  Two mechanics have to be decided with the implementation, and the design fixes the constraints:
+  - **supersession is by `subject_version_id`, not `participant_id`** (`commitRegistration`). A
+    re-registration under a *different* identity version therefore leaves the older resolved
+    acceptance `ACTIVE` and still listed. Opt-out must either target the same `subject_version_id`
+    or hide **all** records for the participant, and the store needs the participant-level hide;
+  - **visibility is local metadata, never a field on the §9.1 record** (the record shape is frozen).
+    It is append-only, latest-wins, in its own file (`visibility.jsonl`) beside the acceptance
+    store, keyed by `acceptance_id` with a `participant_id` index for the hide-all path.
+
+  Visibility is **not** in the signed v2 statement: `resolvedRegistrationSigningPayload` covers
+  only `type`, `participant_id`, `identity_version_id`, `nonce`, `idempotencyKey` and
+  `descriptor_hash`. Signing it would be a protocol change with its own authorization; until then
+  a third party cannot verify a visibility claim, and the design says so instead of implying it.
 
   Records admitted before the field existed keep the basis-derived visibility that S1 documents;
   they are not silently grandfathered into a promise nobody made. S1 states this in `limitations[]`
@@ -239,11 +258,21 @@ bound. A future option may expose `binding: "current"` for a fresh profile that 
 against the acceptance; it must be labelled and must not set `declared: true`.
 
 - Fetching uses the existing envelope (`src/federationFetch.ts`: HTTPS only, no redirects,
-  resolve-then-pin, 5 s budget, 16 KiB cap).
-- Fan-out is bounded by the page size and capped at 20 identity+profile resolutions per request.
-- The positive cache is keyed by **profile URL and the descriptor's `profile_ref.hash.value`** (not
-  by a digest of the fetched body, which does not exist before the fetch), TTL 300 s. A failure is
-  not cached as "absent".
+  resolve-then-pin) with **per-document bounds**: `identity.json` up to
+  `IDENTITY_PUBLICATION_MAX_BYTES` (64 KiB), `profile.json` up to `PROFILE_MAX_BYTES` (16 KiB),
+  5 s for each fetch.
+- The **resolved profile reference** is `profile_ref.hash.value` when the descriptor carries it,
+  otherwise exactly one legacy `urn:agent-federation:profile:sha256:<hex>` entry in
+  `declared_protocols` during the deprecation window (`extractIdentityProfileRef` resolves both).
+  Binding and caching use that resolved reference; a record whose reference resolves to neither
+  gets `declarationUnavailable` rather than an unbound declaration.
+- Fan-out is bounded by the page size and capped at 20 identity+profile resolutions per request,
+  with at most 4 in flight and a **whole-request budget of 15 s**. Rows still unresolved when the
+  budget is spent return `declarationUnavailable` with a budget reason; the request never holds
+  for minutes.
+- The positive cache is keyed by **profile URL and the resolved profile reference** (not by a
+  digest of the fetched body, which does not exist before the fetch), TTL 300 s. A failure is not
+  cached as "absent".
 - `?capability=<token>&role=<role>` filters **within this representation**; the membership endpoint
   never grows those parameters. `total` counts candidates examined, not the federation, and the
   response says so.
@@ -281,8 +310,8 @@ against the acceptance; it must be labelled and must not set `declared: true`.
 | **S1** | `GET /federation/participants` over the store: resolved + non-terminal only, keyset pagination, canonical bytes + ETag/304, `503 directory_unavailable` with the static error shape | route and page tests over a temporary store: empty, single, revoked, unreadable, cursor walk without duplicates, ETag round trip, `snapshot` stability across identical requests | no semantic write |
 | **S2** | `GET /members` page over S1, the six states above | route test for the page; the S1 contract stays the only data source | no |
 | **S3** | `GET /federation/participants/declarations` with identity re-resolution, `profile_ref` binding, bounded fan-out and cache; optional MCP wrapper | envelope reuse, digest-mismatch → `declarationUnavailable`, cache keyed by reference, fan-out cap | no |
-| **S4a** | `visibility: public \| unlisted` on registration, default `unlisted`, for new registrations | admission tests: default unlisted, explicit public | yes — first write path |
-| **S4b** | participant opt-out: re-registration with `visibility: unlisted` hides an existing record | admission tests: opt-out hides, re-registration keeps one record | yes |
+| **S4a** | `visibility: public \| unlisted` on registration, default `unlisted`, persisted as append-only local metadata in `visibility.jsonl` (never on the §9.1 record, never in the v2 signature) | admission tests: default unlisted, explicit public, record shape unchanged | yes — first write path |
+| **S4b** | participant opt-out: re-registration with `visibility: unlisted` hides the same `subject_version_id`, plus a participant-level hide for records admitted under other identity versions | admission tests: opt-out hides, participant-level hide covers a prior version, re-registration keeps one record | yes |
 
 S1 is the smallest slice that answers the first question in #99. Nothing in S1 touches
 `evaluate_delegation`, the policy, the audit ledger or the MCP decision vocabulary. "Read-only" means
@@ -319,3 +348,5 @@ locating a peer is not recognizing it).
    rather than this gateway's?
 4. Should S3 also expose a `binding: "current"` mode for a fresh, unverified declaration, or is the
    bound-only rule the right first answer?
+5. Should visibility ever become signed? That needs the v2 statement extended with a new field and
+   a statement version, so it is a protocol decision, not a UI decision.
