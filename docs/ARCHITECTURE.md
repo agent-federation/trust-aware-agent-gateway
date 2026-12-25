@@ -56,7 +56,18 @@ offline join init (src/joinInit.ts, scripts/join.ts) — Issue #103, S1, separat
   ed25519 key (loaded or locally generated); reuses the pinned UIA validators
   and §7.1/§7.3 descriptor hash, src/canonical.ts, src/participantProfile.ts and
   the fixed well-known URL rules; performs no network I/O, no register call, no
-  operator token and claims no authority. join register remains S2.
+  operator token and claims no authority.
+
+online join register (src/joinRegister.ts, scripts/join.ts) — Issue #108, S2,
+  participant-side only: validates the S1 identity.json/profile.json/key
+  (pinned UIA descriptor hash, binding, canonical profile hash and credential
+  parity), fetches GET /federation/challenge, signs the canonical v2 statement
+  through src/admission.ts and POSTs the exact five-field body to
+  POST /federation/register with no operator token; bounded retry of the same
+  idempotent request on transport/5xx failure, static refusal mapping from the
+  existing admission vocabulary, exact UIA §9.1 LocalAcceptanceRecord validation
+  and print/optional --record-out; contacts only the two fixed endpoints and
+  claims no authority.
 
 explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
   ├─ CB run A: proposed invocation   (temp workspace, --no-write)

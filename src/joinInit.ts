@@ -17,7 +17,7 @@
 // network I/O, needs no gateway call or operator token, holds no gateway
 // signing key and claims no authority. The participant's private key is parsed
 // or generated locally only for the caller's chosen key file; the hosted
-// gateway never holds it. `join register` is a separate slice (S2).
+// gateway never holds it. `join register` lives in src/joinRegister.ts (S2).
 
 import { createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject } from "node:crypto";
 import type { UiaModule } from "./adapters/uiaAdapter.js";
@@ -213,7 +213,7 @@ function badKey(): JoinInitRefusal {
  * Parses participant ed25519 key material for `join init`.
  *
  * Accepted forms:
- * - PKCS#8 PEM private key (canonical; usable again by `join register` S2);
+ * - PKCS#8 PEM private key (canonical; reusable by `join register` S2);
  * - SPKI PEM public key;
  * - one raw public key encoded as 43-character base64url, standard base64, or
  *   64-hex;
@@ -399,8 +399,9 @@ export function buildJoinInit(
   const { publicKeyCanonical } = keyResult.value;
 
   const participantId = `participant:${homeDomain}`;
-  // S1 always emits the initial version id for the domain. Version selection /
-  // rotation (so a changed profile or key does not reuse a published id) is S2.
+  // S1 (and S2) always emit the initial version id for the domain. Version
+  // selection / rotation (so a changed profile or key does not reuse a
+  // published id) is deferred to a follow-up.
   const identityVersionId = `idv:${homeDomain}@1`;
 
   const participantRecordInput = {

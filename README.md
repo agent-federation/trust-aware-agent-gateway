@@ -499,10 +499,10 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
 of scope. Full contract, binding rule, reason codes, store layout and
 limitations: [docs/FEDERATION-ADMISSION.md](docs/FEDERATION-ADMISSION.md).
 
-### Offline `join init` generator (Issue #103)
+### Participant join path (Issues #103/#108)
 
-The participant-side generator prepares the two files a participant hosts,
-offline and without contacting the gateway:
+`join init` prepares the two files a participant hosts, offline and without
+contacting the gateway:
 
 ```bash
 bun scripts/join.ts init \
@@ -524,10 +524,33 @@ path (existing or generated) that resolves inside `--out` is refused, as is any
 input path that resolves to the `identity.json` or `profile.json` output; real
 paths are compared so symlinks cannot bypass the check. S1 always emits
 `idv:<home_domain>@1`, so repeated runs for one domain with a changed profile or
-key reuse that id — version selection/rotation is deferred to S2 or a follow-up.
-Refusals are static codes and messages with no stack trace or path echo; the
-command performs no network I/O, needs no operator token, and makes no
-authority claim. `join register` is S2 and not implemented. Design and resolved
+key reuse that id — version selection/rotation is deferred to a follow-up.
+Refusals are static codes and messages with no stack trace or path echo; `join
+init` performs no network I/O, needs no operator token, and makes no authority
+claim.
+
+After publishing those two files, `join register` performs the online resolved
+v2 registration against an explicit gateway origin:
+
+```bash
+bun scripts/join.ts register \
+  --domain agent.example.com \
+  --dir .well-known/agent-federation \
+  --key ./participant-ed25519.pem \
+  --gateway https://gateway.zae.life \
+  [--idempotency-key <key>] [--record-out ./acceptance.json]
+```
+
+It validates the local identity/profile/key with the same UIA/pinned parsers
+(descriptor hash and profile hash parity with the gateway verifier), fetches
+`GET /federation/challenge`, signs the canonical v2 statement and POSTs the
+exact five-field body to `POST /federation/register` with no operator token.
+Transient failures and 5xx responses without a valid refusal body retry the
+same request body (same nonce and idempotency key) within a bound; gateway
+refusals map to the existing static admission vocabulary without echoing server
+text. The returned exact UIA §9.1 `LocalAcceptanceRecord` is printed as
+`record` and written only with `--record-out`. The private key is never printed, logged or sent. The fixed
+`idv:<home_domain>@1` identity id limitation remains. Design and resolved
 choices: [docs/JOIN-ENTRYPOINT.md](docs/JOIN-ENTRYPOINT.md).
 
 ## Checks
@@ -771,6 +794,7 @@ trust token.
 | `src/federationFetch.ts` | #87/#90: SSRF-safe, pinned, bounded profile and identity-publication retrieval |
 | `src/participantProfile.ts` | #87/#78: strict Participant Profile v0 parsing, schema validation and canonical JCS URN |
 | `src/joinInit.ts` | #103: offline `join init` — UIA `identity.json` and RFC 8785 JCS `profile.json` from domain, explicit profile and ed25519 key |
+| `src/joinRegister.ts` | #108: online `join register` — challenge, v2 statement signature, resolved registration and static refusals |
 | `src/assessors.ts` | assessor registry: who may vouch, and with which key |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
@@ -794,7 +818,7 @@ trust token.
 | `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
 | `scripts/demo.ts` | end-to-end demo |
 | `scripts/admission.ts` | #87: local operator list/revoke path for the admission store |
-| `scripts/join.ts` | #103: thin offline `join init` CLI over `src/joinInit.ts` |
+| `scripts/join.ts` | #103/#108: thin `join init` / `join register` CLI over `src/joinInit.ts` and `src/joinRegister.ts` |
 | `scripts/generate-snapshot.ts` | offline trust-snapshot generator/signer (#62) |
 | `src/demoServer.ts` | hosted demo HTTP server (Issue #20) |
 | `public/` | hosted demo page (plain HTML/CSS/JS, no build step) |

@@ -1,8 +1,9 @@
 # Gateway join entry point — design
 
-Status: **design for #98**, parent decision recorded in #93. This document
-authorizes no implementation by itself; each slice lands against its own
-reviewed PR. It does not create a new repository.
+Status: **design for #98** (S1 implemented in #103, S2 implemented in #108),
+parent decision recorded in #93. This document authorizes no implementation by
+itself; each slice lands against its own reviewed PR. It does not create a new
+repository.
 
 ## Decision
 
@@ -49,7 +50,10 @@ bunx @agent-federation/gateway join init \
 bunx @agent-federation/gateway join register \
   --domain agent.example.com \
   --dir .well-known/agent-federation \
-  --key ./participant-ed25519.pem
+  --key ./participant-ed25519.pem \
+  --gateway https://gateway.zae.life \
+  [--idempotency-key <client-retry-key>] \
+  [--record-out ./acceptance.json]
 ```
 
 `join init` is offline and must not contact the gateway. `join register` may
@@ -123,7 +127,7 @@ private key never leaves the caller's process.
    Implemented in #103 (see below).
 2. **S2 — register command.** Add challenge/register orchestration, nonce and
    idempotency handling, local signing and refusal mapping. Fake the two HTTP
-   endpoints in tests.
+   endpoints in tests. Implemented in #108 (see below).
 3. **S3 — HTTP/API surface.** Expose the same library behind the gateway API
    (and later a UI); not part of S1/S2. Discovery UI is #99.
 
@@ -175,8 +179,8 @@ bun scripts/join.ts init \
 - S1 always emits `idv:<home_domain>@1` as the identity version id. Running
   `join init` again for the same domain with a different profile or key
   therefore reuses that id: do not overwrite a published identity version with
-  different content. Caller-selected version ids / rotation are deferred to S2
-  or a follow-up.
+  different content. Caller-selected version ids / rotation are deferred to a
+  follow-up; S2 keeps the fixed id as well.
 - Both outputs are written as RFC 8785 JCS bytes: `identity.json` (strict
   `agent-federation/identity-publication/v0`) and `profile.json`. The generated
   UIA records validate through the pinned UIA validators, the publication
@@ -193,7 +197,68 @@ bun scripts/join.ts init \
   private key. Refusals use the existing static admission reason codes with
   fixed messages (no paths, key material or exception text). The command makes
   no network I/O, requires no operator token, holds no gateway signing key and
-  claims no authority. `join register` remains S2.
+  claims no authority. `join register` is implemented separately in S2.
+
+## S2 implementation (Issue #108)
+
+The online path is implemented by the library module `src/joinRegister.ts`
+(`prepareJoinRegistration`, `signJoinRegistrationStatement`, `registerJoin`,
+plus the gateway URL and refusal helpers) and the thin `scripts/join.ts register`
+CLI. It reuses S1's local parsing/validation and the gateway's own verifier
+semantics; it does not add a second descriptor hash, JCS implementation,
+profile schema, HTTP server or operator token.
+
+```bash
+bun scripts/join.ts register \
+  --domain agent.example.com \
+  --dir .well-known/agent-federation \
+  --key ./participant-ed25519.pem \
+  --gateway https://gateway.zae.life \
+  [--idempotency-key <client-retry-key>] \
+  [--record-out ./acceptance.json]
+```
+
+- `--gateway` is required and must be a bare `http` or `https` origin (no
+  credentials, path, query or fragment). The client forms only
+  `<gateway>/federation/challenge` and `<gateway>/federation/register`; redirects
+  are never followed, responses are bounded to 64 KiB and requests to 5 s.
+- Local inputs are `identity.json` and `profile.json` under `--dir`, and the
+  ed25519 private key at `--key`. Identity parsing, binding, descriptor hash,
+  profile canonical hash and key/credential parity are checked before any
+  network I/O using the pinned UIA library and the same parsers as S1/the
+  gateway verifier. A public key alone or a key not matching a valid descriptor
+  credential is `no_verification_key`; a local profile hash disagreement is
+  `profile_hash_mismatch`; malformed identity/publication inputs use the existing
+  static vocabulary.
+- Registration is the documented resolved v2 flow: `GET /federation/challenge`,
+  validate the nonce and expiry, build the canonical statement through
+  `resolvedRegistrationSigningPayload` with the UIA §7.1/§7.3 `descriptor_hash`,
+  sign it with the participant key, and `POST /federation/register` with exactly
+  `{participant_id, identity_version_id, nonce, idempotencyKey, signature}`.
+  No `Authorization` header/operator token is sent and no v1 inline fields are
+  included.
+- `--idempotency-key` is optional; otherwise a fresh 32-byte base64url key is
+  generated for each invocation (bounded to 128 characters). Transport failures,
+  timeouts and 5xx responses without a valid gateway refusal retry the **same**
+  request body (same nonce, idempotency key and signature) up to a bounded limit
+  (default 2 attempts, clamped to 1–3); challenge GETs are bounded the same way,
+  including a fresh challenge after a locally expired challenge. A structured
+  gateway refusal is returned immediately, never retried, and is mapped to an
+  existing static admission reason; gateway-supplied message text is never
+  echoed. Malformed challenge or register responses, unknown gateway error codes
+  and unavailable/redirected gateways produce fixed `invalid_request` /
+  `internal_error` refusals.
+- The success response is validated as the exact UIA §9.1
+  `LocalAcceptanceRecord` (nine fields, `decision: "ACCEPTED"` and the requested
+  `subject_version_id`) through `uia.createLocalAcceptanceRecord`. The CLI
+  prints it as `record` in the success JSON and writes it only when
+  `--record-out <file>` is passed (refusing an output path that resolves to an
+  input file before network I/O). Refusals are `{error:{code,message}}` with
+  fixed static text, no stack trace, path, key material, signature or nonce.
+- The private key is read locally only to sign; it is never printed, logged or
+  sent. `--record-out` contains only the public acceptance record. S1's fixed
+  `idv:<home_domain>@1` identity version id limitation remains documented;
+  rotation/version selection is not part of S2.
 
 ## Open questions
 
@@ -202,5 +267,5 @@ bun scripts/join.ts init \
 2. Resolved in S1 (#103): the canonical input is a PKCS#8 PEM private key; SPKI
    PEM and raw base64url/base64/64-hex public keys are accepted, and the
    canonical emitted `public_key_canonical` is raw 32-byte base64url.
-3. Whether `join register` should write the acceptance record to a local file;
-   it prints it in S2 and writes it only if a caller passes `--record-out`.
+3. Resolved in S2 (#108): `join register` prints the acceptance record and
+   writes it only if a caller passes `--record-out`.
