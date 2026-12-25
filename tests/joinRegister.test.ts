@@ -39,18 +39,17 @@ import {
 } from "../src/joinRegister.js";
 import { profileBytesOf } from "../src/participantProfile.js";
 
-const REPO_ROOT = path.resolve(import.meta.dir, "..");
-const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
-const UIA_ROOT_STRING = typeof UIA_ROOT === "string" ? UIA_ROOT : null;
-const UIA_AVAILABLE =
-  UIA_ROOT_STRING !== null && (await Bun.file(path.join(UIA_ROOT_STRING, "src", "index.ts")).exists());
-const uia: UiaModule | null = UIA_AVAILABLE ? await loadUia(REPO_ROOT, { uiaRoot: UIA_ROOT_STRING }) : null;
-const uiaTest = test.skipIf(!UIA_AVAILABLE);
+const REPO = path.resolve(import.meta.dir, "..");
+const UIA_PATH = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO);
+const UIA_TEXT = typeof UIA_PATH === "string" ? UIA_PATH : null;
+const HAS_UIA = UIA_TEXT !== null && (await Bun.file(path.join(UIA_TEXT, "src", "index.ts")).exists());
+const uia: UiaModule | null = HAS_UIA ? await loadUia(REPO, { uiaRoot: UIA_TEXT }) : null;
+const gatewayTest = test.skipIf(!HAS_UIA);
 
-const BASE_TIME = 1_800_000_000_000;
-const HOME_DOMAIN = "join.example";
-const PARTICIPANT_ID = `participant:${HOME_DOMAIN}`;
-const VERSION_ID = `idv:${HOME_DOMAIN}@1`;
+const FIXED_NOW = 1_800_000_000_000;
+const JOIN_DOMAIN = "join.example";
+const PARTICIPANT = `participant:${JOIN_DOMAIN}`;
+const VERSION = `idv:${JOIN_DOMAIN}@1`;
 const PROFILE_INPUT = profileBytesOf(
   JSON.stringify({
     profile_version: "0.1.0",
@@ -60,7 +59,7 @@ const PROFILE_INPUT = profileBytesOf(
     constraints: {},
   }),
 );
-const PROFILE_FIXTURE_PATH = path.join(REPO_ROOT, "fixtures", "profile", "it-start.json");
+const PROFILE_FIXTURE_PATH = path.join(REPO, "fixtures", "profile", "it-start.json");
 const ACCEPTANCE_FIELDS = [
   "acceptance_id",
   "subject_version_id",
@@ -83,10 +82,10 @@ function buildLocal(overrides: Partial<Parameters<typeof buildJoinInit>[0]> = {}
   const keypair = generateEd25519KeyPair();
   const result = buildJoinInit(
     {
-      homeDomain: HOME_DOMAIN,
+      homeDomain: JOIN_DOMAIN,
       profileBytes: PROFILE_INPUT,
       key: keypair.privateKeyPem,
-      now: BASE_TIME,
+      now: FIXED_NOW,
       ...overrides,
     },
     requireUia(),
@@ -115,11 +114,11 @@ interface CliResult {
 async function runCli(args: string[], extraEnv: Record<string, string> = {}): Promise<CliResult> {
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
-    ...(UIA_ROOT_STRING === null ? {} : { GATEWAY_UIA_ROOT: UIA_ROOT_STRING }),
+    ...(UIA_TEXT === null ? {} : { GATEWAY_UIA_ROOT: UIA_TEXT }),
     ...extraEnv,
   };
-  const proc = Bun.spawn([process.execPath, path.join(REPO_ROOT, "scripts", "join.ts"), ...args], {
-    cwd: REPO_ROOT,
+  const proc = Bun.spawn([process.execPath, path.join(REPO, "scripts", "join.ts"), ...args], {
+    cwd: REPO,
     env,
     stdout: "pipe",
     stderr: "pipe",
@@ -140,6 +139,24 @@ function parseCliError(stderr: string): { code: string; message: string } {
   return { code: parsed.error.code, message: parsed.error.message };
 }
 
+async function initJoinFixture(dir: string, outName = "out", keyName = "key.pem") {
+  const outDir = path.join(dir, outName);
+  const keyPath = path.join(dir, keyName);
+  const init = await runCli([
+    "init",
+    "--domain",
+    JOIN_DOMAIN,
+    "--out",
+    outDir,
+    "--profile",
+    PROFILE_FIXTURE_PATH,
+    "--generate-key",
+    keyPath,
+  ]);
+  expect(init.status).toBe(0);
+  return { outDir, keyPath, init };
+}
+
 function jsonResponse(status: number, value: unknown): Response {
   return new Response(JSON.stringify(value), {
     status,
@@ -153,6 +170,22 @@ interface CapturedRequest {
   readonly headers: Record<string, string>;
   readonly rawBody: string;
   readonly body: unknown;
+}
+
+async function captureRequest(request: Request): Promise<CapturedRequest> {
+  const url = new URL(request.url);
+  const headers: Record<string, string> = {};
+  for (const [name, value] of request.headers.entries()) headers[name.toLowerCase()] = value;
+  const rawBody = request.method === "POST" ? await request.text() : "";
+  let body: unknown = null;
+  if (rawBody.length > 0) {
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      body = null;
+    }
+  }
+  return { method: request.method, path: url.pathname, headers, rawBody, body };
 }
 
 interface FakeRegistryGateway {
@@ -200,30 +233,19 @@ function startRegistryGateway(options: FakeGatewayOptions): FakeRegistryGateway 
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      const url = new URL(request.url);
-      const headers: Record<string, string> = {};
-      for (const [name, value] of request.headers.entries()) headers[name.toLowerCase()] = value;
-      const rawBody = request.method === "POST" ? await request.text() : "";
-      let body: unknown = null;
-      if (rawBody.length > 0) {
-        try {
-          body = JSON.parse(rawBody);
-        } catch {
-          body = null;
-        }
-      }
-      requests.push({ method: request.method, path: url.pathname, headers, rawBody, body });
+      const captured = await captureRequest(request);
+      requests.push(captured);
 
-      if (url.pathname === "/federation/challenge") {
-        if (request.method !== "GET") {
+      if (captured.path === "/federation/challenge") {
+        if (captured.method !== "GET") {
           return jsonResponse(405, { error: { code: "invalid_request", message: "GET only." } });
         }
         const issued = registry.issueChallenge();
         if (!issued.ok) return refusalResponse(issued);
         return jsonResponse(200, { nonce: issued.nonce, expiresAt: issued.expiresAt });
       }
-      if (url.pathname === "/federation/register") {
-        if (request.method !== "POST") {
+      if (captured.path === "/federation/register") {
+        if (captured.method !== "POST") {
           return jsonResponse(405, { error: { code: "invalid_request", message: "POST only." } });
         }
         const mediaType = (request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
@@ -234,7 +256,7 @@ function startRegistryGateway(options: FakeGatewayOptions): FakeRegistryGateway 
           failNextRegister = false;
           return new Response("", { status: 500 });
         }
-        const outcome = await registry.register(body, request.headers.get("authorization"));
+        const outcome = await registry.register(captured.body, request.headers.get("authorization"));
         if (!outcome.ok) return refusalResponse(outcome);
         return jsonResponse(200, outcome.record);
       }
@@ -281,25 +303,7 @@ function startScriptedGateway(
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      const url = new URL(request.url);
-      const headers: Record<string, string> = {};
-      for (const [name, value] of request.headers.entries()) headers[name.toLowerCase()] = value;
-      const rawBody = request.method === "POST" ? await request.text() : "";
-      let body: unknown = null;
-      if (rawBody.length > 0) {
-        try {
-          body = JSON.parse(rawBody);
-        } catch {
-          body = null;
-        }
-      }
-      const captured: CapturedRequest = {
-        method: request.method,
-        path: url.pathname,
-        headers,
-        rawBody,
-        body,
-      };
+      const captured = await captureRequest(request);
       requests.push(captured);
       return handler(request, captured);
     },
@@ -321,23 +325,23 @@ function requestBody(captured: CapturedRequest | undefined): ResolvedRegistratio
 }
 
 describe("join register local preparation and gateway validation", () => {
-  uiaTest("prepares a valid local registration and matches the S1 descriptor hash", () => {
+  gatewayTest("prepares a valid local registration and matches the S1 descriptor hash", () => {
     const { built, keypair } = buildLocal();
     const prepared = prepareJoinRegistration(
       {
-        homeDomain: HOME_DOMAIN,
+        homeDomain: JOIN_DOMAIN,
         identityBytes: built.identityBytes,
         profileBytes: built.canonicalProfileBytes,
         key: keypair.privateKeyPem,
-        now: BASE_TIME,
+        now: FIXED_NOW,
       },
       requireUia(),
     );
     expect(prepared.ok).toBe(true);
     if (!prepared.ok) return;
-    expect(prepared.value.homeDomain).toBe(HOME_DOMAIN);
-    expect(prepared.value.participantId).toBe(PARTICIPANT_ID);
-    expect(prepared.value.identityVersionId).toBe(VERSION_ID);
+    expect(prepared.value.homeDomain).toBe(JOIN_DOMAIN);
+    expect(prepared.value.participantId).toBe(PARTICIPANT);
+    expect(prepared.value.identityVersionId).toBe(VERSION);
     expect(prepared.value.descriptorHash).toBe(built.descriptorHash);
     expect(prepared.value.descriptorHash).toBe(requireUia().descriptorHash(prepared.value.descriptor));
     expect(prepared.value.profileHashRef).toBe(built.profileUrn);
@@ -345,7 +349,7 @@ describe("join register local preparation and gateway validation", () => {
     expect(prepared.value.privateKeyPem).toContain(PRIVATE_KEY_PEM_MARKER);
   });
 
-  uiaTest("refuses malformed local identity/profile/key inputs without calling the gateway", async () => {
+  gatewayTest("refuses malformed local identity/profile/key inputs without calling the gateway", async () => {
     const { built, keypair } = buildLocal();
     const otherKeypair = generateEd25519KeyPair();
     const requireNoFetch: JoinRegisterFetch = (() => {
@@ -353,13 +357,13 @@ describe("join register local preparation and gateway validation", () => {
     }) as unknown as JoinRegisterFetch;
     const base = {
       gatewayUrl: "http://127.0.0.1:1",
-      homeDomain: HOME_DOMAIN,
+      homeDomain: JOIN_DOMAIN,
       identityBytes: built.identityBytes,
       profileBytes: built.canonicalProfileBytes,
       key: keypair.privateKeyPem,
       uia: requireUia(),
       fetchImpl: requireNoFetch,
-      now: () => BASE_TIME,
+      now: () => FIXED_NOW,
     };
     const cases: Array<[string, Parameters<typeof registerJoin>[0], AdmissionRefusalReason]> = [
       ["malformed domain", { ...base, homeDomain: "not a domain" }, "identity_url_invalid"],
@@ -441,92 +445,95 @@ describe("join register local preparation and gateway validation", () => {
 });
 
 describe("join register against a fake gateway (resolved v2)", () => {
-  uiaTest("registers the S1 output and signs the exact statement accepted by AdmissionRegistry", async () => {
-    const { built, keypair } = buildLocal();
-    const gateway = startRegistryGateway({
-      homeDomain: built.homeDomain,
-      identityBytes: built.identityBytes,
-      profileBytes: built.canonicalProfileBytes,
-      now: () => BASE_TIME,
-    });
-    try {
-      const outcome = await registerJoin({
-        gatewayUrl: gateway.origin,
+  gatewayTest(
+    "registers the S1 output and signs the exact statement accepted by AdmissionRegistry",
+    async () => {
+      const { built, keypair } = buildLocal();
+      const gateway = startRegistryGateway({
         homeDomain: built.homeDomain,
         identityBytes: built.identityBytes,
         profileBytes: built.canonicalProfileBytes,
-        key: keypair.privateKeyPem,
-        uia: requireUia(),
-        now: () => BASE_TIME,
+        now: () => FIXED_NOW,
       });
-      expect(outcome.ok).toBe(true);
-      if (!outcome.ok) return;
-      expect(outcome.gateway).toBe(gateway.origin);
-      expect(outcome.homeDomain).toBe(HOME_DOMAIN);
-      expect(outcome.participantId).toBe(PARTICIPANT_ID);
-      expect(outcome.identityVersionId).toBe(VERSION_ID);
-      expect(outcome.descriptorHash).toBe(built.descriptorHash);
-      expect(outcome.record.decision).toBe("ACCEPTED");
-      expect(outcome.record.subject_version_id).toBe(VERSION_ID);
-      expect(Object.keys(outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
+      try {
+        const outcome = await registerJoin({
+          gatewayUrl: gateway.origin,
+          homeDomain: built.homeDomain,
+          identityBytes: built.identityBytes,
+          profileBytes: built.canonicalProfileBytes,
+          key: keypair.privateKeyPem,
+          uia: requireUia(),
+          now: () => FIXED_NOW,
+        });
+        expect(outcome.ok).toBe(true);
+        if (!outcome.ok) return;
+        expect(outcome.gateway).toBe(gateway.origin);
+        expect(outcome.homeDomain).toBe(JOIN_DOMAIN);
+        expect(outcome.participantId).toBe(PARTICIPANT);
+        expect(outcome.identityVersionId).toBe(VERSION);
+        expect(outcome.descriptorHash).toBe(built.descriptorHash);
+        expect(outcome.record.decision).toBe("ACCEPTED");
+        expect(outcome.record.subject_version_id).toBe(VERSION);
+        expect(Object.keys(outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
 
-      // Exactly the two documented endpoints, no operator token/header, no
-      // inline v1 fields, and the exact five-field v2 body.
-      expect(gateway.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
-        "GET /federation/challenge",
-        "POST /federation/register",
-      ]);
-      for (const request of gateway.requests) {
-        expect(request.headers.authorization).toBeUndefined();
+        // Exactly the two documented endpoints, no operator token/header, no
+        // inline v1 fields, and the exact five-field v2 body.
+        expect(gateway.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
+          "GET /federation/challenge",
+          "POST /federation/register",
+        ]);
+        for (const request of gateway.requests) {
+          expect(request.headers.authorization).toBeUndefined();
+        }
+        const post = gateway.requests[1];
+        const body = requestBody(post);
+        expect(Object.keys(body).sort()).toEqual([
+          "idempotencyKey",
+          "identity_version_id",
+          "nonce",
+          "participant_id",
+          "signature",
+        ]);
+        expect(body.participant_id).toBe(PARTICIPANT);
+        expect(body.identity_version_id).toBe(VERSION);
+        expect(post?.rawBody).not.toContain("participant_record");
+        expect(post?.rawBody).not.toContain("identity_version_descriptor");
+        expect(post?.rawBody).not.toContain("profileHashRef");
+        expect(post?.rawBody).not.toContain(PRIVATE_KEY_PEM_MARKER);
+
+        // Independent parity check: descriptor hash and signature verify over the
+        // same canonical payload the gateway verifier uses.
+        const parsed = parseIdentityPublication(built.identityBytes, requireUia());
+        expect(parsed.ok).toBe(true);
+        if (!parsed.ok) return;
+        expect(body.nonce.length).toBeGreaterThan(0);
+        expect(outcome.descriptorHash).toBe(requireUia().descriptorHash(parsed.descriptor));
+        const payload = resolvedRegistrationSigningPayload({ ...body, signature: "" }, parsed.descriptorHash);
+        const privateKey = createPrivateKey(keypair.privateKeyPem);
+        const publicKey = createPublicKey(privateKey);
+        const signatureBytes = Buffer.from(body.signature, "base64url");
+        expect(signatureBytes.length).toBe(64);
+        expect(cryptoVerify(null, Buffer.from(payload), publicKey, signatureBytes)).toBe(true);
+
+        // The existing verifier stored exactly one resolved acceptance.
+        const views = gateway.registry.listAcceptances();
+        expect(views).toHaveLength(1);
+        expect(views[0]?.identity_basis).toBe("resolved");
+        expect(views[0]?.acceptance_id).toBe(outcome.record.acceptance_id);
+        expect(views[0]?.subject_version_id).toBe(VERSION);
+      } finally {
+        gateway.stop();
       }
-      const post = gateway.requests[1];
-      const body = requestBody(post);
-      expect(Object.keys(body).sort()).toEqual([
-        "idempotencyKey",
-        "identity_version_id",
-        "nonce",
-        "participant_id",
-        "signature",
-      ]);
-      expect(body.participant_id).toBe(PARTICIPANT_ID);
-      expect(body.identity_version_id).toBe(VERSION_ID);
-      expect(post?.rawBody).not.toContain("participant_record");
-      expect(post?.rawBody).not.toContain("identity_version_descriptor");
-      expect(post?.rawBody).not.toContain("profileHashRef");
-      expect(post?.rawBody).not.toContain(PRIVATE_KEY_PEM_MARKER);
+    },
+  );
 
-      // Independent parity check: descriptor hash and signature verify over the
-      // same canonical payload the gateway verifier uses.
-      const parsed = parseIdentityPublication(built.identityBytes, requireUia());
-      expect(parsed.ok).toBe(true);
-      if (!parsed.ok) return;
-      expect(body.nonce.length).toBeGreaterThan(0);
-      expect(outcome.descriptorHash).toBe(requireUia().descriptorHash(parsed.descriptor));
-      const payload = resolvedRegistrationSigningPayload({ ...body, signature: "" }, parsed.descriptorHash);
-      const privateKey = createPrivateKey(keypair.privateKeyPem);
-      const publicKey = createPublicKey(privateKey);
-      const signatureBytes = Buffer.from(body.signature, "base64url");
-      expect(signatureBytes.length).toBe(64);
-      expect(cryptoVerify(null, Buffer.from(payload), publicKey, signatureBytes)).toBe(true);
-
-      // The existing verifier stored exactly one resolved acceptance.
-      const views = gateway.registry.listAcceptances();
-      expect(views).toHaveLength(1);
-      expect(views[0]?.identity_basis).toBe("resolved");
-      expect(views[0]?.acceptance_id).toBe(outcome.record.acceptance_id);
-      expect(views[0]?.subject_version_id).toBe(VERSION_ID);
-    } finally {
-      gateway.stop();
-    }
-  });
-
-  uiaTest("retries a lost/500 register response with the same nonce, key and signature", async () => {
+  gatewayTest("retries a lost/500 register response with the same nonce, key and signature", async () => {
     const { built, keypair } = buildLocal();
     const gateway = startRegistryGateway({
       homeDomain: built.homeDomain,
       identityBytes: built.identityBytes,
       profileBytes: built.canonicalProfileBytes,
-      now: () => BASE_TIME,
+      now: () => FIXED_NOW,
     });
     try {
       gateway.failNextRegisterWith500();
@@ -537,7 +544,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
         profileBytes: built.canonicalProfileBytes,
         key: keypair.privateKeyPem,
         uia: requireUia(),
-        now: () => BASE_TIME,
+        now: () => FIXED_NOW,
         sleep: async () => undefined,
       });
       expect(outcome.ok).toBe(true);
@@ -559,76 +566,26 @@ describe("join register against a fake gateway (resolved v2)", () => {
     }
   });
 
-  uiaTest("retries after a dropped transport response and returns the already-committed record", async () => {
-    const { built, keypair } = buildLocal();
-    const gateway = startRegistryGateway({
-      homeDomain: built.homeDomain,
-      identityBytes: built.identityBytes,
-      profileBytes: built.canonicalProfileBytes,
-      now: () => BASE_TIME,
-    });
-    try {
-      let dropFirstRegisterResponse = true;
-      const fetchImpl: JoinRegisterFetch = async (input, init) => {
-        const response = await fetch(input, init);
-        if (dropFirstRegisterResponse && String(input).endsWith("/federation/register")) {
-          dropFirstRegisterResponse = false;
-          throw new TypeError("simulated dropped response");
-        }
-        return response;
-      };
-      const outcome = await registerJoin({
-        gatewayUrl: gateway.origin,
+  gatewayTest(
+    "retries after a dropped transport response and returns the already-committed record",
+    async () => {
+      const { built, keypair } = buildLocal();
+      const gateway = startRegistryGateway({
         homeDomain: built.homeDomain,
         identityBytes: built.identityBytes,
         profileBytes: built.canonicalProfileBytes,
-        key: keypair.privateKeyPem,
-        uia: requireUia(),
-        fetchImpl,
-        now: () => BASE_TIME,
-        sleep: async () => undefined,
-      });
-      expect(outcome.ok).toBe(true);
-      if (!outcome.ok) return;
-      const posts = gateway.requests.filter((request) => request.path === "/federation/register");
-      expect(posts).toHaveLength(2);
-      expect(posts[0]?.rawBody).toBe(posts[1]?.rawBody);
-      expect(gateway.registry.listAcceptances()).toHaveLength(1);
-      expect(gateway.registry.listAcceptances()[0]?.acceptance_id).toBe(outcome.record.acceptance_id);
-    } finally {
-      gateway.stop();
-    }
-  });
-
-  uiaTest("maps gateway refusals to the existing static vocabulary without echoing server text", async () => {
-    const { built, keypair } = buildLocal();
-    const refusalReasons = [
-      "nonce_unknown",
-      "nonce_expired",
-      "nonce_replayed",
-      "signature_invalid",
-      "idempotency_conflict",
-      "challenge_capacity_exhausted",
-      "registration_disabled",
-      "profile_hash_mismatch",
-    ] as const;
-    for (const reason of refusalReasons) {
-      let challengeIssued = false;
-      const gateway = startScriptedGateway((request, captured) => {
-        if (request.url.endsWith("/federation/challenge")) {
-          challengeIssued = true;
-          return jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME + 120_000 });
-        }
-        expect(captured.path).toBe("/federation/register");
-        return jsonResponse(admissionRefusalHttpStatus(reason), {
-          error: {
-            code: reason,
-            message: `adversarial /private/path/${reason} token=secret`,
-            reasons: [reason],
-          },
-        });
+        now: () => FIXED_NOW,
       });
       try {
+        let dropFirstRegisterResponse = true;
+        const fetchImpl: JoinRegisterFetch = async (input, init) => {
+          const response = await fetch(input, init);
+          if (dropFirstRegisterResponse && String(input).endsWith("/federation/register")) {
+            dropFirstRegisterResponse = false;
+            throw new TypeError("simulated dropped response");
+          }
+          return response;
+        };
         const outcome = await registerJoin({
           gatewayUrl: gateway.origin,
           homeDomain: built.homeDomain,
@@ -636,25 +593,81 @@ describe("join register against a fake gateway (resolved v2)", () => {
           profileBytes: built.canonicalProfileBytes,
           key: keypair.privateKeyPem,
           uia: requireUia(),
-          now: () => BASE_TIME,
+          fetchImpl,
+          now: () => FIXED_NOW,
           sleep: async () => undefined,
         });
-        expect(outcome.ok, reason).toBe(false);
-        if (outcome.ok) continue;
-        expect(outcome.reason, reason).toBe(reason);
-        expect(outcome.message, reason).toBe(admissionRefusalMessage(reason));
-        expect(outcome.message, reason).not.toContain("adversarial");
-        expect(outcome.message, reason).not.toContain("/private/path");
-        expect(outcome.message, reason).not.toContain("secret");
-        expect(gateway.requests).toHaveLength(2);
-        expect(challengeIssued).toBe(true);
+        expect(outcome.ok).toBe(true);
+        if (!outcome.ok) return;
+        const posts = gateway.requests.filter((request) => request.path === "/federation/register");
+        expect(posts).toHaveLength(2);
+        expect(posts[0]?.rawBody).toBe(posts[1]?.rawBody);
+        expect(gateway.registry.listAcceptances()).toHaveLength(1);
+        expect(gateway.registry.listAcceptances()[0]?.acceptance_id).toBe(outcome.record.acceptance_id);
       } finally {
         gateway.stop();
       }
-    }
-  });
+    },
+  );
 
-  uiaTest(
+  gatewayTest(
+    "maps gateway refusals to the existing static vocabulary without echoing server text",
+    async () => {
+      const { built, keypair } = buildLocal();
+      const refusalReasons = [
+        "nonce_unknown",
+        "nonce_expired",
+        "nonce_replayed",
+        "signature_invalid",
+        "idempotency_conflict",
+        "challenge_capacity_exhausted",
+        "registration_disabled",
+        "profile_hash_mismatch",
+      ] as const;
+      for (const reason of refusalReasons) {
+        let challengeIssued = false;
+        const gateway = startScriptedGateway((request, captured) => {
+          if (request.url.endsWith("/federation/challenge")) {
+            challengeIssued = true;
+            return jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW + 120_000 });
+          }
+          expect(captured.path).toBe("/federation/register");
+          return jsonResponse(admissionRefusalHttpStatus(reason), {
+            error: {
+              code: reason,
+              message: `adversarial /private/path/${reason} token=secret`,
+              reasons: [reason],
+            },
+          });
+        });
+        try {
+          const outcome = await registerJoin({
+            gatewayUrl: gateway.origin,
+            homeDomain: built.homeDomain,
+            identityBytes: built.identityBytes,
+            profileBytes: built.canonicalProfileBytes,
+            key: keypair.privateKeyPem,
+            uia: requireUia(),
+            now: () => FIXED_NOW,
+            sleep: async () => undefined,
+          });
+          expect(outcome.ok, reason).toBe(false);
+          if (outcome.ok) continue;
+          expect(outcome.reason, reason).toBe(reason);
+          expect(outcome.message, reason).toBe(admissionRefusalMessage(reason));
+          expect(outcome.message, reason).not.toContain("adversarial");
+          expect(outcome.message, reason).not.toContain("/private/path");
+          expect(outcome.message, reason).not.toContain("secret");
+          expect(gateway.requests).toHaveLength(2);
+          expect(challengeIssued).toBe(true);
+        } finally {
+          gateway.stop();
+        }
+      }
+    },
+  );
+
+  gatewayTest(
     "refuses malformed challenge, nonce, register responses and unknown gateway errors statically",
     async () => {
       const { built, keypair } = buildLocal();
@@ -683,13 +696,13 @@ describe("join register against a fake gateway (resolved v2)", () => {
         },
         {
           label: "challenge with wrong nonce shape",
-          handler: () => jsonResponse(200, { nonce: "", expiresAt: BASE_TIME + 120_000 }),
+          handler: () => jsonResponse(200, { nonce: "", expiresAt: FIXED_NOW + 120_000 }),
           reason: "invalid_request",
           expectedRequests: 1,
         },
         {
           label: "expired challenge",
-          handler: () => jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME }),
+          handler: () => jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW }),
           reason: "nonce_expired",
           expectedRequests: 2,
         },
@@ -710,7 +723,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
           label: "malformed register success response",
           handler: (request) =>
             request.url.endsWith("/federation/challenge")
-              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME + 120_000 })
+              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW + 120_000 })
               : jsonResponse(200, { decision: "ACCEPTED" }),
           reason: "invalid_request",
           expectedRequests: 2,
@@ -719,17 +732,17 @@ describe("join register against a fake gateway (resolved v2)", () => {
           label: "register response with extra field",
           handler: (request) =>
             request.url.endsWith("/federation/challenge")
-              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME + 120_000 })
+              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW + 120_000 })
               : jsonResponse(200, {
                   acceptance_id: "acceptance:admission:x",
-                  subject_version_id: VERSION_ID,
+                  subject_version_id: VERSION,
                   accepting_domain: "domain:demo.gateway",
                   context_scope: "probation",
                   grounding_assessments: [],
                   decision: "ACCEPTED",
                   policy_rule_ref: "federation:admission:probation:v0.1",
                   decided_by_principal: "gateway:admission-verifier",
-                  decided_at: BASE_TIME,
+                  decided_at: FIXED_NOW,
                   extra: true,
                 }),
           reason: "invalid_request",
@@ -739,7 +752,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
           label: "register response for another subject",
           handler: (request) =>
             request.url.endsWith("/federation/challenge")
-              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME + 120_000 })
+              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW + 120_000 })
               : jsonResponse(200, {
                   acceptance_id: "acceptance:admission:x",
                   subject_version_id: "idv:other.example@1",
@@ -749,7 +762,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
                   decision: "ACCEPTED",
                   policy_rule_ref: "federation:admission:probation:v0.1",
                   decided_by_principal: "gateway:admission-verifier",
-                  decided_at: BASE_TIME,
+                  decided_at: FIXED_NOW,
                 }),
           reason: "invalid_request",
           expectedRequests: 2,
@@ -758,7 +771,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
           label: "register non-JSON response",
           handler: (request) =>
             request.url.endsWith("/federation/challenge")
-              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME + 120_000 })
+              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW + 120_000 })
               : new Response("OK", { status: 200, headers: { "content-type": "text/plain" } }),
           reason: "invalid_request",
           expectedRequests: 2,
@@ -767,7 +780,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
           label: "register unknown error code",
           handler: (request) =>
             request.url.endsWith("/federation/challenge")
-              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME + 120_000 })
+              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW + 120_000 })
               : jsonResponse(400, {
                   error: {
                     code: "not_a_documented_reason",
@@ -782,7 +795,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
           label: "register response too large",
           handler: (request) =>
             request.url.endsWith("/federation/challenge")
-              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: BASE_TIME + 120_000 })
+              ? jsonResponse(200, { nonce: "A".repeat(43), expiresAt: FIXED_NOW + 120_000 })
               : new Response("x".repeat(JOIN_REGISTER_MAX_RESPONSE_BYTES + 1), {
                   status: 200,
                   headers: { "content-type": "application/json" },
@@ -801,7 +814,7 @@ describe("join register against a fake gateway (resolved v2)", () => {
             profileBytes: built.canonicalProfileBytes,
             key: keypair.privateKeyPem,
             uia: requireUia(),
-            now: () => BASE_TIME,
+            now: () => FIXED_NOW,
             sleep: async () => undefined,
           });
           expect(outcome.ok, scenario.label).toBe(false);
@@ -819,33 +832,20 @@ describe("join register against a fake gateway (resolved v2)", () => {
 });
 
 describe("join register CLI", () => {
-  const cliTest = test.skipIf(!UIA_AVAILABLE);
+  const cliTest = test.skipIf(!HAS_UIA);
 
   cliTest(
     "join init output + local key registers against a fake gateway without an operator token",
     async () => {
       const dir = makeTempDir();
-      const outDir = path.join(dir, "well-known");
-      const keyPath = path.join(dir, "participant-ed25519.pem");
       const recordPath = path.join(dir, "acceptance.json");
       try {
-        const init = await runCli([
-          "init",
-          "--domain",
-          HOME_DOMAIN,
-          "--out",
-          outDir,
-          "--profile",
-          PROFILE_FIXTURE_PATH,
-          "--generate-key",
-          keyPath,
-        ]);
-        expect(init.status).toBe(0);
+        const { outDir, keyPath, init } = await initJoinFixture(dir, "well-known", "participant-ed25519.pem");
         const initSummary = JSON.parse(init.stdout) as { descriptor_hash: string; participant_id: string };
         const identityBytes = new Uint8Array(readFileSync(path.join(outDir, JOIN_IDENTITY_FILE_NAME)));
         const profileBytes = new Uint8Array(readFileSync(path.join(outDir, JOIN_PROFILE_FILE_NAME)));
         const gateway = startRegistryGateway({
-          homeDomain: HOME_DOMAIN,
+          homeDomain: JOIN_DOMAIN,
           identityBytes,
           profileBytes,
           now: Date.now,
@@ -856,7 +856,7 @@ describe("join register CLI", () => {
             [
               "register",
               "--domain",
-              HOME_DOMAIN,
+              JOIN_DOMAIN,
               "--dir",
               outDir,
               "--key",
@@ -882,16 +882,16 @@ describe("join register CLI", () => {
           };
           expect(summary.ok).toBe(true);
           expect(summary.gateway).toBe(gateway.origin);
-          expect(summary.domain).toBe(HOME_DOMAIN);
-          expect(summary.participant_id).toBe(PARTICIPANT_ID);
-          expect(summary.identity_version_id).toBe(VERSION_ID);
+          expect(summary.domain).toBe(JOIN_DOMAIN);
+          expect(summary.participant_id).toBe(PARTICIPANT);
+          expect(summary.identity_version_id).toBe(VERSION);
           expect(summary.descriptor_hash).toBe(initSummary.descriptor_hash);
           expect(summary.descriptor_hash).toBe(
             requireUia().descriptorHash(parseRequired(identityBytes).descriptor),
           );
           expect(Object.keys(summary.record).sort()).toEqual(ACCEPTANCE_FIELDS);
           expect(summary.record.decision).toBe("ACCEPTED");
-          expect(summary.record.subject_version_id).toBe(VERSION_ID);
+          expect(summary.record.subject_version_id).toBe(VERSION);
           expect(summary.record.grounding_assessments).toEqual([]);
           expect(summary.record_file).toBe(recordPath);
           expect(JSON.parse(readFileSync(recordPath, "utf8"))).toEqual(summary.record);
@@ -949,25 +949,12 @@ describe("join register CLI", () => {
 
   cliTest("retries an idempotent 500 and refuses a reused idempotency key with a new nonce", async () => {
     const dir = makeTempDir();
-    const outDir = path.join(dir, "out");
-    const keyPath = path.join(dir, "key.pem");
     try {
-      const init = await runCli([
-        "init",
-        "--domain",
-        HOME_DOMAIN,
-        "--out",
-        outDir,
-        "--profile",
-        PROFILE_FIXTURE_PATH,
-        "--generate-key",
-        keyPath,
-      ]);
-      expect(init.status).toBe(0);
+      const { outDir, keyPath } = await initJoinFixture(dir);
       const identityBytes = new Uint8Array(readFileSync(path.join(outDir, JOIN_IDENTITY_FILE_NAME)));
       const profileBytes = new Uint8Array(readFileSync(path.join(outDir, JOIN_PROFILE_FILE_NAME)));
       const gateway = startRegistryGateway({
-        homeDomain: HOME_DOMAIN,
+        homeDomain: JOIN_DOMAIN,
         identityBytes,
         profileBytes,
         now: Date.now,
@@ -977,7 +964,7 @@ describe("join register CLI", () => {
         const first = await runCli([
           "register",
           "--domain",
-          HOME_DOMAIN,
+          JOIN_DOMAIN,
           "--dir",
           outDir,
           "--key",
@@ -998,7 +985,7 @@ describe("join register CLI", () => {
         const second = await runCli([
           "register",
           "--domain",
-          HOME_DOMAIN,
+          JOIN_DOMAIN,
           "--dir",
           outDir,
           "--key",
@@ -1025,21 +1012,8 @@ describe("join register CLI", () => {
 
   cliTest("emits static refusal JSON with no path, key, signature or stack trace", async () => {
     const dir = makeTempDir();
-    const outDir = path.join(dir, "out");
-    const keyPath = path.join(dir, "key.pem");
     try {
-      const init = await runCli([
-        "init",
-        "--domain",
-        HOME_DOMAIN,
-        "--out",
-        outDir,
-        "--profile",
-        PROFILE_FIXTURE_PATH,
-        "--generate-key",
-        keyPath,
-      ]);
-      expect(init.status).toBe(0);
+      const { outDir, keyPath } = await initJoinFixture(dir);
       const keyText = readFileSync(keyPath, "utf8");
 
       const gateway = startScriptedGateway((request) => {
@@ -1058,7 +1032,7 @@ describe("join register CLI", () => {
         const result = await runCli([
           "register",
           "--domain",
-          HOME_DOMAIN,
+          JOIN_DOMAIN,
           "--dir",
           outDir,
           "--key",
@@ -1090,7 +1064,7 @@ describe("join register CLI", () => {
         const badChallenge = await runCli([
           "register",
           "--domain",
-          HOME_DOMAIN,
+          JOIN_DOMAIN,
           "--dir",
           outDir,
           "--key",
@@ -1114,7 +1088,7 @@ describe("join register CLI", () => {
       const missing = await runCli([
         "register",
         "--domain",
-        HOME_DOMAIN,
+        JOIN_DOMAIN,
         "--dir",
         path.join(dir, "missing-dir"),
         "--key",
@@ -1127,7 +1101,7 @@ describe("join register CLI", () => {
       expect(missing.stderr).not.toContain(dir);
       expect(missing.stderr).not.toContain("stack");
 
-      const missingArgs = await runCli(["register", "--domain", HOME_DOMAIN]);
+      const missingArgs = await runCli(["register", "--domain", JOIN_DOMAIN]);
       expect(missingArgs.status).toBe(64);
       expect(parseCliError(missingArgs.stderr).code).toBe("invalid_request");
     } finally {
@@ -1137,21 +1111,8 @@ describe("join register CLI", () => {
 
   cliTest("rejects record-out collisions with input files before network I/O", async () => {
     const dir = makeTempDir();
-    const outDir = path.join(dir, "out");
-    const keyPath = path.join(dir, "key.pem");
     try {
-      const init = await runCli([
-        "init",
-        "--domain",
-        HOME_DOMAIN,
-        "--out",
-        outDir,
-        "--profile",
-        PROFILE_FIXTURE_PATH,
-        "--generate-key",
-        keyPath,
-      ]);
-      expect(init.status).toBe(0);
+      const { outDir, keyPath } = await initJoinFixture(dir);
       const keyBefore = readFileSync(keyPath, "utf8");
       const identityBefore = readFileSync(path.join(outDir, JOIN_IDENTITY_FILE_NAME));
       const identityLink = path.join(dir, "identity-link.json");
@@ -1161,7 +1122,7 @@ describe("join register CLI", () => {
         const result = await runCli([
           "register",
           "--domain",
-          HOME_DOMAIN,
+          JOIN_DOMAIN,
           "--dir",
           outDir,
           "--key",
@@ -1188,29 +1149,16 @@ describe("join register CLI", () => {
 
   cliTest("a public key or a mismatched key is refused statically before network I/O", async () => {
     const dir = makeTempDir();
-    const outDir = path.join(dir, "out");
-    const keyPath = path.join(dir, "key.pem");
     const otherKeyPath = path.join(dir, "other.pem");
     try {
-      const init = await runCli([
-        "init",
-        "--domain",
-        HOME_DOMAIN,
-        "--out",
-        outDir,
-        "--profile",
-        PROFILE_FIXTURE_PATH,
-        "--generate-key",
-        keyPath,
-      ]);
-      expect(init.status).toBe(0);
+      const { outDir, init } = await initJoinFixture(dir);
       const publicOnlyPath = path.join(dir, "public.txt");
       const summary = JSON.parse(init.stdout) as { public_key_canonical: string };
       writeFileSync(publicOnlyPath, summary.public_key_canonical);
       const otherInit = await runCli([
         "init",
         "--domain",
-        HOME_DOMAIN,
+        JOIN_DOMAIN,
         "--out",
         path.join(dir, "other-out"),
         "--profile",
@@ -1223,7 +1171,7 @@ describe("join register CLI", () => {
       const publicOnly = await runCli([
         "register",
         "--domain",
-        HOME_DOMAIN,
+        JOIN_DOMAIN,
         "--dir",
         outDir,
         "--key",
@@ -1237,7 +1185,7 @@ describe("join register CLI", () => {
       const mismatch = await runCli([
         "register",
         "--domain",
-        HOME_DOMAIN,
+        JOIN_DOMAIN,
         "--dir",
         outDir,
         "--key",
@@ -1254,8 +1202,8 @@ describe("join register CLI", () => {
   });
 
   test("the register library and CLI never use operator-token or logging leakage", () => {
-    const librarySource = readFileSync(path.join(REPO_ROOT, "src", "joinRegister.ts"), "utf8");
-    const cliSource = readFileSync(path.join(REPO_ROOT, "scripts", "join.ts"), "utf8");
+    const librarySource = readFileSync(path.join(REPO, "src", "joinRegister.ts"), "utf8");
+    const cliSource = readFileSync(path.join(REPO, "scripts", "join.ts"), "utf8");
     const forbiddenLibrary = [
       /OPERATOR_TOKEN/,
       /GATEWAY_ADMISSION/,
