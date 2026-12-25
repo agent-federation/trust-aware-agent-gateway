@@ -1,0 +1,262 @@
+/**
+ * Member directory — `GET /federation/participants` (Issue #118).
+ *
+ * Design: `docs/MEMBER-DISCOVERY.md` ("API contract (S1)"). This module is the
+ * pure part: it turns the local acceptance store into one canonical page and an
+ * ETag. It reads only; nothing here writes, issues authority or ranks anyone.
+ *
+ * A row is an ACCEPTANCE, not a person. The gateway recognises identity
+ * versions, so a participant that re-registered under another identity version
+ * holds two active acceptances and appears twice. Choosing a "current" version
+ * would be a lineage judgement the gateway is not entitled to make (design
+ * boundary 9), so it is not made here either.
+ */
+
+import { createHash } from "node:crypto";
+import {
+  type AcceptanceView,
+  type AdmissionLifecycleState,
+  type AdmissionStore,
+  acceptanceViews,
+  isTerminalLifecycleState,
+} from "./admission.js";
+import { canonicalizeToBytes } from "./canonical.js";
+
+export const PARTICIPANT_DIRECTORY_SCHEMA_VERSION = "agent-federation/participant-directory/v0";
+export const PARTICIPANT_DIRECTORY_DEFAULT_LIMIT = 20;
+export const PARTICIPANT_DIRECTORY_MAX_LIMIT = 200;
+export const PARTICIPANT_DIRECTORY_CACHE_CONTROL = "public, max-age=60, must-revalidate";
+
+/**
+ * Shipped with every response, not only in the documentation: the payload has
+ * to carry its own limitations (see the repository convention on honest public
+ * texts).
+ */
+export const PARTICIPANT_DIRECTORY_LIMITATIONS: readonly string[] = [
+  "One gateway's local view: these are local acceptance records, not a federation-wide registry.",
+  "A listed participant was accepted under context_scope probation; another gateway may disagree, and its disagreement is not an error.",
+  "A row is an acceptance, not a person: a participant with two active identity versions appears twice and no version is marked current.",
+  "Visibility is derived from identity_basis, not consented; self_asserted records are not listed.",
+  "Ordering is recency only. There is no ranking, score or trust verdict here.",
+];
+
+export interface ParticipantDirectoryRow {
+  readonly participantId: string;
+  readonly homeDomain: string;
+  readonly subjectVersionId: string;
+  readonly acceptanceId: string;
+  readonly acceptedAt: number;
+  readonly lifecycleState: AdmissionLifecycleState;
+  readonly identityBasis: "resolved";
+  readonly profileUrl: string;
+  readonly identityPublicationUrl: string;
+  readonly identityPublicationDigest?: string;
+  readonly identityResolvedAt?: number;
+}
+
+export interface ParticipantDirectorySnapshot {
+  readonly acceptances: number;
+  readonly participants: number;
+  readonly latestDecidedAt: number | null;
+}
+
+export interface ParticipantDirectoryPage {
+  readonly schemaVersion: string;
+  readonly snapshot: ParticipantDirectorySnapshot;
+  readonly acceptingDomain: string;
+  readonly totalAcceptances: number;
+  readonly totalParticipants: number;
+  readonly participants: readonly ParticipantDirectoryRow[];
+  readonly nextCursor: string | null;
+  readonly limitations: readonly string[];
+}
+
+export interface ParticipantDirectoryCursor {
+  readonly decidedAt: number;
+  readonly acceptanceId: string;
+}
+
+export interface ParticipantDirectoryQuery {
+  readonly limit: number;
+  readonly cursor: ParticipantDirectoryCursor | null;
+}
+
+export interface SerializedParticipantDirectory {
+  /** RFC 8785 canonical bytes, exactly what is served. */
+  readonly body: Uint8Array;
+  /** Strong entity tag: the SHA-256 of those exact bytes, quoted. */
+  readonly etag: string;
+}
+
+export type ParticipantDirectoryErrorCode = "directory_unavailable" | "invalid_request";
+
+export class ParticipantDirectoryError extends Error {
+  readonly code: ParticipantDirectoryErrorCode;
+
+  constructor(code: ParticipantDirectoryErrorCode, message: string) {
+    super(message);
+    this.name = "ParticipantDirectoryError";
+    this.code = code;
+  }
+}
+
+function invalid(message: string): ParticipantDirectoryError {
+  return new ParticipantDirectoryError("invalid_request", message);
+}
+
+export function parseParticipantDirectoryQuery(params: URLSearchParams): ParticipantDirectoryQuery {
+  const rawLimit = params.get("limit");
+  let limit = PARTICIPANT_DIRECTORY_DEFAULT_LIMIT;
+  if (rawLimit !== null) {
+    if (!/^[0-9]+$/.test(rawLimit)) {
+      throw invalid(`"limit" must be an integer between 1 and ${String(PARTICIPANT_DIRECTORY_MAX_LIMIT)}.`);
+    }
+    limit = Number(rawLimit);
+    if (limit < 1 || limit > PARTICIPANT_DIRECTORY_MAX_LIMIT) {
+      throw invalid(`"limit" must be an integer between 1 and ${String(PARTICIPANT_DIRECTORY_MAX_LIMIT)}.`);
+    }
+  }
+  const rawCursor = params.get("cursor");
+  const cursor = rawCursor === null || rawCursor === "" ? null : decodeCursor(rawCursor);
+  return { limit, cursor };
+}
+
+/** Base64url of `decidedAt` and `acceptanceId`; both keys are needed for a total order. */
+export function encodeCursor(cursor: ParticipantDirectoryCursor): string {
+  return Buffer.from(`${String(cursor.decidedAt)}\n${cursor.acceptanceId}`, "utf8").toString("base64url");
+}
+
+export function decodeCursor(value: string): ParticipantDirectoryCursor {
+  let decoded: string;
+  try {
+    decoded = Buffer.from(value, "base64url").toString("utf8");
+  } catch {
+    throw invalid('"cursor" is not a cursor this endpoint issued.');
+  }
+  const separator = decoded.indexOf("\n");
+  if (separator <= 0) throw invalid('"cursor" is not a cursor this endpoint issued.');
+  const decidedAtRaw = decoded.slice(0, separator);
+  const acceptanceId = decoded.slice(separator + 1);
+  if (!/^[0-9]+$/.test(decidedAtRaw) || acceptanceId.length === 0) {
+    throw invalid('"cursor" is not a cursor this endpoint issued.');
+  }
+  return { decidedAt: Number(decidedAtRaw), acceptanceId };
+}
+
+function readViews(store: AdmissionStore): readonly AcceptanceView[] {
+  try {
+    return acceptanceViews(store);
+  } catch {
+    // An unreadable store must never read as "nobody is here": a directory that
+    // cannot be read and a directory that is empty are different answers, and
+    // this project does not turn missing evidence into a positive one.
+    throw new ParticipantDirectoryError("directory_unavailable", "The participant directory is unavailable.");
+  }
+}
+
+function toRow(view: AcceptanceView): ParticipantDirectoryRow | null {
+  const publicationUrl = view.identity_publication_url;
+  if (publicationUrl === undefined) return null;
+  let host: string;
+  try {
+    const parsed = new URL(publicationUrl);
+    if (parsed.protocol !== "https:") return null;
+    host = parsed.host;
+  } catch {
+    return null;
+  }
+  if (host.length === 0) return null;
+  const base = {
+    participantId: `participant:${host}`,
+    homeDomain: host,
+    subjectVersionId: view.subject_version_id,
+    acceptanceId: view.acceptance_id,
+    acceptedAt: view.decided_at,
+    lifecycleState: view.lifecycle_state,
+    identityBasis: "resolved" as const,
+    profileUrl: `https://${host}/.well-known/agent-federation/profile.json`,
+    identityPublicationUrl: publicationUrl,
+  };
+  return {
+    ...base,
+    ...(view.identity_publication_digest === undefined
+      ? {}
+      : { identityPublicationDigest: view.identity_publication_digest }),
+    ...(view.identity_resolved_at === undefined ? {} : { identityResolvedAt: view.identity_resolved_at }),
+  };
+}
+
+/** `decided_at DESC, acceptance_id DESC` — a total order, so pages cannot overlap or skip. */
+function compareRowsDescending(left: ParticipantDirectoryRow, right: ParticipantDirectoryRow): number {
+  if (left.acceptedAt !== right.acceptedAt) return right.acceptedAt - left.acceptedAt;
+  if (left.acceptanceId === right.acceptanceId) return 0;
+  return left.acceptanceId < right.acceptanceId ? 1 : -1;
+}
+
+function isAfterCursor(row: ParticipantDirectoryRow, cursor: ParticipantDirectoryCursor): boolean {
+  if (row.acceptedAt !== cursor.decidedAt) return row.acceptedAt < cursor.decidedAt;
+  return row.acceptanceId < cursor.acceptanceId;
+}
+
+export function buildParticipantDirectoryPage(
+  store: AdmissionStore,
+  query: ParticipantDirectoryQuery,
+  acceptingDomain: string,
+): ParticipantDirectoryPage {
+  const views = readViews(store);
+  const rows = views
+    .filter((view) => view.identity_basis === "resolved" && !isTerminalLifecycleState(view.lifecycle_state))
+    .map(toRow)
+    .filter((row): row is ParticipantDirectoryRow => row !== null)
+    .sort(compareRowsDescending);
+
+  const newest = rows.at(0);
+  const totalAcceptances = rows.length;
+  const totalParticipants = new Set(rows.map((row) => row.participantId)).size;
+  const cursor = query.cursor;
+  const visible = cursor === null ? rows : rows.filter((row) => isAfterCursor(row, cursor));
+  const selected = visible.slice(0, query.limit);
+  const last = selected.length === 0 ? null : selected[selected.length - 1];
+  const hasMore = visible.length > selected.length && last !== undefined && last !== null;
+
+  return {
+    schemaVersion: PARTICIPANT_DIRECTORY_SCHEMA_VERSION,
+    snapshot: {
+      acceptances: totalAcceptances,
+      participants: totalParticipants,
+      latestDecidedAt: newest === undefined ? null : newest.acceptedAt,
+    },
+    acceptingDomain,
+    totalAcceptances,
+    totalParticipants,
+    participants: selected,
+    nextCursor:
+      hasMore && last !== null && last !== undefined
+        ? encodeCursor({ decidedAt: last.acceptedAt, acceptanceId: last.acceptanceId })
+        : null,
+    limitations: [...PARTICIPANT_DIRECTORY_LIMITATIONS],
+  };
+}
+
+export function serializeParticipantDirectoryPage(
+  page: ParticipantDirectoryPage,
+): SerializedParticipantDirectory {
+  const body = canonicalizeToBytes(page);
+  const etag = `"${createHash("sha256").update(body).digest("hex")}"`;
+  return { body, etag };
+}
+
+/**
+ * `If-None-Match` uses **weak** comparison (RFC 9110 §13.1.2), even though this
+ * server only emits strong tags: a client or proxy may send `W/"…"`, and a
+ * strong-only comparison would then miss a valid cache hit.
+ */
+export function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
+  if (ifNoneMatch === null) return false;
+  const opaque = (value: string): string => value.trim().replace(/^W\//, "");
+  const target = opaque(etag);
+  return ifNoneMatch
+    .split(",")
+    .map((candidate) => opaque(candidate))
+    .some((candidate) => candidate === "*" || candidate === target);
+}

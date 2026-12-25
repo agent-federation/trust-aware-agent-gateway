@@ -207,6 +207,7 @@ says `error` instead of a startup that says why.
 | `GET /llms.txt` | machine-readable discovery index: live surfaces, admission endpoints, join path, calling rules and the demo caveat (Issue #96) |
 | `GET /.well-known/agent-federation.json` | agent-federation manifest v0.1.0 core fields plus the participant profile URL, admission endpoints, join path and demo caveat (Issue #96; additive extension of the control-plane schema, see below) |
 | `GET /.well-known/agent-federation/profile.json` | the gateway's own Participant Profile v0 declaration (`role: gateway`; claims, not grants) |
+| `GET /federation/participants` | read-only member directory over the local acceptance store (Issue #118). A row is an **acceptance**, not a person: a participant with two active identity versions appears twice and no version is marked current. Lists `identity_basis: resolved` + non-terminal records only; keyset pagination over `(decided_at, acceptance_id)`, canonical JCS body with a strong `ETag` and weak `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`. An unreadable store is `503 directory_unavailable`, never an empty list. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
 | `GET /healthz` | liveness |
 
 Cross-origin API calls are refused (same-origin only), the page ships with a
@@ -497,6 +498,11 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
 - `discover_agents` bounded read-only `local_acceptances` state whose discovery
   projection carries `identity_basis` (`resolved` with publication URL, digest
   and resolution time, or `self_asserted`); neither is authority or ranking;
+- `GET /federation/participants` — a read-only member directory over the same store (Issue #118):
+  one row per acceptance (domain-resolved, non-terminal), canonical bytes with an `ETag` and weak
+  `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`, and the standing
+  limitations in the payload. An unreadable store is `503`, never an empty directory. Design:
+  [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md);
 - a local operator CLI: `bun scripts/admission.ts list` / `revoke --id ... --reason ...`.
 - a read-only participant directory over this store, designed in
   [docs/MEMBER-DISCOVERY.md](docs/MEMBER-DISCOVERY.md) (#99): the JSON page, the
@@ -799,6 +805,7 @@ trust token.
 | `src/liveDiscovery.ts` | #54: opt-in live Wellknown candidates (not evidence) |
 | `src/admission.ts` | #87/#90: participant admission registry — nonce/idempotency, v1/v2 verification, identity cache, UIA §9 records, append-only store |
 | `src/identityPublication.ts` | #90: strict identity-publication v0 parsing, binding rule and profile-reference extraction |
+| `src/participantDirectory.ts` | #118: read-only member directory — acceptance rows, keyset cursor, canonical body and ETag over the local acceptance store |
 | `src/federationFetch.ts` | #87/#90: SSRF-safe, pinned, bounded profile and identity-publication retrieval |
 | `src/participantProfile.ts` | #87/#78: strict Participant Profile v0 parsing, schema validation and canonical JCS URN |
 | `src/joinInit.ts` | #103: offline `join init` — UIA `identity.json` and RFC 8785 JCS `profile.json` from domain, explicit profile and ed25519 key |

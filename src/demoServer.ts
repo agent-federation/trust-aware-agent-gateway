@@ -55,6 +55,15 @@ import {
 } from "./liveDiscovery.js";
 import { createGatewayServer as createMcpGatewayServer } from "./mcpServer.js";
 import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
+import {
+  buildParticipantDirectoryPage,
+  etagMatches,
+  PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+  ParticipantDirectoryError,
+  parseParticipantDirectoryQuery,
+  type SerializedParticipantDirectory,
+  serializeParticipantDirectoryPage,
+} from "./participantDirectory.js";
 import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs } from "./registry.js";
 import { deploymentEnvironment, type SnapshotAuthorityKey } from "./trustRoots.js";
 import {
@@ -1417,6 +1426,56 @@ export function createHandler(
         return toResponse(json(200, outcome.record));
       }
 
+      // Issue #118: read-only member directory over the local acceptance store.
+      // A row is an acceptance, not a person; no "current" version is chosen,
+      // nothing is ranked, and an unreadable store is a 503 rather than an empty
+      // list. Design: docs/MEMBER-DISCOVERY.md.
+      if (route === "/federation/participants") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        let serialized: SerializedParticipantDirectory;
+        try {
+          const query = parseParticipantDirectoryQuery(url.searchParams);
+          const page = buildParticipantDirectoryPage(admissionStore, query, GATEWAY_DOMAIN);
+          serialized = serializeParticipantDirectoryPage(page);
+        } catch (error) {
+          if (error instanceof ParticipantDirectoryError) {
+            if (error.code === "directory_unavailable") {
+              return toResponse(
+                failure(
+                  503,
+                  "directory_unavailable",
+                  "The participant directory is unavailable.",
+                  {},
+                  {
+                    "cache-control": "no-store",
+                  },
+                ),
+              );
+            }
+            return toResponse(
+              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
+            );
+          }
+          throw error;
+        }
+        if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: { etag: serialized.etag, "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL },
+          });
+        }
+        return new Response(serialized.body, {
+          status: 200,
+          headers: {
+            ...JSON_HEADERS,
+            "content-type": "application/json; charset=utf-8",
+            etag: serialized.etag,
+            "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+          },
+        });
+      }
       // Streamable-HTTP MCP surface (same tools as the stdio server).
       //
       // Stateless by design: no session id, so nothing accumulates per client —
