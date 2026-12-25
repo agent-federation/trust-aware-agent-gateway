@@ -120,6 +120,7 @@ private key never leaves the caller's process.
 
 1. **S1 — offline generator.** Add `join init`, UIA-backed identity/profile
    construction, profile hash and a golden-file test. No gateway call.
+   Implemented in #103 (see below).
 2. **S2 — register command.** Add challenge/register orchestration, nonce and
    idempotency handling, local signing and refusal mapping. Fake the two HTTP
    endpoints in tests.
@@ -141,13 +142,65 @@ Each slice keeps the CLI thin; the library functions are the unit of test.
 - [ ] No new repository, no operator token, no gateway signing key and no
       authority claim.
 
+## S1 implementation (Issue #103)
+
+The offline generator is implemented by the thin CLI `scripts/join.ts` and the
+library module `src/joinInit.ts`. The design's `bunx @agent-federation/gateway`
+packaging is not added in this private repository; run the checked-in CLI:
+
+```bash
+bun scripts/join.ts init \
+  --domain agent.example.com \
+  --out .well-known/agent-federation \
+  --profile ./profile.json \
+  --generate-key ./participant-ed25519.pem
+```
+
+- `--profile` is required; no placeholder profile is invented.
+- `--key <file>` reads an existing key instead of generating one. The canonical
+  private-key form is a PKCS#8 PEM file; an SPKI PEM public key, raw
+  base64url/base64/64-hex public key, or the JSON key file written by
+  `scripts/generate-key.ts` is also accepted. Bare raw 32-byte values are
+  interpreted as public keys, because the encoding cannot distinguish a public
+  key from a private seed.
+- `--generate-key <file>` creates a fresh ed25519 key pair and writes its
+  PKCS#8 PEM private key to that explicit path with mode 0600. It refuses to
+  overwrite an existing file. `--key` never writes the key.
+- Any key path (existing `--key` or generated `--generate-key`) that resolves
+  to a real path inside the public `--out` directory is refused, as is any
+  input file that resolves to the `identity.json` or `profile.json` output
+  path. Real paths are resolved before comparison so a symlink cannot bypass
+  either check; collisions are refused before any file is written or
+  overwritten.
+- S1 always emits `idv:<home_domain>@1` as the identity version id. Running
+  `join init` again for the same domain with a different profile or key
+  therefore reuses that id: do not overwrite a published identity version with
+  different content. Caller-selected version ids / rotation are deferred to S2
+  or a follow-up.
+- Both outputs are written as RFC 8785 JCS bytes: `identity.json` (strict
+  `agent-federation/identity-publication/v0`) and `profile.json`. The generated
+  UIA records validate through the pinned UIA validators, the publication
+  passes the gateway's own strict parser/binding rule, and the profile file's
+  SHA-256 equals `profile_ref.hash.value`. The descriptor hash is the pinned
+  UIA §7.1/§7.3 Projection v2 hash. Defaults are documented in the module:
+  `kind = AGENT`, descriptor id `idv:<home_domain>@1`, version label `1.0.0` /
+  scheme `SEMVER_2`, `declared_protocols: []`, `lineage: []`, and one
+  `AUTHENTICATION` ed25519 credential issued by `domain:<home_domain>` with
+  `not_before = now - 60s`. `profile_ref` is the normative UIA Rev 0.4.0 field;
+  no legacy profile URN is emitted.
+- The CLI prints the domain, participant/version ids, descriptor hash, canonical
+  profile SHA-256 and URN, output paths and the public key; it never prints the
+  private key. Refusals use the existing static admission reason codes with
+  fixed messages (no paths, key material or exception text). The command makes
+  no network I/O, requires no operator token, holds no gateway signing key and
+  claims no authority. `join register` remains S2.
+
 ## Open questions
 
-1. Whether `join init` should require an explicit `--profile` file or generate a
-   minimal placeholder; the design prefers explicit, to avoid inventing a
-   participant's declarations.
-2. The participant key input format: PEM SPKI plus raw base64url are already
-   supported by UIA; the CLI should accept both and document one canonical
-   example.
+1. Resolved in S1 (#103): `join init` requires an explicit `--profile` file and
+   never generates a placeholder profile.
+2. Resolved in S1 (#103): the canonical input is a PKCS#8 PEM private key; SPKI
+   PEM and raw base64url/base64/64-hex public keys are accepted, and the
+   canonical emitted `public_key_canonical` is raw 32-byte base64url.
 3. Whether `join register` should write the acceptance record to a local file;
    it prints it in S2 and writes it only if a caller passes `--record-out`.
