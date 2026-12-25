@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* **discovery:** Issue 118 — read-only GET /federation/participants (S1) ([#127](https://github.com/agent-federation/trust-aware-agent-gateway/issues/127)) ([d83e25d](https://github.com/agent-federation/trust-aware-agent-gateway/commit/d83e25dcccdcf7a7a5416bdec346611185e61903))
+
+
+### Bug Fixes
+
+* **demo:** Issue 126 — report the package version from /healthz ([#129](https://github.com/agent-federation/trust-aware-agent-gateway/issues/129)) ([09c6cef](https://github.com/agent-federation/trust-aware-agent-gateway/commit/09c6cef9a958af7e4ecdc8ab487582dc94c98fe3))
+
 ## [0.2.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.1.0...v0.2.0) (2026-12-25)
 
 
