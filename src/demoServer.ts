@@ -15,7 +15,9 @@
 //   pinned to, so freshness is deterministic and the core demo stays
 //   network-free (live Wellknown is never enabled here, whatever the env says).
 //
-// GET /, /api/audit and /.well-known/agent-card.json are read-only views.
+// GET /, /api/audit and the discovery surfaces (/llms.txt, /.well-known/agent-card.json,
+// /.well-known/agent-federation.json, /.well-known/agent-federation/profile.json) are
+// read-only views.
 
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -154,6 +156,9 @@ export function ledgerView(audit: AuditView): LedgerView {
 }
 const PUBLIC_DIR = path.join(REPO_ROOT, "public");
 const AGENT_CARD_PATH = path.join(REPO_ROOT, ".well-known", "agent-card.json");
+const FEDERATION_MANIFEST_PATH = path.join(REPO_ROOT, ".well-known", "agent-federation.json");
+const PARTICIPANT_PROFILE_PATH = path.join(REPO_ROOT, ".well-known", "agent-federation", "profile.json");
+const LLMS_TXT_PATH = path.join(REPO_ROOT, "llms.txt");
 
 /**
  * The three scenarios the submission must demonstrate. The page renders one
@@ -320,6 +325,12 @@ export interface HttpResult {
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
+const TEXT_HEADERS = {
+  "content-type": "text/plain; charset=utf-8",
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
 } as const;
@@ -1500,6 +1511,43 @@ export function createHandler(
           return toResponse(failure(404, "not_found", "Agent card is not part of this build."));
         }
         return new Response(readFileSync(AGENT_CARD_PATH, "utf8"), {
+          headers: { ...JSON_HEADERS, "content-type": "application/json" },
+        });
+      }
+      // Issue #96: gateway discovery surfaces. Read-only checked-in documents
+      // that name the live admission endpoints (GET /federation/challenge,
+      // POST /federation/register), the join path, the participant profile URL
+      // and the demo caveat. They carry no token, credential or signing key.
+      if (route === "/llms.txt") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        if (!existsSync(LLMS_TXT_PATH)) {
+          return toResponse(failure(404, "not_found", "llms.txt is not part of this build."));
+        }
+        return new Response(readFileSync(LLMS_TXT_PATH, "utf8"), {
+          headers: { ...TEXT_HEADERS },
+        });
+      }
+      if (route === "/.well-known/agent-federation.json") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        if (!existsSync(FEDERATION_MANIFEST_PATH)) {
+          return toResponse(failure(404, "not_found", "Federation manifest is not part of this build."));
+        }
+        return new Response(readFileSync(FEDERATION_MANIFEST_PATH, "utf8"), {
+          headers: { ...JSON_HEADERS, "content-type": "application/json" },
+        });
+      }
+      if (route === "/.well-known/agent-federation/profile.json") {
+        if (method !== "GET") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        if (!existsSync(PARTICIPANT_PROFILE_PATH)) {
+          return toResponse(failure(404, "not_found", "Participant profile is not part of this build."));
+        }
+        return new Response(readFileSync(PARTICIPANT_PROFILE_PATH, "utf8"), {
           headers: { ...JSON_HEADERS, "content-type": "application/json" },
         });
       }

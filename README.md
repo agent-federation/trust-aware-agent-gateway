@@ -203,7 +203,10 @@ says `error` instead of a startup that says why.
 | `POST /api/trust-snapshot` | a signed trust-config snapshot (Issue #62). Body capped and strictly parsed (unknown fields and duplicate keys refused); authority signature, hash chain, monotonic epoch and freshness are verified **before** the in-memory state is atomically swapped and the head is appended to the ledger. There is no transport authentication: the signature is the authorization, and a refusal changes nothing. |
 | `GET /api/audit?limit=N` | the last N ledger records (newest first) + the recomputed `chain VERIFIED/BROKEN` verdict |
 | `GET /api/scenarios` | the three button definitions and the local registry IDs |
-| `GET /.well-known/agent-card.json` | the agent card |
+| `GET /.well-known/agent-card.json` | the agent card, including the `registration` block naming the admission endpoints (`GET /federation/challenge`, `POST /federation/register`), the admission contract and the identity/profile publication paths |
+| `GET /llms.txt` | machine-readable discovery index: live surfaces, admission endpoints, join path, calling rules and the demo caveat (Issue #96) |
+| `GET /.well-known/agent-federation.json` | agent-federation manifest v0.1.0 core fields plus the participant profile URL, admission endpoints, join path and demo caveat (Issue #96; additive extension of the control-plane schema, see below) |
+| `GET /.well-known/agent-federation/profile.json` | the gateway's own Participant Profile v0 declaration (`role: gateway`; claims, not grants) |
 | `GET /healthz` | liveness |
 
 Cross-origin API calls are refused (same-origin only), the page ships with a
@@ -333,7 +336,34 @@ changes.
 The gateway publishes an A2A-style agent card at
 [`.well-known/agent-card.json`](.well-known/agent-card.json) describing its two
 tools with honest capability and limitation statements (no streaming, no push,
-no runtime-behavior claims).
+no runtime-behavior claims). Its additive `registration` block names
+`GET /federation/challenge`, `POST /federation/register`, the admission contract
+and the participant `identity.json`/`profile.json` publication paths so a
+card-only reader can reach the challenge call without external documentation.
+
+## Discovery surfaces
+
+Alongside the agent card, the hosted demo serves read-only discovery documents
+(Issue #96):
+
+- [`llms.txt`](llms.txt) at `GET /llms.txt` — live surfaces, admission
+  endpoints, join path, agent calling rules and the demo caveat;
+- [`/.well-known/agent-federation.json`](.well-known/agent-federation.json) at
+  its well-known path — the control-plane manifest v0.1.0 core fields
+  (`federation`, `specVersion`, `node`, `pinnedContracts`, `surfaces`,
+  `epistemicBoundary`) plus the gateway's participant profile URL, the
+  admission endpoints and the demo caveat. Those three Issue #96 fields are an
+  additive extension: the control-plane `well-known-agent-federation.schema.json`
+  has `additionalProperties: false` and must be updated separately (gateway-only
+  PR; the control-plane `llms.txt` "Planned surfaces" update is also a
+  follow-up);
+- [`.well-known/agent-federation/profile.json`](.well-known/agent-federation/profile.json)
+  — the gateway's own Participant Profile v0 (`role: gateway`).
+
+The admission endpoints remain the separate verifier-only path documented in
+[docs/FEDERATION-ADMISSION.md](docs/FEDERATION-ADMISSION.md): nothing in
+discovery issues authority, tokens, credentials or a trust verdict, and the
+hosted gateway is a demo.
 
 ## Run as an MCP server
 
@@ -734,8 +764,11 @@ trust token.
 | `scripts/generate-snapshot.ts` | offline trust-snapshot generator/signer (#62) |
 | `src/demoServer.ts` | hosted demo HTTP server (Issue #20) |
 | `public/` | hosted demo page (plain HTML/CSS/JS, no build step) |
+| `.well-known/agent-card.json`, `.well-known/agent-federation.json`, `.well-known/agent-federation/profile.json` | served discovery documents: A2A agent card, federation manifest, gateway Participant Profile |
+| `llms.txt` | machine-readable discovery index served at `GET /llms.txt` |
 | `Dockerfile`, `docker/` | hosted demo image, build/run scripts with pins from `docs/pins.json` |
 | `tests/demoServer.test.ts` | hosted demo: routes, bounds, fail-closed paths, end-to-end |
+| `tests/discoverySurfaces.test.ts` | Issue #96: `/llms.txt`, federation manifest, participant profile and agent-card cold start |
 
 ## License
 

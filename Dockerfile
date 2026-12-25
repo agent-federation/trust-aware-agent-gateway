@@ -130,6 +130,7 @@ COPY --chown=bun:bun fixtures ./fixtures
 COPY --chown=bun:bun docs ./docs
 COPY --chown=bun:bun public ./public
 COPY --chown=bun:bun .well-known ./.well-known
+COPY --chown=bun:bun llms.txt ./llms.txt
 
 # Read-only canonical checkouts, owned by root: the demo may execute the
 # engine but must never be able to modify the pinned dependencies.

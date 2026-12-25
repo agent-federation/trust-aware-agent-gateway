@@ -21,6 +21,16 @@ interface AgentCard {
   };
   readonly defaultInputModes: readonly string[];
   readonly defaultOutputModes: readonly string[];
+  readonly registration: {
+    readonly challenge: string;
+    readonly challengeMethod: string;
+    readonly register: string;
+    readonly registerMethod: string;
+    readonly contract: string;
+    readonly participantProfile: string;
+    readonly identityPublication: string;
+    readonly description: string;
+  };
   readonly skills: readonly {
     readonly id: string;
     readonly name: string;
@@ -48,6 +58,22 @@ describe("agent-card.json", () => {
 
   test("describes exactly the two implemented skills", () => {
     expect(card.skills.map((skill) => skill.id)).toEqual(["evaluate_delegation", "discover_agents"]);
+  });
+
+  test("names the admission endpoints and contract so a card-only reader can reach the challenge call", () => {
+    expect(card.registration.challengeMethod).toBe("GET");
+    expect(card.registration.registerMethod).toBe("POST");
+    expect(card.registration.challenge).toMatch(/\/federation\/challenge$/);
+    expect(card.registration.register).toMatch(/\/federation\/register$/);
+    // The card's public origin is the one its registration calls live on.
+    expect(new URL(card.registration.challenge).origin).toBe(card.url);
+    expect(new URL(card.registration.register).origin).toBe(card.url);
+    expect(card.registration.contract).toContain("docs/FEDERATION-ADMISSION.md");
+    expect(card.registration.participantProfile).toContain("/.well-known/agent-federation/profile.json");
+    expect(card.registration.identityPublication).toContain("/.well-known/agent-federation/identity.json");
+    expect(card.registration.description).toContain("no operator token");
+    expect(card.registration.description).toContain("probation");
+    expect(card.registration.description).toContain("no authority");
   });
 
   test("descriptions preserve the frozen boundary wording", () => {

@@ -43,6 +43,12 @@ participant admission registry (src/admission.ts) — Issues #87/#90/#92, separa
   strict v0 profile parsing/canonical URN via src/participantProfile.ts and
   identity publication parsing/binding via src/identityPublication.ts
 
+discovery surfaces (Issue #96, served by src/demoServer.ts) — read-only
+  /.well-known/agent-federation.json (control-plane manifest v0.1.0 core plus the
+  participant profile URL, admission endpoints and demo caveat),
+  /.well-known/agent-federation/profile.json (gateway Participant Profile v0) and
+  /llms.txt; the agent card carries the same admission pair in `registration`
+
 explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
   ├─ CB run A: proposed invocation   (temp workspace, --no-write)
   ├─ CB run B: reference example     (same project, temp workspace, --no-write)
@@ -319,7 +325,8 @@ operator list/revoke path is `scripts/admission.ts`. See
 | `tests/orchestrator.test.ts` | end-to-end decisions and response invariants; conformance is additive to them |
 | `tests/mcpServer.test.ts` | MCP protocol surface (`evaluate_delegation`, `discover_agents`) over InMemoryTransport |
 | `tests/demoServer.test.ts` | hosted-demo API contract (routes, sanitisation, ledger-append timing, slot accounting) |
-| `tests/agentCard.test.ts` | agent-card honesty: declared capabilities match what is implemented |
+| `tests/agentCard.test.ts` | agent-card honesty: declared capabilities match what is implemented; admission endpoints named |
+| `tests/discoverySurfaces.test.ts` | Issue #96: `/llms.txt`, federation manifest, participant profile, cold start to `/federation/challenge` |
 | `tests/audit.test.ts` | append-only ledger: record shape, chain hash, verification verdict |
 | `tests/discovery.test.ts` | `discover_agents` evidence labelling and discovery-is-not-selection boundary |
 | `tests/reviews.test.ts` | human review loop: `needs_review` verdict → local acceptance record (Issue #18) |

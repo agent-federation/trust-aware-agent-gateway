@@ -20,6 +20,16 @@
   "defaultOutputModes": [
     "application/json"
   ],
+  "registration": {
+    "challenge": "https://gateway.zae.life/federation/challenge",
+    "challengeMethod": "GET",
+    "register": "https://gateway.zae.life/federation/register",
+    "registerMethod": "POST",
+    "contract": "https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md",
+    "participantProfile": "https://<home_domain>/.well-known/agent-federation/profile.json",
+    "identityPublication": "https://<home_domain>/.well-known/agent-federation/identity.json",
+    "description": "Participant admission (v2 resolved, no operator token). GET a single-use nonce from the challenge endpoint, sign the v2 statement with your ed25519 key, and POST {participant_id, identity_version_id, nonce, idempotencyKey, signature} to register. Resolves identity.json and profile.json from your home_domain and returns a local UIA LocalAcceptanceRecord under the probation scope; it issues no authority or credential."
+  },
   "skills": [
     {
       "id": "evaluate_delegation",
