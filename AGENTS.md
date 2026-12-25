@@ -43,6 +43,12 @@ product even when tests pass:
 - `demoServer` client contract: `publicReason()` returns a stable category —
   never echo internal exception messages (they name temp workspaces, the
   ledger, pinned checkouts) to clients. See issue #38 for the logging half.
+- **Discovery surfaces stay separate.** A declaration (Participant Profile), an
+  announcement (`dsh-superagent-prototype#162`), a local acceptance (§9.1 under
+  `probation`) and any future presence or custodian evidence answer different
+  questions. A directory or index states which one it shows and never merges
+  them into one list, one score or one membership rule. Design:
+  `docs/MEMBER-DISCOVERY.md`.
 
 If a change requires touching any of the above, it needs an explicit issue /
 RFC first (see "Authorization" below) — do not weaken semantics inside an
