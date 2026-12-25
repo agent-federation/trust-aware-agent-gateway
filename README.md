@@ -245,6 +245,11 @@ src/demoServer.ts` as an unprivileged user on `EXPOSE 8080`. The pin pair is
 recorded as image labels, so `docker inspect` answers "which revisions is this
 demo actually running".
 
+Releases (`vX.Y.Z` tags, `CHANGELOG.md`, GitHub Releases) are release notes
+only and never trigger a deploy; production promotion remains manual approval
+by image digest (#112). See
+[Releases and deployment are separate](docs/deployment.md#releases-and-deployment-are-separate-issue-116).
+
 The rejected scenario also prints a human-readable conformance diff — see
 [Why a delegation was rejected](#why-a-delegation-was-rejected-issue-25).
 
@@ -813,7 +818,7 @@ trust token.
 | `docs/ADVERSARIAL-REVIEW.md` | an attempt to break the guarantees from the outside, and what held |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |
 | `docs/pins.json` | machine-readable dependency pins |
-| `docs/deployment.md` | hosted demo: why serverful, rebuild/redeploy, proxy gotchas, ledger lifecycle |
+| `docs/deployment.md` | hosted demo: why serverful, rebuild/redeploy, proxy gotchas, ledger lifecycle, release/deploy separation |
 | `docs/spike-cb-adapter.md` | CB outcome shapes, verified by spike |
 | `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
 | `scripts/demo.ts` | end-to-end demo |

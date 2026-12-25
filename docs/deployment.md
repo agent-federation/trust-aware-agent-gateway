@@ -223,3 +223,37 @@ deliberate property, since the page's point is that history is append-only.
 To start a fresh chain, stop the container and remove the volume
 (`docker volume rm tagw-demo-data`) — the page then reads an empty ledger and
 reports `chain VERIFIED` over zero records.
+
+## Releases and deployment are separate (Issue #116)
+
+`.github/workflows/release-please.yml` adds release notes on top of the
+repository history. On every push to `main` it opens or updates a **release
+PR**; a human reviews and merges that PR, and merging it creates the `vX.Y.Z`
+tag, the GitHub Release, `CHANGELOG.md` and the `version` in `package.json`.
+`package.json` stays `"private": true`: no npm package is published and the
+workflow contains no publish step. Release PRs are never merged automatically.
+For the built-in `GITHUB_TOKEN` to open the release PR, the repository must
+allow GitHub Actions to create pull requests (Settings → Actions → General →
+Workflow permissions); that is repository configuration, not YAML. Because the
+workflow deliberately uses no PAT, GitHub suppresses other workflow runs for
+the release PR and tag it creates, so CI does not run automatically on the
+release PR — review its diff manually before merging.
+
+**A release does not deploy.** Neither the release PR, its merge, the tag nor
+the GitHub Release triggers a deployment, an image build, image signing or a
+registry push. Release notes are for readers; they are not an operational
+trigger.
+
+**Production deployment remains manual approval + image digest (Issue #112).**
+Promotion stays the separate path described under
+[Environment and promotion](#environment-and-promotion): a human approves in
+the protected `production` GitHub Environment and the host pulls and runs the
+immutable image by digest (`...@sha256:<digest>`) through `scripts/deploy.sh`.
+Deployment identity is the image digest plus its source commit, not a release
+version.
+
+**Release tag vs image tag.** No workflow ties the two together today: no image
+is built or tagged on release, and no release tag is created on deploy. An
+operator may label an image with a release tag for orientation, but that label
+is not what production runs — promote the image digest. Any future release-based
+labelling must keep manual approval and digest-based promotion in place.
