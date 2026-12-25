@@ -188,6 +188,93 @@ the pin labels, runs the container read-only and drives all three scenarios
 through HTTP — the deployment path is tested on every pull request, not only
 when someone deploys.
 
+## Automated promotion (GitHub Actions, Issue #112)
+
+`.github/workflows/deploy.yml` is the phase-1 SSH deploy for the production
+`https://gateway.zae.life` environment. It is manual only:
+
+1. `workflow_dispatch` on `main` in `agent-federation/trust-aware-agent-gateway`.
+   The job guard rejects other refs, repositories and forks; no pull request or
+   push can trigger a deploy.
+2. The job waits for approval in the protected GitHub Environment `production`.
+   Required reviewers are repository settings, not YAML: configure them in
+   Settings → Environments (together with a deployment branch policy allowing
+   only `main`). Without that setting the job is not protected.
+3. It builds the dispatched `main` commit with `docker/build.sh`, asserts the
+   `docs/pins.json` CB/UIA pin labels, runs the same read-only image smoke and
+   three-scenario assertions as CI **before** pushing, then pushes
+   `ghcr.io/agent-federation/trust-aware-agent-gateway:sha-<commit>` to GHCR
+   and records the pushed manifest's exact digest.
+4. Over SSH as `DEPLOY_USER` at `DEPLOY_HOST` (strict host-key checking against
+   `DEPLOY_KNOWN_HOSTS`) it copies the reviewed `scripts/deploy.sh` from that
+   commit to `/tmp/tagw-deploy-<run-id>-<attempt>/scripts/deploy.sh`, pulls
+   the exact digest `ghcr.io/...@sha256:<digest>`, and runs
+   `scripts/deploy.sh --image <repo>@sha256:<digest>`. The workflow does not
+   replace the script's candidate/backup/switch/verify logic with ad-hoc Docker
+   commands.
+5. From the runner it checks public `/healthz` (`"status":"ok"`) and
+   `/api/audit` (`"chain":"VERIFIED"`). On failure it prints the rollback block,
+   previous image and backup path from the deploy log to the job summary.
+   `deploy-log/` (deploy output plus public checks) is uploaded as a
+   secret-free artifact with `if: always()`.
+6. One `deploy-production` concurrency group with `cancel-in-progress: false`
+   prevents parallel production deploys.
+
+### Required GitHub configuration
+
+These are settings, not values committed to the repository. Configure them
+before the first dispatch:
+
+- Environment **`production`** with **required reviewers** (at least one human
+  approver) and a deployment branch policy allowing only `main`.
+- Environment secrets:
+  - `DEPLOY_HOST` — gateway host name or IP address;
+  - `DEPLOY_USER` — the dedicated deploy account (not an operator's personal
+    account);
+  - `DEPLOY_SSH_KEY` — that account's private key (raw OpenSSH/PEM text);
+  - `DEPLOY_KNOWN_HOSTS` — the host's pinned `known_hosts` line(s) for
+    `DEPLOY_HOST`.
+- The automatic `GITHUB_TOKEN` (job permissions: `contents: read`,
+  `packages: write`) is used only on the runner for the GHCR push. It is not an
+  environment secret and is never sent to the host.
+
+No secret value belongs in the workflow, commands, logs or artifacts. The
+workflow writes the SSH key and known_hosts to mode-600 temporary files,
+builds an SSH config that references them, never prints their contents, and
+removes both the remote script copy and the runner's temporary SSH material in
+an `always()` cleanup step.
+
+### Dedicated deploy-user assumption
+
+The host must be provisioned before this workflow is useful:
+
+- a dedicated non-root `DEPLOY_USER` with SSH key authentication, restricted to
+  the deploy path (for example a dedicated account or an `authorized_keys`
+  forced command) rather than the operator's personal account;
+- Docker access for that account sufficient to run `scripts/deploy.sh`; Docker
+  access is effectively root-equivalent on the host, so the account must be
+  dedicated and its key kept separate;
+- `bash`, `docker`, `curl`, `python3` and standard coreutils (what
+  `scripts/deploy.sh` uses), writable `/tmp` for the copied script and ledger
+  backups, and the production container/volume/network names the script expects
+  (`tagw-demo`, `tagw-demo-data`, `caddy_default`, with its `DEPLOY_*` overrides);
+- network access to GHCR and permission to pull the gateway image and the
+  `alpine` image `deploy.sh` uses for ledger backups. The workflow sends no
+  registry credential to the host: make the GHCR package readable by the
+  deploy account (public package or pre-existing read credentials on the host).
+
+The host therefore does not need a git checkout; the workflow ships the
+reviewed `scripts/deploy.sh` from the dispatched commit on every run.
+
+### What remains unverified until a real dispatch
+
+CI cannot test GitHub environment approval rules, SSH host state, GHCR pull
+access or the real public endpoints. `tests/deployWorkflow.test.ts` checks the
+workflow's static contract and `tests/deployScript.test.ts` checks the script's
+contract; the first approved dispatch is the remaining end-to-end verification.
+If it fails, the printed rollback details and the uploaded deploy log are the
+record; the workflow does not silently leave a failed switch unreported.
+
 ## Ledger lifecycle
 
 The volume `tagw-demo-data` holds every decision ever made by the deployed

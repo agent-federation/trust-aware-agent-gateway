@@ -1,0 +1,324 @@
+name: Deploy
+
+# Phase-1 SSH deployment for the production hosted demo (Issue #112).
+#
+# Manual promotion only: a dispatch on `main` in this repository builds the
+# reviewed commit's image, records its immutable digest, waits for approval in
+# the protected `production` environment, then pulls that exact digest on the
+# gateway host and runs scripts/deploy.sh --image <repo>@<digest>.
+#
+# Nothing here runs on a pull request, fork or pushed branch, and no credential
+# value is stored in this file. Required GitHub configuration (not expressible
+# in YAML; see docs/deployment.md):
+#   - Environment `production` with required reviewers (the approval gate) and
+#     a deployment branch policy allowing only `main`;
+#   - environment secrets DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY and
+#     DEPLOY_KNOWN_HOSTS (the dedicated deploy user's key, never the operator's);
+#   - the host's deploy user can pull the GHCR package and run Docker.
+#
+# The workflow copies the reviewed scripts/deploy.sh from this commit to a
+# per-run /tmp directory on the host, pulls the exact digest, and invokes the
+# script; it does not replace the script's candidate/backup/switch/verify logic.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# One production deploy at a time: a second dispatch waits here instead of
+# running beside a deploy that may be between backup and switch.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  BUN_VERSION: 1.4.2
+  IMAGE_REPOSITORY: ghcr.io/agent-federation/trust-aware-agent-gateway
+  PUBLIC_URL: https://gateway.zae.life
+
+jobs:
+  deploy:
+    name: Build and deploy production
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Only a manual dispatch of `main` in the canonical repository. A fork or
+    # another ref stops here before the environment, registry token or SSH key
+    # are involved.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'agent-federation/trust-aware-agent-gateway' &&
+      github.event.repository.fork == false
+    environment:
+      name: production
+      url: https://gateway.zae.life
+    steps:
+      - name: Check out the reviewed main commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Build the hosted-demo image
+        run: |
+          set -euo pipefail
+          image_tag="${IMAGE_REPOSITORY}:sha-${GITHUB_SHA}"
+          docker/build.sh "$image_tag"
+          echo "IMAGE_TAG=$image_tag" >> "$GITHUB_ENV"
+
+      # Same pin-label assertion as the `image` job in ci.yml: the image must
+      # demonstrate the CB/UIA pair docs/pins.json names.
+      - name: Assert the image carries the pinned revisions
+        run: |
+          set -euo pipefail
+          read -r cb_sha uia_sha < <(
+            bun -e '
+              const pins = await Bun.file("docs/pins.json").json();
+              console.log(`${pins["contract-builder"].sha} ${pins.uia.sha}`);
+            '
+          )
+          image_cb="$(docker inspect "$IMAGE_TAG" --format '{{index .Config.Labels "io.agent-federation.pin.contract-builder"}}')"
+          image_uia="$(docker inspect "$IMAGE_TAG" --format '{{index .Config.Labels "io.agent-federation.pin.uia"}}')"
+          test "$image_cb" = "$cb_sha" || { echo "::error::image CB pin $image_cb != docs/pins.json $cb_sha"; exit 1; }
+          test "$image_uia" = "$uia_sha" || { echo "::error::image UIA pin $image_uia != docs/pins.json $uia_sha"; exit 1; }
+          echo "image pins: contract-builder $image_cb, uia $image_uia"
+
+      # The same image smoke assertions as ci.yml's `image` job, run BEFORE the
+      # push so an image that cannot serve its scenarios never reaches GHCR.
+      - name: Run the demo container read-only and require health
+        run: |
+          set -euo pipefail
+          docker rm -f tagw-deploy-ci >/dev/null 2>&1 || true
+          docker volume rm tagw-deploy-ci-data >/dev/null 2>&1 || true
+          docker run -d --name tagw-deploy-ci --read-only --tmpfs /tmp \
+            --mount type=volume,source=tagw-deploy-ci-data,target=/app/data \
+            -e GATEWAY_ENVIRONMENT=demo \
+            -p 127.0.0.1:8080:8080 "$IMAGE_TAG"
+          ready=0
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
+              ready=1
+              echo "healthy after $attempt attempt(s)"
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" -eq 1 || { echo "::error::container did not become healthy"; docker logs tagw-deploy-ci; exit 1; }
+
+      - name: The image refuses to start without a named environment
+        run: |
+          set -euo pipefail
+          docker rm -f tagw-deploy-noenv >/dev/null 2>&1 || true
+          docker run -d --name tagw-deploy-noenv --read-only --tmpfs /tmp \
+            --mount type=volume,source=tagw-deploy-noenv-data,target=/app/data \
+            "$IMAGE_TAG" >/dev/null
+          for _ in $(seq 1 10); do
+            if ! docker inspect -f '{{.State.Running}}' tagw-deploy-noenv 2>/dev/null | grep -q true; then break; fi
+            sleep 1
+          done
+          running="$(docker inspect -f '{{.State.Running}}' tagw-deploy-noenv 2>/dev/null || echo false)"
+          logs="$(docker logs tagw-deploy-noenv 2>&1 || true)"
+          docker rm -f tagw-deploy-noenv >/dev/null 2>&1 || true
+          if [ "$running" = "true" ]; then
+            echo "::error::the image started without GATEWAY_ENVIRONMENT; it must fail closed"
+            echo "$logs"
+            exit 1
+          fi
+          echo "$logs" | grep -q "GATEWAY_ENVIRONMENT" || {
+            echo "::error::the container stopped, but did not name GATEWAY_ENVIRONMENT"
+            echo "$logs"
+            exit 1
+          }
+          echo "::notice::the image refuses to start without a named environment"
+
+      - name: Exercise the three scenarios against the container
+        run: |
+          set -euo pipefail
+          base=http://127.0.0.1:8080
+          evaluate() {
+            curl -fsS -X POST "$base/api/evaluate" -H 'content-type: application/json' -d "$1"
+          }
+          valid='{"taskRef":"task:demo.analysis","targetRef":"target:demo.analysis-agent","invocations":[{"id":"INVOKE-001","payload_kind":"dataset-ref","relations":{"target_task":"TASK-ANALYSIS"}}],"policyProfile":"demo.strict"}'
+          invalid='{"taskRef":"task:demo.analysis","targetRef":"target:demo.analysis-agent","invocations":[{"id":"INVOKE-001","payload_kind":"audio-blob","relations":{"target_task":"TASK-ANALYSIS"}}],"policyProfile":"demo.strict"}'
+          insufficient='{"taskRef":"task:demo.analysis","targetRef":"target:demo.analysis-agent-insufficient","invocations":[{"id":"INVOKE-001","payload_kind":"dataset-ref","relations":{"target_task":"TASK-ANALYSIS"}}],"policyProfile":"demo.strict","includeWellknownObservation":true}'
+
+          decisions=""
+          for payload in "$valid" "$invalid" "$insufficient"; do
+            decisions+="$(evaluate "$payload" | bun -e 'const d = (await Bun.stdin.json()).decision; console.log(d.decision)') "
+          done
+          echo "decisions: $decisions"
+          test "$decisions" = "accepted rejected needs_review " || { echo "::error::unexpected decisions: $decisions"; exit 1; }
+
+          audit="$(curl -fsS "$base/api/audit?limit=5")"
+          printf '%s' "$audit" | grep -q '"chain":"VERIFIED"' || { echo "::error::audit chain is not VERIFIED: $audit"; exit 1; }
+          printf '%s' "$audit" | grep -q '"records":3' || { echo "::error::expected 3 audit records: $audit"; exit 1; }
+          curl -fsS "$base/.well-known/agent-card.json" | grep -q 'evaluate_delegation' || { echo "::error::agent card not served"; exit 1; }
+          echo "::notice::hosted demo: accepted / rejected / needs_review, audit chain VERIFIED"
+
+      - name: Push the commit-tagged image to GHCR and record its digest
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$IMAGE_TAG"
+          digest_refs="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_TAG" \
+            | grep -F "${IMAGE_REPOSITORY}@" | grep -E '@sha256:[0-9a-f]{64}$' | sort -u || true)"
+          test -n "$digest_refs" || { echo "::error::no GHCR digest recorded for $IMAGE_TAG"; exit 1; }
+          test "$(printf '%s\n' "$digest_refs" | wc -l)" -eq 1 || {
+            echo "::error::expected exactly one GHCR digest for $IMAGE_TAG, got: $digest_refs"
+            exit 1
+          }
+          echo "digest_ref=$digest_refs" >> "$GITHUB_OUTPUT"
+          echo "Pushed $digest_refs"
+
+      # Write the host credentials to mode-600 files and an ssh config; no
+      # secret value is passed on a command line or printed. Host key checking
+      # is strict against the pinned known_hosts, never disabled.
+      - name: Prepare SSH credentials
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ "${DEPLOY_HOST:-}" =~ ^[A-Za-z0-9.:_-]+$ ]] || { echo "::error::DEPLOY_HOST is missing or malformed"; exit 1; }
+          [[ "${DEPLOY_USER:-}" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::DEPLOY_USER is missing or malformed"; exit 1; }
+          [[ -n "${DEPLOY_SSH_KEY:-}" ]] || { echo "::error::DEPLOY_SSH_KEY is not set"; exit 1; }
+          [[ -n "${DEPLOY_KNOWN_HOSTS:-}" ]] || { echo "::error::DEPLOY_KNOWN_HOSTS is not set"; exit 1; }
+          ssh_dir="$(mktemp -d "${RUNNER_TEMP:?}/tagw-deploy-ssh.XXXXXX")"
+          # Record the directory before writing credentials so the always()
+          # cleanup step removes it even if a later line in this step fails.
+          echo "SSH_DIR=$ssh_dir" >> "$GITHUB_ENV"
+          chmod 700 "$ssh_dir"
+          umask 077
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/id_deploy" "$ssh_dir/known_hosts"
+          grep -q 'PRIVATE KEY' "$ssh_dir/id_deploy" || { echo "::error::DEPLOY_SSH_KEY is not a private key"; exit 1; }
+          cat > "$ssh_dir/config" <<EOF
+          Host gateway-production
+            HostName ${DEPLOY_HOST}
+            User ${DEPLOY_USER}
+            IdentityFile ${ssh_dir}/id_deploy
+            IdentitiesOnly yes
+            BatchMode yes
+            UserKnownHostsFile ${ssh_dir}/known_hosts
+            StrictHostKeyChecking yes
+            ConnectTimeout 20
+            ServerAliveInterval 30
+            ServerAliveCountMax 6
+            LogLevel ERROR
+          EOF
+          chmod 600 "$ssh_dir/config"
+          echo "SSH_CONFIG=$ssh_dir/config" >> "$GITHUB_ENV"
+
+      - name: Pull the exact digest and run scripts/deploy.sh on the host
+        id: deploy
+        env:
+          IMAGE_DIGEST_REF: ${{ steps.push.outputs.digest_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p deploy-log
+          image_ref="${IMAGE_DIGEST_REF:?digest reference from the push step is missing}"
+          [[ "$image_ref" =~ ^ghcr\.io/agent-federation/trust-aware-agent-gateway@sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::refusing to deploy a non-digest image reference"
+            exit 1
+          }
+          [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]] || {
+            echo "::error::unexpected workflow run identity"
+            exit 1
+          }
+          remote_dir="/tmp/tagw-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "REMOTE_DEPLOY_DIR=$remote_dir" >> "$GITHUB_ENV"
+          # Ship the reviewed script from this commit; the host needs no checkout.
+          ssh -F "$SSH_CONFIG" gateway-production \
+            "set -eu; umask 077; mkdir -p '$remote_dir/scripts'; cat > '$remote_dir/scripts/deploy.sh'; chmod 700 '$remote_dir/scripts/deploy.sh'" \
+            < scripts/deploy.sh
+          # The host pulls the exact digest; deploy.sh runs its own
+          # candidate/backup/switch/verify procedure and prints rollback details
+          # before the switch. Capture the secret-free output for the artifact.
+          ssh -F "$SSH_CONFIG" gateway-production \
+            "set -eu; docker pull '$image_ref'; exec '$remote_dir/scripts/deploy.sh' --image '$image_ref'" \
+            2>&1 | tee deploy-log/deploy.log
+
+      - name: Verify public /healthz and /api/audit
+        run: |
+          set -euo pipefail
+          mkdir -p deploy-log
+          log=deploy-log/public-checks.log
+          : > "$log"
+          fail() { echo "::error::$*" | tee -a "$log"; exit 1; }
+          echo "== GET ${PUBLIC_URL}/healthz ==" | tee -a "$log"
+          health="$(curl -fsS --max-time 20 --retry 5 --retry-delay 3 --retry-all-errors "${PUBLIC_URL}/healthz" 2>&1)" || fail "public /healthz request failed: $health"
+          printf '%s\n' "$health" | tee -a "$log"
+          printf '%s' "$health" | grep -q '"status":"ok"' || fail "public /healthz is not ok: $health"
+          echo "== GET ${PUBLIC_URL}/api/audit ==" | tee -a "$log"
+          audit="$(curl -fsS --max-time 20 --retry 3 --retry-delay 2 --retry-all-errors "${PUBLIC_URL}/api/audit" 2>&1)" || fail "public /api/audit request failed: $audit"
+          printf '%s\n' "$audit" | tee -a "$log"
+          printf '%s' "$audit" | grep -q '"chain":"VERIFIED"' || fail "public /api/audit chain is not VERIFIED: $audit"
+          echo "PUBLIC VERIFICATION OK" | tee -a "$log"
+
+      - name: Print rollback details on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          summary="${GITHUB_STEP_SUMMARY:?}"
+          {
+            echo "## Deploy failed"
+            echo
+            if [[ -s deploy-log/deploy.log ]]; then
+              rollback="$({ sed -n '/^  ROLLBACK if this goes wrong:/,/^$/p' deploy-log/deploy.log || true; grep -E '^  (previous image|backup):' deploy-log/deploy.log || true; })"
+              if [[ -n "$rollback" ]]; then
+                echo "Rollback details printed by \`scripts/deploy.sh\` before the switch:"
+                echo
+                echo '```text'
+                printf '%s\n' "$rollback"
+                echo '```'
+                echo
+                echo "Full secret-free log: artifact \`deploy-log-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\`."
+              else
+                echo "The deploy log contains no rollback block; inspect the \`deploy-log\` artifact before retrying."
+              fi
+            else
+              echo "No deploy log was captured; production was not changed by this workflow."
+            fi
+          } | tee -a "$summary"
+
+      - name: Upload the secret-free deploy log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deploy-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: deploy-log/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Clean up smoke containers, remote script copy and SSH material
+        if: always()
+        run: |
+          set -uo pipefail
+          docker rm -f tagw-deploy-ci tagw-deploy-noenv >/dev/null 2>&1 || true
+          docker volume rm tagw-deploy-ci-data tagw-deploy-noenv-data >/dev/null 2>&1 || true
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          if [[ -n "${SSH_CONFIG:-}" && -f "${SSH_CONFIG}" && -n "${REMOTE_DEPLOY_DIR:-}" ]]; then
+            case "$REMOTE_DEPLOY_DIR" in
+              /tmp/tagw-deploy-[0-9]*-[0-9]*) ssh -F "$SSH_CONFIG" gateway-production "rm -rf -- '$REMOTE_DEPLOY_DIR'" >/dev/null 2>&1 || true ;;
+            esac
+          fi
+          if [[ -n "${SSH_DIR:-}" ]]; then
+            case "$SSH_DIR" in
+              "${RUNNER_TEMP:?}"/tagw-deploy-ssh.*) rm -rf -- "$SSH_DIR" ;;
+            esac
+          fi
