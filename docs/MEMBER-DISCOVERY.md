@@ -13,10 +13,11 @@ The gateway serves a **local participant directory**: a read-only, paginated vie
 acceptance records this gateway already holds, plus a pointer to each participant's own
 publication.
 
-- `GET /federation/participants` — the machine surface (JSON, versioned, ETagged).
+- `GET /federation/participants` — the membership surface (JSON, versioned, ETagged).
 - `GET /members` — a human page over the same data.
-- Capability and role display is a later slice, resolved from the participant's own `profile.json`
-  on request and never copied into the store.
+- Declarations (role, interfaces, capabilities) are a **separate representation** over the same
+  admitted set, resolved on demand and never copied into the store. They are not fields on the
+  membership list: merging them there would make one list answer two questions.
 
 It is **one gateway's view**, not a federation registry, not a ranking, not a trust signal.
 
@@ -32,19 +33,19 @@ Every step before visibility exists; the last one does not.
 | announce | `/.well-known/agent-federation.json`, `/llms.txt`, agent card naming admission | implemented (#96), deployment pending |
 | **be visible** | a directory a human can read and an agent can page | **this design** |
 
-`discover_agents` already returns `local_acceptances` (latest N) inside a tool result. That is a
-bounded snapshot inside an evaluation-adjacent tool, not a directory: it cannot be paged, it is
-capped at 50, and it is not a page a human opens.
+`discover_agents` already returns `local_acceptances` (latest N, capped at 50) inside a tool
+result. That is a bounded snapshot inside an evaluation-adjacent tool, not a directory: it cannot be
+paged, and it is not a page a human opens.
 
 ## Where this sits among the federation surfaces
 
-Five different questions are answered by five different artifacts. This directory answers exactly
-one of them, and the table is the reason the design does not grow a sixth.
+Five different questions are answered by five different artifacts. This design answers one of them
+with a directory, and one more (declared capabilities) with a separate representation.
 
 | Question | Artifact | Signed or held by | In this design |
 |---|---|---|---|
 | Who is this identity version, and is it a continuation of another? | UIA-CORE-001 `ParticipantRecord` / `IdentityVersionDescriptor`, descriptor hash §7.1/§7.3 | the participant, in `identity.json` | pointers only: `subjectVersionId`, publication URL and digest |
-| What does it declare it can do? | Participant Profile v0 ([.github#47](https://github.com/agent-federation/.github/issues/47)), attached by `profile_ref` | the participant, in `profile.json` | S3, resolved on demand and labelled `declared` |
+| What does it declare it can do? | Participant Profile v0 ([.github#47](https://github.com/agent-federation/.github/issues/47)), attached by `profile_ref` | the participant, in `profile.json` | S3, a **separate** declarations representation labelled `declared` |
 | Is this instance alive, and what does it publish? | federation announcement v1 ([#162](https://github.com/agent-federation/dsh-superagent-prototype/issues/162)), freshness metadata, transport-neutral ([#172](https://github.com/agent-federation/dsh-superagent-prototype/issues/172)) | the instance key; a transport moves the bytes | **not shown** — an announcement is liveness of a self-assertion, not acceptance |
 | Does **this** gateway accept it? | UIA §9.1 `LocalAcceptanceRecord` under `probation` (#87/#90/#92) | this gateway | **the only membership predicate in the directory** |
 | Is it dormant, where is its checkpoint, who may revive it? | presence and habitat kinds ([#223](https://github.com/agent-federation/dsh-superagent-prototype/issues/223), design only, blocked) | participant and custodian, separately signed | **not shown and not planned here** |
@@ -59,8 +60,9 @@ Three rules follow, and they are the point of the table:
    Another gateway may disagree, and the dormant-presence design requires that presence or custodian
    evidence never turns into ranking or authority. No field here is a score, and no ordering here is
    a judgement.
-3. **Declared is not guaranteed.** The profile is a claim with a source and a timestamp; S3 exposes
-   it as a claim, with the digest it was resolved from.
+3. **Declared is not guaranteed, and does not join the membership list.** The profile is a claim
+   with a source and a timestamp; S3 exposes it as such, in its own representation, so that a
+   capability filter never becomes a second membership rule over `GET /federation/participants`.
 
 UIA's own status is part of the boundary: `uia/STATUS.md` records the CORE-001 baseline as
 `NOT_READY`, with CORE-002/CORE-003 absent. The directory therefore depends only on the modules
@@ -69,20 +71,33 @@ acceptance — and waits for no future module.
 
 ## Data boundary: what the store actually holds
 
+`FileAdmissionStore` writes four append-only files under `data/admission/`: `acceptances.jsonl`
+(§9.1 records), `lifecycle-events.jsonl` (§9.3 events), `transactions.jsonl` (commit-intent copies
+of the same records, events and projections, for crash recovery) and `identity-projections.jsonl`
+(the discovery projection). The profile is **fetched and canonical-hashed during registration and
+then discarded**: no profile content, role, capability or interface is stored, and `AdmissionRegistry`
+keeps no profile cache.
+
 | Stored | Derived | **Not stored** |
 |---|---|---|
-| acceptance record: `acceptance_id`, `subject_version_id`, `accepting_domain`, `context_scope`, `decision`, `policy_rule_ref`, `decided_by_principal`, `decided_at` | `home_domain` from the host of `identity_publication_url` | the profile content: declared role, interfaces, capabilities |
+| §9.1 record, all nine fields: `acceptance_id`, `subject_version_id`, `accepting_domain`, `context_scope`, `grounding_assessments`, `decision`, `policy_rule_ref`, `decided_by_principal`, `decided_at` | `home_domain` from the host of `identity_publication_url` | the profile content: declared role, interfaces, capabilities |
 | lifecycle events: `ACTIVE`, `SUSPENDED`, `REINSTATED`, `REVOKED`, `EXPIRED` | `profile_url` = `https://<home_domain>/.well-known/agent-federation/profile.json` | participant display name or kind |
 | projection: `identity_basis`, `identity_publication_url`, `identity_publication_digest`, `identity_resolved_at` | | credentials, keys, operator notes |
 
-Two consequences decide the slices:
+`grounding_assessments` is empty on both admission paths today (admission produces no assessment
+artifacts), so the directory has nothing to show from it and must not present an empty array as
+"grounded".
+
+Three consequences decide the slices:
 
 1. A directory over stored data can show **who**, **when**, **on which basis** and **where the
-   declaration lives** — but not what the participant claims to do. Showing that needs a
-   resolution of the publication (S3).
+   declaration lives** — but not what the participant claims to do. Showing that needs a resolution
+   of the publication (S3).
 2. Only `identity_basis: resolved` records carry a domain and a publication. `self_asserted`
-   records have neither: they were injected through the operator token, so they are never listed
-   publicly.
+   records have neither.
+3. The projection stores the **identity-publication digest**, not the descriptor's `profile_ref`
+   hash. Hashing a freshly fetched `profile.json` proves the declaration is current; it does **not**
+   prove it is the declaration covered by the accepted identity version. S3 binds them explicitly.
 
 ## API contract (S1)
 
@@ -92,14 +107,20 @@ Two consequences decide the slices:
 |---|---|---|
 | `limit` | 20, max 200 | page size |
 | `cursor` | none | opaque, base64url of `decided_at` + `acceptance_id` of the last row |
-| `state` | `active` | `active` or `suspended`; `revoked` and `expired` are never listed |
 
-Response `200`, `application/json`, with `ETag`:
+There is deliberately **no `state` parameter**. `acceptanceView()` can return any of the five §9.3
+states, but the gateway's admission policy currently permits transitions only to `REVOKED` and
+`EXPIRED`, so `SUSPENDED` and `REINSTATED` are not reachable today. The contract is stated in terms
+of what the store can actually hold: **non-terminal states are listed, terminal states are not**, and
+the row carries the state it was read in. A `state` filter can return when a path can produce those
+states.
+
+Response `200`, `application/json; charset=utf-8`, with `ETag`:
 
 ```json
 {
   "schemaVersion": "agent-federation/participant-directory/v0",
-  "generatedAt": "2026-12-25T15:00:00.000Z",
+  "snapshot": { "records": 1, "latestDecidedAt": 1766660400000 },
   "acceptingDomain": "domain:demo.gateway",
   "total": 1,
   "participants": [
@@ -127,11 +148,25 @@ Response `200`, `application/json`, with `ETag`:
 - `total` counts participants matching the filters, not raw records: a revoked record must not
   change a public count.
 - Ordering is recency (`decided_at` descending). There is no other order, no score, no ranking.
-- `ETag` is the SHA-256 over the RFC 8785 canonical body (`src/canonical.ts`); `If-None-Match`
-  returns `304`. `Cache-Control: public, max-age=60, must-revalidate`.
-- An unreadable store returns `503 {"error":{"code":"directory_unavailable"}}`. It is **never**
-  rendered as an empty directory: missing evidence is not positive evidence, and that rule does not
-  stop at the decision path.
+- There is no per-response timestamp. `snapshot` describes the data, so it changes only when the
+  store changes; a per-request `generatedAt` inside the ETag preimage would make every response a
+  new entity and `If-None-Match` could never return `304`.
+- The `200` body is served as **RFC 8785 canonical bytes** (`canonicalizeToBytes`, `src/canonical.ts`),
+  and the `ETag` is the SHA-256 of exactly those bytes, strong form, quoted, per selected
+  representation (path, `limit`, `cursor`). `If-None-Match` compares with strong semantics and a
+  match returns `304` with the same `ETag` and no body. `Cache-Control: public, max-age=60,
+  must-revalidate` on `200`; `Cache-Control: no-store` on errors.
+- An unreadable store returns `503` with the same static error shape as every other gateway
+  failure, no internal detail:
+
+  ```json
+  { "error": { "code": "directory_unavailable", "message": "The participant directory is unavailable." } }
+  ```
+
+  It is **never** an empty directory: missing evidence is not positive evidence, and that rule does
+  not stop at the decision path. `discover_agents` expresses the same condition as
+  `local_acceptances: null` plus a limitation, because a tool has no status code; both surfaces are
+  fed by one shared failure state so they cannot disagree.
 - Pagination is keyset-based because the store is append-only. A new acceptance appears at the
   head; a page walk already in progress does not see it, and never sees a duplicate.
 
@@ -142,13 +177,25 @@ they consent to being listed. S1 therefore lists only `identity_basis: resolved`
 participant that published its identity at its own domain has published it; relaying the pointer is
 the smallest honest act.
 
-- `self_asserted` records stay operator-only (`scripts/admission.ts list`).
-- Revoking an acceptance removes the participant from the next page. There is no tombstone.
-- Fine-grained opt-in and opt-out is S4: a `visibility` field (`public | unlisted`) on the
-  registration request, defaulting to `unlisted`, with no retroactive exposure of records that were
-  admitted before the field existed.
+- **This is narrower than the existing tool, deliberately.** `discover_agents` already exposes
+  `local_acceptances`, including `self_asserted` records, to any MCP caller (`localAcceptanceExposure`
+  in `src/mcpServer.ts`). The HTTP directory is a wider audience, so it starts below the tool rather
+  than above it. Narrowing the tool itself is a separate decision and is not proposed here.
+- Terminal states (`REVOKED`, `EXPIRED`) are never listed. Revoking an acceptance removes the
+  participant from the next page; there is no tombstone.
+- Fine-grained visibility is S4. It has two write paths and both must exist before the directory can
+  claim consent:
+  - **registration-time:** a `visibility` field (`public | unlisted`) on the registration request,
+    defaulting to `unlisted`, applying to registrations made after the field exists;
+  - **opt-out:** a participant-initiated change for records admitted earlier — re-registration of the
+    same `participant_id` with `visibility: unlisted`, plus the existing operator revoke
+    (`scripts/admission.ts revoke`), which already exists and needs no new field.
+
+  Records admitted before the field existed keep the basis-derived visibility that S1 documents;
+  they are not silently grandfathered into a promise nobody made. S1 states this in `limitations[]`
+  and the page states it in the footer.
 - Until S4 lands, every response carries the limitation that visibility is basis-derived, not
-  consented, and the human page says the same in its footer.
+  consented, and the human page says the same.
 
 ## Human page (S2)
 
@@ -162,27 +209,49 @@ and the words **declared by the participant, not verified by the gateway**.
 | loading | request in flight | skeleton rows, no counts |
 | stale resolution | `identityResolvedAt` older than 24 h | the row stays, with "identity publication last resolved at T" — resolution age, **not** a heartbeat |
 | revoked | record disappears between refreshes | the row disappears; an open detail view says "no longer listed by this gateway" |
-| unverified | `identityBasis: self_asserted` | never listed; the page explains that operator-injected records are not shown |
+| not listed | `identityBasis: self_asserted` | the page explains that this view lists only domain-resolved acceptances, without calling the record verified or unverified |
 | error | `503` or network failure | "The directory is unavailable" — never "no participants" |
 
 On the hosted demo the store may legitimately be empty, so **the empty state is the default state,
 not an edge case**: it is the first thing a visitor after a redeploy will see.
 
-## Capability and role (S3)
+## Declarations: capability and role (S3)
 
-`GET /federation/participants?capability=<token>&role=<role>` resolves each candidate's
-`profile.json` on demand with the existing fetch envelope (`src/federationFetch.ts`: HTTPS only, no
-redirects, resolve-then-pin, 5 s budget, 16 KiB cap).
+A **separate representation** over the same admitted set — not fields on the membership list and not
+a second membership rule:
 
-- Fan-out is bounded by the page size and capped at 20 resolutions per request.
-- Positive cache 300 s keyed by profile URL and digest; a failure is not cached as "absent".
-- Each row carries `declared: true`, `profileDigest`, `resolvedAt` and the token that matched.
+`GET /federation/participants/declarations`
+
+```json
+{ "schemaVersion": "agent-federation/participant-declarations/v0", "snapshot": {}, "total": 0,
+  "participants": [ { "participantId": "...", "binding": "identity-publication", "declared": true,
+  "role": "worker", "capabilities": ["..."], "profileDigest": "sha256:<hex>", "resolvedAt": 0,
+  "declarationUnavailable": null } ], "nextCursor": null, "limitations": [] }
+```
+
+**Binding.** To show a declaration as the one covered by the accepted identity version, S3
+re-resolves `identity.json`, verifies it against the stored **identity-publication digest**, extracts
+`profile_ref.hash.value` from the validated descriptor, then fetches `profile.json` and compares its
+canonical hash to that reference. Only then is `binding: "identity-publication"` and `declared: true`
+returned. If identity re-resolution fails or the digest does not match, the row returns
+`declarationUnavailable` with a reason — never an "unbound" declaration presented as if it were
+bound. A future option may expose `binding: "current"` for a fresh profile that is not verified
+against the acceptance; it must be labelled and must not set `declared: true`.
+
+- Fetching uses the existing envelope (`src/federationFetch.ts`: HTTPS only, no redirects,
+  resolve-then-pin, 5 s budget, 16 KiB cap).
+- Fan-out is bounded by the page size and capped at 20 identity+profile resolutions per request.
+- The positive cache is keyed by **profile URL and the descriptor's `profile_ref.hash.value`** (not
+  by a digest of the fetched body, which does not exist before the fetch), TTL 300 s. A failure is
+  not cached as "absent".
+- `?capability=<token>&role=<role>` filters **within this representation**; the membership endpoint
+  never grows those parameters. `total` counts candidates examined, not the federation, and the
+  response says so.
 - An unresolvable profile yields `declarationUnavailable` for that row. It never yields "does not
   have this capability" — the gateway does not know that.
-- Filtering happens after resolution, so `total` counts candidates examined, not the federation,
-  and the response says so.
-- The same page function can back an additive MCP tool (`list_federation_participants`). The HTTP
-  endpoint is the contract; the tool is a wrapper over it.
+- The same page function can back an additive MCP tool (`list_participant_declarations`). The HTTP
+  endpoint is the contract; the tool is a wrapper, and it maps an unavailable store to `null` plus a
+  limitation, never `[]`.
 
 ## Boundaries (non-negotiable)
 
@@ -193,26 +262,32 @@ redirects, resolve-then-pin, 5 s budget, 16 KiB cap).
    disagree, and its disagreement is not an error.
 4. This is one gateway's local view. Federation-wide convergence and the planned `node:registry` at
    `zae.life` are different things and stay out of scope.
-5. Missing evidence is never positive evidence: unreadable store → `503`; unresolvable profile →
-   `declarationUnavailable`.
+5. Missing evidence is never positive evidence: unreadable store → `503`; unresolvable or unbound
+   profile → `declarationUnavailable`.
 6. A declared capability is a claim with a source and a timestamp, never a guarantee.
 7. An announcement, a Wellknown observation, a custodian attestation or a content address is never
    a membership predicate here. Locating a peer is not recognizing it
    ([FTSI](https://github.com/agent-federation/.github/issues/38)), hearing a heartbeat is not
    being accepted (the announcement surfaces), and an archive existing is not a revival right
    ([#223](https://github.com/agent-federation/dsh-superagent-prototype/issues/223)).
+8. The membership list carries no declaration fields, and the declarations representation carries no
+   membership rule of its own: it is computed over the admitted set S1 defines. This is
+   `INV-SURFACES-NOT-MERGED` applied to the API shape itself.
 
 ## Slices
 
 | Slice | Scope | Tests | Write path |
 |---|---|---|---|
-| **S1** | `GET /federation/participants` over the store: resolved + active only, keyset pagination, ETag/304, `503 directory_unavailable` | route and page tests over a temporary store: empty, single, revoked, suspended, unreadable, cursor walk without duplicates, ETag round trip | no |
-| **S2** | `GET /members` page over S1, the six states above | route test for the page, plus the S1 contract remains the only data source | no |
-| **S3** | `?capability=` / `?role=` with on-demand profile resolution, bounded and cached; optional MCP tool | fetch-envelope reuse, cache bounds, `declarationUnavailable`, fan-out cap | no |
-| **S4** | `visibility: public \| unlisted` on registration, default `unlisted`; the directory filters on it | admission tests: default unlisted, explicit public, records admitted before the field unchanged | yes — the first write path |
+| **S1** | `GET /federation/participants` over the store: resolved + non-terminal only, keyset pagination, canonical bytes + ETag/304, `503 directory_unavailable` with the static error shape | route and page tests over a temporary store: empty, single, revoked, unreadable, cursor walk without duplicates, ETag round trip, `snapshot` stability across identical requests | no semantic write |
+| **S2** | `GET /members` page over S1, the six states above | route test for the page; the S1 contract stays the only data source | no |
+| **S3** | `GET /federation/participants/declarations` with identity re-resolution, `profile_ref` binding, bounded fan-out and cache; optional MCP wrapper | envelope reuse, digest-mismatch → `declarationUnavailable`, cache keyed by reference, fan-out cap | no |
+| **S4a** | `visibility: public \| unlisted` on registration, default `unlisted`, for new registrations | admission tests: default unlisted, explicit public | yes — first write path |
+| **S4b** | participant opt-out: re-registration with `visibility: unlisted` hides an existing record | admission tests: opt-out hides, re-registration keeps one record | yes |
 
 S1 is the smallest slice that answers the first question in #99. Nothing in S1 touches
-`evaluate_delegation`, the policy, the audit ledger or the MCP decision vocabulary.
+`evaluate_delegation`, the policy, the audit ledger or the MCP decision vocabulary. "Read-only" means
+no semantic write path: `FileAdmissionStore.recover()` may append repair lines on first load, so the
+server opens the store at startup and the request handler only reads the parsed state.
 
 Not in any slice, on purpose: reading announcements
 ([#162](https://github.com/agent-federation/dsh-superagent-prototype/issues/162) /
@@ -228,17 +303,19 @@ locating a peer is not recognizing it).
 | #99 acceptance item | Section |
 |---|---|
 | Decide the API path, schema version, pagination and visibility rules | "API contract (S1)", "Visibility and consent" |
-| Decide what is public vs operator-only, and how a participant opts in/out | "Data boundary", "Visibility and consent" |
+| Decide what is public vs operator-only, and how a participant opts in/out | "Data boundary", "Visibility and consent", "Slices (S4a/S4b)" |
 | Define the UI states | "Human page (S2)" |
-| Define how agents discover capabilities without treating them as a guarantee | "Capability and role (S3)", "Boundaries" |
+| Define how agents discover capabilities without treating them as a guarantee | "Declarations (S3)", "Boundaries" |
 | Name the smallest implementation slice and its tests; no production write path in the first slice | "Slices" |
 
 ## Open questions for the owner
 
-1. S1 lists `resolved` + `active` today. The alternative is to ship an empty directory until S4
-   makes listing explicit. Which is the better default for the public demo?
+1. S1 lists `resolved` + non-terminal records today. The alternative is to ship an empty directory
+   until S4a exists. Which is the better default for the public demo, given that S4b gives a record
+   an opt-out path either way?
 2. Does the human page live on the demo server (`/members`) or on a separate static surface?
-3. Should `suspended` participants appear in the public API at all, or only in a count?
-4. Should a separate "announced, not admitted by this gateway" view exist at all, or is that the
+3. Should a separate "announced, not admitted by this gateway" view exist at all, or is that the
    announcement index's job ([#172](https://github.com/agent-federation/dsh-superagent-prototype/issues/172))
    rather than this gateway's?
+4. Should S3 also expose a `binding: "current"` mode for a fresh, unverified declaration, or is the
+   bound-only rule the right first answer?

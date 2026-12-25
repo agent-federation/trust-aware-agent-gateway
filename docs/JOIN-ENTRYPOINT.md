@@ -30,8 +30,11 @@ It finishes with:
 3. one v2 registration attempt: `GET /federation/challenge` followed by
    `POST /federation/register`.
 
-The participant hosts the first two files. The gateway only fetches and
-validates them during registration.
+The participant hosts the first two files. During registration the gateway only
+fetches and validates them. A later, separate surface may re-fetch them on
+demand to show a declaration next to an accepted participant; that path is
+designed in [MEMBER-DISCOVERY.md](MEMBER-DISCOVERY.md) and is not part of the
+join flow.
 
 ## Command surface
 
