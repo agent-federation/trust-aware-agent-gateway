@@ -207,11 +207,13 @@ when someone deploys.
    and records the pushed manifest's exact digest.
 4. Over SSH as `DEPLOY_USER` at `DEPLOY_HOST` (strict host-key checking against
    `DEPLOY_KNOWN_HOSTS`) it copies the reviewed `scripts/deploy.sh` from that
-   commit to `/tmp/tagw-deploy-<run-id>-<attempt>/scripts/deploy.sh`, pulls
-   the exact digest `ghcr.io/...@sha256:<digest>`, and runs
-   `scripts/deploy.sh --image <repo>@sha256:<digest>`. The workflow does not
-   replace the script's candidate/backup/switch/verify logic with ad-hoc Docker
-   commands.
+   commit to `/tmp/tagw-deploy-<run-id>-<attempt>/scripts/deploy.sh`,
+   authenticates the host to GHCR with the read-only `GHCR_READ_TOKEN` piped
+   over SSH stdin (`docker login ghcr.io --password-stdin`), pulls the exact
+   digest `ghcr.io/...@sha256:<digest>`, and runs
+   `scripts/deploy.sh --image <repo>@sha256:<digest>`. It logs out of GHCR on
+   exit and in the `always()` cleanup. The workflow does not replace the
+   script's candidate/backup/switch/verify logic with ad-hoc Docker commands.
 5. From the runner it checks public `/healthz` (`"status":"ok"`) and
    `/api/audit` (`"chain":"VERIFIED"`). On failure it prints the rollback block,
    previous image and backup path from the deploy log to the job summary.
@@ -233,16 +235,27 @@ before the first dispatch:
     account);
   - `DEPLOY_SSH_KEY` — that account's private key (raw OpenSSH/PEM text);
   - `DEPLOY_KNOWN_HOSTS` — the host's pinned `known_hosts` line(s) for
-    `DEPLOY_HOST`.
+    `DEPLOY_HOST`;
+  - `GHCR_READ_TOKEN` — a read-only token (`packages: read` for a fine-grained
+    PAT, or classic `read:packages`) used on the host for `docker login ghcr.io
+    --password-stdin`;
+  - `GHCR_READ_USER` — optional GitHub username that owns `GHCR_READ_TOKEN`;
+    defaults to the dispatching actor (`GITHUB_ACTOR`) when omitted.
+- The GHCR package visibility stays **private** (the default for a newly pushed
+  package): the host pull authenticates with `GHCR_READ_TOKEN`, so no public
+  package is required or assumed.
 - The automatic `GITHUB_TOKEN` (job permissions: `contents: read`,
   `packages: write`) is used only on the runner for the GHCR push. It is not an
-  environment secret and is never sent to the host.
+  environment secret and is never sent to the host; the host receives only the
+  read-only `GHCR_READ_TOKEN`, over stdin, and logs out afterwards.
 
 No secret value belongs in the workflow, commands, logs or artifacts. The
 workflow writes the SSH key and known_hosts to mode-600 temporary files,
-builds an SSH config that references them, never prints their contents, and
-removes both the remote script copy and the runner's temporary SSH material in
-an `always()` cleanup step.
+builds an SSH config that references them, and never prints their contents.
+`GHCR_READ_TOKEN` is piped over SSH stdin to `docker login --password-stdin`,
+never passed in argv or logged, and logged out on exit and in the `always()`
+cleanup. That cleanup also removes the remote script copy and the runner's
+temporary SSH material.
 
 ### Dedicated deploy-user assumption
 
@@ -259,9 +272,10 @@ The host must be provisioned before this workflow is useful:
   backups, and the production container/volume/network names the script expects
   (`tagw-demo`, `tagw-demo-data`, `caddy_default`, with its `DEPLOY_*` overrides);
 - network access to GHCR and permission to pull the gateway image and the
-  `alpine` image `deploy.sh` uses for ledger backups. The workflow sends no
-  registry credential to the host: make the GHCR package readable by the
-  deploy account (public package or pre-existing read credentials on the host).
+  `alpine` image `deploy.sh` uses for ledger backups. The GHCR package stays
+  private: the workflow supplies `GHCR_READ_TOKEN` over SSH stdin for the pull
+  (`docker login ghcr.io --password-stdin`) and logs out on exit and in the
+  `always()` cleanup, so no persistent GHCR login is expected on the host.
 
 The host therefore does not need a git checkout; the workflow ships the
 reviewed `scripts/deploy.sh` from the dispatched commit on every run.

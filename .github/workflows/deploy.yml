@@ -13,8 +13,11 @@ name: Deploy
 #   - Environment `production` with required reviewers (the approval gate) and
 #     a deployment branch policy allowing only `main`;
 #   - environment secrets DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY and
-#     DEPLOY_KNOWN_HOSTS (the dedicated deploy user's key, never the operator's);
-#   - the host's deploy user can pull the GHCR package and run Docker.
+#     DEPLOY_KNOWN_HOSTS (the dedicated deploy user's key, never the operator's),
+#     plus a read-only GHCR_READ_TOKEN (and optional GHCR_READ_USER) for the
+#     host to pull the private image;
+#   - the GHCR package stays private; the deploy user can run Docker and logs
+#     out of GHCR in the always() cleanup.
 #
 # The workflow copies the reviewed scripts/deploy.sh from this commit to a
 # per-run /tmp directory on the host, pulls the exact digest, and invokes the
@@ -228,6 +231,8 @@ jobs:
         id: deploy
         env:
           IMAGE_DIGEST_REF: ${{ steps.push.outputs.digest_ref }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          GHCR_READ_USER: ${{ secrets.GHCR_READ_USER }}
         run: |
           set -euo pipefail
           mkdir -p deploy-log
@@ -240,17 +245,21 @@ jobs:
             echo "::error::unexpected workflow run identity"
             exit 1
           }
+          [[ -n "${GHCR_READ_TOKEN:-}" ]] || { echo "::error::GHCR_READ_TOKEN is not set"; exit 1; }
+          ghcr_user="${GHCR_READ_USER:-${GITHUB_ACTOR:-}}"
+          [[ "$ghcr_user" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::GHCR_READ_USER is empty or malformed"; exit 1; }
           remote_dir="/tmp/tagw-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "REMOTE_DEPLOY_DIR=$remote_dir" >> "$GITHUB_ENV"
           # Ship the reviewed script from this commit; the host needs no checkout.
           ssh -F "$SSH_CONFIG" gateway-production \
             "set -eu; umask 077; mkdir -p '$remote_dir/scripts'; cat > '$remote_dir/scripts/deploy.sh'; chmod 700 '$remote_dir/scripts/deploy.sh'" \
             < scripts/deploy.sh
-          # The host pulls the exact digest; deploy.sh runs its own
-          # candidate/backup/switch/verify procedure and prints rollback details
-          # before the switch. Capture the secret-free output for the artifact.
-          ssh -F "$SSH_CONFIG" gateway-production \
-            "set -eu; docker pull '$image_ref'; exec '$remote_dir/scripts/deploy.sh' --image '$image_ref'" \
+          # Authenticate on the host with the read-only token on stdin (never
+          # argv/logs), pull the exact digest, then let deploy.sh run its own
+          # candidate/backup/switch/verify procedure. The EXIT trap logs out on
+          # success or failure; the always() cleanup step also logs out.
+          printf '%s\n' "$GHCR_READ_TOKEN" | ssh -F "$SSH_CONFIG" gateway-production \
+            "set -eu; trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT; docker login ghcr.io -u '$ghcr_user' --password-stdin; docker pull '$image_ref'; '$remote_dir/scripts/deploy.sh' --image '$image_ref'" \
             2>&1 | tee deploy-log/deploy.log
 
       - name: Verify public /healthz and /api/audit
@@ -312,10 +321,14 @@ jobs:
           docker rm -f tagw-deploy-ci tagw-deploy-noenv >/dev/null 2>&1 || true
           docker volume rm tagw-deploy-ci-data tagw-deploy-noenv-data >/dev/null 2>&1 || true
           docker logout ghcr.io >/dev/null 2>&1 || true
-          if [[ -n "${SSH_CONFIG:-}" && -f "${SSH_CONFIG}" && -n "${REMOTE_DEPLOY_DIR:-}" ]]; then
-            case "$REMOTE_DEPLOY_DIR" in
-              /tmp/tagw-deploy-[0-9]*-[0-9]*) ssh -F "$SSH_CONFIG" gateway-production "rm -rf -- '$REMOTE_DEPLOY_DIR'" >/dev/null 2>&1 || true ;;
-            esac
+          if [[ -n "${SSH_CONFIG:-}" && -f "${SSH_CONFIG}" ]]; then
+            remote_cleanup="docker logout ghcr.io >/dev/null 2>&1 || true"
+            if [[ -n "${REMOTE_DEPLOY_DIR:-}" ]]; then
+              case "$REMOTE_DEPLOY_DIR" in
+                /tmp/tagw-deploy-[0-9]*-[0-9]*) remote_cleanup="rm -rf -- '$REMOTE_DEPLOY_DIR'; $remote_cleanup" ;;
+              esac
+            fi
+            ssh -F "$SSH_CONFIG" gateway-production "$remote_cleanup" >/dev/null 2>&1 || true
           fi
           if [[ -n "${SSH_DIR:-}" ]]; then
             case "$SSH_DIR" in

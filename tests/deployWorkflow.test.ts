@@ -171,13 +171,15 @@ describe("deploy.yml: immutable image built and smoke-tested before push", () =>
 });
 
 describe("deploy.yml: strict, secret-free SSH transport", () => {
-  test("only the four documented environment secrets are referenced, all via step env", () => {
+  test("only the documented environment secrets are referenced, all via step env", () => {
     const referenced = [...source.matchAll(/secrets\.([A-Z][A-Z0-9_]*)/g)].map((match) => match[1]);
     expect([...new Set(referenced)].sort()).toEqual([
       "DEPLOY_HOST",
       "DEPLOY_KNOWN_HOSTS",
       "DEPLOY_SSH_KEY",
       "DEPLOY_USER",
+      "GHCR_READ_TOKEN",
+      "GHCR_READ_USER",
     ]);
     for (const candidate of steps) {
       expect(candidate.run ?? "").not.toContain("secrets.");
@@ -217,12 +219,28 @@ describe("deploy.yml: strict, secret-free SSH transport", () => {
     expect(run).not.toContain("docker run");
   });
 
-  test("cleans up temporary SSH material and the remote script copy always", () => {
+  test("authenticates the host with a read-only GHCR token on stdin and logs out", () => {
+    const deploy = step("Pull the exact digest");
+    expect(deploy.env?.GHCR_READ_TOKEN).toBe(gh("secrets.GHCR_READ_TOKEN"));
+    expect(deploy.env?.GHCR_READ_USER).toBe(gh("secrets.GHCR_READ_USER"));
+    const run = deploy.run ?? "";
+    expect(run).toContain('printf \'%s\\n\' "$GHCR_READ_TOKEN" | ssh -F "$SSH_CONFIG" gateway-production');
+    expect(run).toContain("docker login ghcr.io -u '$ghcr_user' --password-stdin");
+    expect(run).toContain("trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT");
+    expect(run).toContain(join('ghcr_user="', shell(`GHCR_READ_USER:-${shell("GITHUB_ACTOR:-")}`), '"'));
+    expect(run).not.toMatch(/--password(?!-stdin)/);
+    expect(run).not.toMatch(/echo[^\n]*\$\{?GHCR_READ_TOKEN/);
+    expect(run).not.toMatch(/ssh[^\n]*\$\{?GHCR_READ_TOKEN/);
+  });
+
+  test("cleans up temporary SSH material, the remote script copy and GHCR login always", () => {
     const cleanup = step("Clean up smoke containers");
     expect(cleanup.if).toBe("always()");
     expect(cleanup.run).toContain("SSH_DIR");
     expect(cleanup.run).toContain("REMOTE_DEPLOY_DIR");
     expect(cleanup.run).toContain("rm -rf --");
+    expect(cleanup.run).toContain('remote_cleanup="docker logout ghcr.io >/dev/null 2>&1 || true"');
+    expect(cleanup.run).toContain('ssh -F "$SSH_CONFIG" gateway-production "$remote_cleanup"');
   });
 });
 
@@ -271,13 +289,22 @@ describe("deploy.yml: public verification, logs and rollback reporting", () => {
 describe("deploy.yml: documented prerequisites", () => {
   test("docs name the required environment secrets and dedicated deploy-user assumption", () => {
     const docs = readFileSync(DOCS_PATH, "utf8");
-    for (const secret of ["DEPLOY_HOST", "DEPLOY_USER", "DEPLOY_SSH_KEY", "DEPLOY_KNOWN_HOSTS"]) {
+    for (const secret of [
+      "DEPLOY_HOST",
+      "DEPLOY_USER",
+      "DEPLOY_SSH_KEY",
+      "DEPLOY_KNOWN_HOSTS",
+      "GHCR_READ_TOKEN",
+      "GHCR_READ_USER",
+    ]) {
       expect(docs).toContain(secret);
     }
     expect(docs).toContain(".github/workflows/deploy.yml");
     expect(docs).toContain("required reviewers");
     expect(docs).toContain("`production`");
     expect(docs).toContain("dedicated non-root `DEPLOY_USER`");
+    expect(docs).toContain("stays **private**");
+    expect(docs).toContain("--password-stdin");
     expect(docs).toContain("What remains unverified until a real dispatch");
   });
 });
