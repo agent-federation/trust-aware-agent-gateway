@@ -133,8 +133,7 @@ describe("release-please config and manifest", () => {
   });
 
   test("the manifest is bootstrapped at the current package version", () => {
-    expect(MANIFEST).toEqual({ ".": "0.1.0" });
-    expect(PACKAGE.version).toBe("0.1.0");
+    expect(MANIFEST).toEqual({ ".": PACKAGE.version });
   });
 });
 
