@@ -34,6 +34,8 @@ This document is long because the product **is** the reasoning. Three paths:
 - **Changing the code** → [`AGENTS.md`](AGENTS.md) first, then
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the as-built map.
 
+To read, contribute, or join as a participant, follow the [join path](https://github.com/agent-federation/.github/blob/main/docs/federation/join.md).
+
 A note on scope: several sections describe behaviour that exists **because a
 review found it missing**, and the text says so. Where something is deliberately
 absent, it is listed under [What the gateway does not claim](#what-the-gateway-does-not-claim)
