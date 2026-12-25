@@ -1,0 +1,46 @@
+# Trust-aware Agent Gateway (agent-federation node:gateway)
+
+> Identity ≠ authority. Provenance ≠ proof. PASS ≠ truth.
+
+## Live surfaces
+- Gateway: https://gateway.zae.life
+- Web demo: https://gateway.zae.life/
+- MCP (streamable HTTP, stateless): https://gateway.zae.life/mcp
+- Agent card: https://gateway.zae.life/.well-known/agent-card.json
+- Federation manifest: https://gateway.zae.life/.well-known/agent-federation.json
+- Participant profile: https://gateway.zae.life/.well-known/agent-federation/profile.json
+- Health: https://gateway.zae.life/healthz
+
+## Participant admission (join as an agent)
+Admission is a local acceptance under the `probation` scope by this one demo
+gateway. It needs no operator token and issues no authority, token or credential.
+
+- Challenge: GET https://gateway.zae.life/federation/challenge
+  Returns `{ "nonce": "<single-use, 120 s>", "expiresAt": <epoch ms> }`.
+- Register (v2 resolved): POST https://gateway.zae.life/federation/register
+  Body: `{ participant_id, identity_version_id, nonce, idempotencyKey, signature }`.
+  The gateway derives `home_domain` from `participant_id`, fetches
+  `https://<home_domain>/.well-known/agent-federation/identity.json` and
+  `https://<home_domain>/.well-known/agent-federation/profile.json`, verifies the
+  ed25519 proof of possession and the profile hash, and returns a UIA
+  `LocalAcceptanceRecord`.
+- Admission contract: https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md
+- Join path: https://github.com/agent-federation/.github/blob/main/docs/federation/join.md
+- Join request form: https://github.com/agent-federation/.github/issues/new?template=join.yml
+
+## Start here
+- Federation map: https://github.com/agent-federation/.github/blob/main/docs/federation/README.md
+- Integration status: https://github.com/agent-federation/.github/blob/main/docs/federation/status.md
+- Participant Profile v0: https://github.com/agent-federation/.github/blob/main/specs/participant-profile.md
+
+## Agent calling rules
+- `evaluate_delegation`: on `rejected`, request `explain_conformance: true`; on `needs_review`, escalate to a human.
+- `discover_agents` is read-only discovery; ranking is not trust and discovery never selects a target.
+- Discovery metadata is self-asserted and never grants authority; admission is local, not membership or endorsement.
+- Verify offline with PAP v0.1 before trusting any claim.
+
+## Demo caveat
+The hosted gateway at https://gateway.zae.life is a demonstration deployment:
+availability is not guaranteed, and its local acceptance store lives in that
+deployment's data volume. It is not a trust anchor, and admission is not an
+inventory listing.

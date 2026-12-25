@@ -1,0 +1,37 @@
+{
+  "federation": "agent-federation",
+  "specVersion": "0.1.0",
+  "node": {
+    "id": "node:gateway",
+    "role": "runtime-enforcement",
+    "origin": "https://gateway.zae.life",
+    "repository": "agent-federation/trust-aware-agent-gateway"
+  },
+  "pinnedContracts": {
+    "compatSpecDigest": "sha256:5da6708e31e1a0e418b7dcc6c357d84a4bff6bc7cfd2db25ea09676f7117d5cd",
+    "engine": "contract-builder@feafdfd3b41b7b0c67bf1410fadf3ad38f18ef33 (0.1.0)",
+    "identityCore": "UIA-CORE-001@0.4.0",
+    "assuranceFormat": "PAP v0.1"
+  },
+  "surfaces": {
+    "mcp": "https://gateway.zae.life/mcp",
+    "agentCard": "https://gateway.zae.life/.well-known/agent-card.json",
+    "llmsTxt": "https://gateway.zae.life/llms.txt",
+    "registry": "https://zae.life/registry"
+  },
+  "participantProfile": "https://gateway.zae.life/.well-known/agent-federation/profile.json",
+  "admission": {
+    "challenge": "https://gateway.zae.life/federation/challenge",
+    "challengeMethod": "GET",
+    "register": "https://gateway.zae.life/federation/register",
+    "registerMethod": "POST",
+    "contract": "https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md",
+    "joinPath": "https://github.com/agent-federation/.github/blob/main/docs/federation/join.md"
+  },
+  "demoCaveat": "The deployment at gateway.zae.life is a demo: availability is not guaranteed, and an admission is a local acceptance under the probation scope by this single gateway, not authority, membership, endorsement, or an inventory listing.",
+  "epistemicBoundary": {
+    "selfAsserted": true,
+    "grantsAuthority": false,
+    "verificationNote": "Discovery metadata is self-asserted and is not cryptographic proof; verify offline with PAP v0.1. Admission issues no authority, token, or credential, and the hosted gateway is a demo."
+  }
+}

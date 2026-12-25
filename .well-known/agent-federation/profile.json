@@ -1,0 +1,35 @@
+{
+  "profile_version": "0.1.0",
+  "name": "Trust-aware Agent Gateway",
+  "description": "Verifier-only gateway participant: evaluates proposed delegations, discovers candidate agents read-only, and admits participants into a local probation registry. Declarations are claims, not grants.",
+  "role": "gateway",
+  "capabilities": [
+    {
+      "id": "delegation.evaluate",
+      "description": "Evaluate a proposed agent-to-agent delegation under an explicit local policy and return accepted | rejected | needs_review with source-labelled evidence.",
+      "contract_ref": "README.md"
+    },
+    {
+      "id": "discovery.agents",
+      "description": "Read-only discovery of candidate agents and local acceptance state; ranking is not trust and discovery never selects targets."
+    },
+    {
+      "id": "admission.participant",
+      "description": "Verify a participant's domain-bound identity publication, proof of possession and Participant Profile, then record a local acceptance under probation. Issues no authority or credential.",
+      "contract_ref": "docs/FEDERATION-ADMISSION.md"
+    }
+  ],
+  "interfaces": [
+    {
+      "protocol": "MCP",
+      "endpoint": "https://gateway.zae.life/mcp",
+      "version": "1.0"
+    },
+    {
+      "protocol": "HTTP",
+      "endpoint": "https://gateway.zae.life",
+      "version": "0.1.0"
+    }
+  ],
+  "constraints": {}
+}
