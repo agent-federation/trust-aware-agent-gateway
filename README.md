@@ -498,6 +498,9 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
   projection carries `identity_basis` (`resolved` with publication URL, digest
   and resolution time, or `self_asserted`); neither is authority or ranking;
 - a local operator CLI: `bun scripts/admission.ts list` / `revoke --id ... --reason ...`.
+- a read-only participant directory over this store, designed in
+  [docs/MEMBER-DISCOVERY.md](docs/MEMBER-DISCOVERY.md) (#99): the JSON page, the
+  human view, the capability query and the visibility rule.
 
 `probation` is the only scope; `did:web`, portable attestations,
 `member`/`trusted`, multi-gateway convergence and rate-limit enforcement are out
@@ -814,6 +817,7 @@ trust token.
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
 | `docs/FEDERATION-ADMISSION.md` | #87/#90/#92: admission endpoints, identity publication/binding, `profile_ref`/URN alias, fetch safety, local acceptance store and limitations |
 | `docs/JOIN-ENTRYPOINT.md` | #98: gateway join generator design, CLI/API slices and security boundary |
+| `docs/MEMBER-DISCOVERY.md` | #99: member discovery design — local directory API, human page, capability resolution, visibility boundary |
 | `docs/POLICY-AS-CONTRACT.md` | the gateway checks its own policy declaration |
 | `docs/ADVERSARIAL-REVIEW.md` | an attempt to break the guarantees from the outside, and what held |
 | `docs/ROADMAP.md` | post-MVP ideas, tiered by value/effort |

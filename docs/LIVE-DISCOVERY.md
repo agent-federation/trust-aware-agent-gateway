@@ -68,7 +68,13 @@ npx @modelcontextprotocol/inspector --url https://gateway.zae.life/mcp
 
 ## What is deliberately absent
 
-No agent registry of our own, no ranking beyond what the public index provides, no
-caching, no "trusted agents" list. A green dot next to a name is the easiest thing
-in this project to misread, so the payload carries its own limitations and the page
-renders them next to the data rather than in a README nobody opens.
+This section scopes the **live Wellknown feature**: no agent registry of our own, no
+ranking beyond what the public index provides, no caching of the index, no "trusted
+agents" list. A green dot next to a name is the easiest thing in this project to
+misread, so the payload carries its own limitations and the page renders them next to
+the data rather than in a README nobody opens.
+
+A separate local participant directory (the gateway's own acceptances, with a bounded
+300 s cache for on-demand declarations) is designed in
+[MEMBER-DISCOVERY.md](MEMBER-DISCOVERY.md). It is not a federation registry and it
+does not read the Wellknown index.

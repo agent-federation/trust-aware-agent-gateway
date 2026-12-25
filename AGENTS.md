@@ -95,6 +95,13 @@ ends in `DEMO PASS` if you touched the pipeline, policy, adapters or fixtures.
 
 - TypeScript, ESM (`"type": "module"`), zod v4 for schemas. Keep the MCP
   response shape additive: new fields optional, existing fields unchanged.
+- **Discovery surfaces stay separate.** A declaration (Participant Profile), an
+  announcement (`dsh-superagent-prototype#162`), a local acceptance (§9.1 under
+  `probation`) and any future presence or custodian evidence answer different
+  questions. A directory or index states which one it shows and never merges them
+  into one list, one score or one membership rule — in the API shape as well as in
+  the prose. Design: `docs/MEMBER-DISCOVERY.md`; control-plane id:
+  `INV-SURFACES-NOT-MERGED`.
 - Fixtures are the honest ground truth: registry `baselineInvocation` must stay
   identical to the fixture's `invocation.yml` (a test enforces it).
 - Public-facing texts (README, docs, card capability statements) must stay
