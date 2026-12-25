@@ -499,6 +499,32 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
 of scope. Full contract, binding rule, reason codes, store layout and
 limitations: [docs/FEDERATION-ADMISSION.md](docs/FEDERATION-ADMISSION.md).
 
+### Offline `join init` generator (Issue #103)
+
+The participant-side generator prepares the two files a participant hosts,
+offline and without contacting the gateway:
+
+```bash
+bun scripts/join.ts init \
+  --domain agent.example.com \
+  --out .well-known/agent-federation \
+  --profile ./profile.json \
+  --generate-key ./participant-ed25519.pem
+```
+
+It writes `identity.json` (UIA `ParticipantRecord` +
+`IdentityVersionDescriptor` with normative `profile_ref`) and RFC 8785 JCS
+`profile.json`. The canonical profile SHA-256 equals `profile_ref.hash.value`;
+the CLI prints that digest and the pinned UIA §7.1/§7.3 descriptor hash. Use
+`--key <file>` instead of `--generate-key` to read an existing key (PKCS#8 PEM
+private key is canonical; SPKI PEM and raw base64url/base64/64-hex public keys
+are also accepted). A generated PKCS#8 PEM private key is written only to the
+explicit `--generate-key` path with mode 0600, never overwritten and never
+inside `--out`. Refusals are static codes and messages with no stack trace or
+path echo; the command performs no network I/O, needs no operator token, and
+makes no authority claim. `join register` is S2 and not implemented. Design and
+resolved choices: [docs/JOIN-ENTRYPOINT.md](docs/JOIN-ENTRYPOINT.md).
+
 ## Checks
 
 [![CI](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agent-federation/trust-aware-agent-gateway/actions/workflows/ci.yml)
@@ -739,10 +765,12 @@ trust token.
 | `src/identityPublication.ts` | #90: strict identity-publication v0 parsing, binding rule and profile-reference extraction |
 | `src/federationFetch.ts` | #87/#90: SSRF-safe, pinned, bounded profile and identity-publication retrieval |
 | `src/participantProfile.ts` | #87/#78: strict Participant Profile v0 parsing, schema validation and canonical JCS URN |
+| `src/joinInit.ts` | #103: offline `join init` — UIA `identity.json` and RFC 8785 JCS `profile.json` from domain, explicit profile and ed25519 key |
 | `src/assessors.ts` | assessor registry: who may vouch, and with which key |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
 | `fixtures/profile/` | merged `.github#78` Participant Profile v0 known-answer parity fixtures |
+| `fixtures/join-init/` | #103 golden `identity.json` and canonical `profile.json` bytes |
 | `fixtures/wellknown/observations.json` | pinned Wellknown fixture bundle |
 | `fixtures/assessors.json` | the assessor registry (data, not code) |
 | `fixtures/trust-snapshot.json` | the checked-in genesis trust snapshot (operational keys, signed by the pinned authority) |
@@ -761,6 +789,7 @@ trust token.
 | `docs/spike-uia-adapter.md` | UIA surface and behaviours, verified by spike |
 | `scripts/demo.ts` | end-to-end demo |
 | `scripts/admission.ts` | #87: local operator list/revoke path for the admission store |
+| `scripts/join.ts` | #103: thin offline `join init` CLI over `src/joinInit.ts` |
 | `scripts/generate-snapshot.ts` | offline trust-snapshot generator/signer (#62) |
 | `src/demoServer.ts` | hosted demo HTTP server (Issue #20) |
 | `public/` | hosted demo page (plain HTML/CSS/JS, no build step) |

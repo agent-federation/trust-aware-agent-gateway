@@ -49,6 +49,15 @@ discovery surfaces (Issue #96, served by src/demoServer.ts) — read-only
   /.well-known/agent-federation/profile.json (gateway Participant Profile v0) and
   /llms.txt; the agent card carries the same admission pair in `registration`
 
+offline join init (src/joinInit.ts, scripts/join.ts) — Issue #103, S1, separate
+  from the gateway runtime: participant-side generation of identity.json (UIA
+  ParticipantRecord + IdentityVersionDescriptor with profile_ref) and RFC 8785
+  JCS profile.json from a home_domain, explicit Participant Profile v0 and
+  ed25519 key (loaded or locally generated); reuses the pinned UIA validators
+  and §7.1/§7.3 descriptor hash, src/canonical.ts, src/participantProfile.ts and
+  the fixed well-known URL rules; performs no network I/O, no register call, no
+  operator token and claims no authority. join register remains S2.
+
 explainConformance (src/conformance.ts) — Issue #25, after the decision, on request
   ├─ CB run A: proposed invocation   (temp workspace, --no-write)
   ├─ CB run B: reference example     (same project, temp workspace, --no-write)
