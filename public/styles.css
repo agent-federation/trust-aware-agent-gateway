@@ -369,6 +369,21 @@ details.member summary {
   word-break: break-all;
 }
 
+.member-version {
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--paper-2);
+}
+
+.member-group-note {
+  margin: 0.25rem 0 0.75rem;
+  color: var(--ink-muted);
+  font-size: 0.9rem;
+}
+
 .member-date,
 .member-basis {
   color: var(--ink-muted);

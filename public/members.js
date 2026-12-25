@@ -111,6 +111,10 @@ export function renderRow(row, now) {
     `<details class="member" data-acceptance-id="${escapeHtml(row.acceptanceId)}">` +
     `<summary>` +
     `<span class="member-domain">${escapeHtml(row.participantId)}</span>` +
+    // The identity version belongs on the row line: two acceptances of one
+    // participant are different versions, and a collapsed list that hides the
+    // version reads as duplicate rows.
+    `<span class="member-version">${escapeHtml(row.subjectVersionId)}</span>` +
     `<span class="member-date">${escapeHtml(formatTimestamp(row.acceptedAt))}</span>` +
     `<span class="member-basis">identity basis: ${escapeHtml(row.identityBasis)}</span>` +
     `</summary>` +
@@ -134,10 +138,15 @@ export function renderRow(row, now) {
 }
 
 function renderGroup(group, now) {
+  const note =
+    group.rows.length > 1
+      ? `<p class="member-group-note">${String(group.rows.length)} acceptances of one participant, each under its own identity version. They are separate decisions: this view does not mark a current version and does not rank them.</p>`
+      : "";
   return (
     `<section class="member-group" aria-label="${escapeHtml(group.participantId)}">` +
     `<h2>${escapeHtml(group.participantId)}</h2>` +
     `<p class="member-home">${escapeHtml(group.homeDomain)}</p>` +
+    note +
     group.rows.map((row) => renderRow(row, now)).join("") +
     `</section>`
   );

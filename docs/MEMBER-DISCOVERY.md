@@ -229,7 +229,9 @@ fetches S1. Each row: participant id, home domain, accepted date, identity basis
 and the words **declared by the participant, not verified by the gateway**.
 
 Rows are grouped by `participantId` for display only: a group is ordered by its newest acceptance
-and each acceptance keeps its own line and date. The page never marks one version as current and
+and each acceptance keeps its own line and date. The row line names the `subjectVersionId`, because
+two acceptances of one participant are two identity versions — hiding the version makes them read
+as duplicates of one person. The page never marks one version as current and
 never merges two acceptances into one row, so the grouping cannot be read as a ranking.
 
 | State | Trigger | What the page shows |

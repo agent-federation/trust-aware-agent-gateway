@@ -134,6 +134,9 @@ describe("members page: rows and grouping", () => {
     expect(html).toContain("https://agents.zae.life/.well-known/agent-federation/identity.json");
     expect(html).toContain("https://agents.zae.life/.well-known/agent-federation/profile.json");
     expect(html).toContain(COPY.disclaimer);
+    // The version is on the row line, not only inside the expanded detail.
+    const summary = html.slice(html.indexOf("<summary>"), html.indexOf("</summary>"));
+    expect(summary).toContain("idv:agents.zae.life@2");
   });
 
   test("stale resolution keeps the row and names the resolution age, not a heartbeat", () => {
@@ -165,6 +168,12 @@ describe("members page: rows and grouping", () => {
     expect(html).toContain("idv:agents.zae.life@2");
     expect(html).toContain("idv:agents.zae.life@1");
     expect(html).toContain("2026-12-22 10:22 UTC");
+    // Two acceptances of one participant must not read as duplicate rows: the
+    // group says what they are, and each row carries its version.
+    expect(html).toContain("2 acceptances of one participant");
+    expect(html).toContain("does not mark a current version");
+    expect(html).toContain("idv:agents.zae.life@1");
+    expect(html).toContain("idv:agents.zae.life@2");
   });
 
   test("groups are ordered by their newest acceptance; no version is marked current", () => {
