@@ -36,6 +36,37 @@ Every step before visibility exists; the last one does not.
 bounded snapshot inside an evaluation-adjacent tool, not a directory: it cannot be paged, it is
 capped at 50, and it is not a page a human opens.
 
+## Where this sits among the federation surfaces
+
+Five different questions are answered by five different artifacts. This directory answers exactly
+one of them, and the table is the reason the design does not grow a sixth.
+
+| Question | Artifact | Signed or held by | In this design |
+|---|---|---|---|
+| Who is this identity version, and is it a continuation of another? | UIA-CORE-001 `ParticipantRecord` / `IdentityVersionDescriptor`, descriptor hash §7.1/§7.3 | the participant, in `identity.json` | pointers only: `subjectVersionId`, publication URL and digest |
+| What does it declare it can do? | Participant Profile v0 ([.github#47](https://github.com/agent-federation/.github/issues/47)), attached by `profile_ref` | the participant, in `profile.json` | S3, resolved on demand and labelled `declared` |
+| Is this instance alive, and what does it publish? | federation announcement v1 ([#162](https://github.com/agent-federation/dsh-superagent-prototype/issues/162)), freshness metadata, transport-neutral ([#172](https://github.com/agent-federation/dsh-superagent-prototype/issues/172)) | the instance key; a transport moves the bytes | **not shown** — an announcement is liveness of a self-assertion, not acceptance |
+| Does **this** gateway accept it? | UIA §9.1 `LocalAcceptanceRecord` under `probation` (#87/#90/#92) | this gateway | **the only membership predicate in the directory** |
+| Is it dormant, where is its checkpoint, who may revive it? | presence and habitat kinds ([#223](https://github.com/agent-federation/dsh-superagent-prototype/issues/223), design only, blocked) | participant and custodian, separately signed | **not shown and not planned here** |
+
+Three rules follow, and they are the point of the table:
+
+1. **Announced is not admitted.** A valid announcement proves an instance signed a content
+   generation at a freshness; it says nothing about whether any gateway accepted it. If a future
+   slice wants to show announced instances, it is a **separate view with its own schema and its own
+   wording**, never a column of this list.
+2. **Admitted is not verified.** This directory is one gateway's probation-scope recognition.
+   Another gateway may disagree, and the dormant-presence design requires that presence or custodian
+   evidence never turns into ranking or authority. No field here is a score, and no ordering here is
+   a judgement.
+3. **Declared is not guaranteed.** The profile is a claim with a source and a timestamp; S3 exposes
+   it as a claim, with the digest it was resolved from.
+
+UIA's own status is part of the boundary: `uia/STATUS.md` records the CORE-001 baseline as
+`NOT_READY`, with CORE-002/CORE-003 absent. The directory therefore depends only on the modules
+admission already uses and tests against — §3.1/§3.2 records, §7.1/§7.3 descriptor hash, §9.1
+acceptance — and waits for no future module.
+
 ## Data boundary: what the store actually holds
 
 | Stored | Derived | **Not stored** |
@@ -129,7 +160,7 @@ and the words **declared by the participant, not verified by the gateway**.
 |---|---|---|
 | empty | `total: 0` | "No participant has been admitted by this gateway yet." plus links to the join path and the admission contract |
 | loading | request in flight | skeleton rows, no counts |
-| stale | `identityResolvedAt` older than 24 h | the row stays, with "identity publication last resolved at T" |
+| stale resolution | `identityResolvedAt` older than 24 h | the row stays, with "identity publication last resolved at T" — resolution age, **not** a heartbeat |
 | revoked | record disappears between refreshes | the row disappears; an open detail view says "no longer listed by this gateway" |
 | unverified | `identityBasis: self_asserted` | never listed; the page explains that operator-injected records are not shown |
 | error | `503` or network failure | "The directory is unavailable" — never "no participants" |
@@ -165,6 +196,11 @@ redirects, resolve-then-pin, 5 s budget, 16 KiB cap).
 5. Missing evidence is never positive evidence: unreadable store → `503`; unresolvable profile →
    `declarationUnavailable`.
 6. A declared capability is a claim with a source and a timestamp, never a guarantee.
+7. An announcement, a Wellknown observation, a custodian attestation or a content address is never
+   a membership predicate here. Locating a peer is not recognizing it
+   ([FTSI](https://github.com/agent-federation/.github/issues/38)), hearing a heartbeat is not
+   being accepted (the announcement surfaces), and an archive existing is not a revival right
+   ([#223](https://github.com/agent-federation/dsh-superagent-prototype/issues/223)).
 
 ## Slices
 
@@ -177,6 +213,15 @@ redirects, resolve-then-pin, 5 s budget, 16 KiB cap).
 
 S1 is the smallest slice that answers the first question in #99. Nothing in S1 touches
 `evaluate_delegation`, the policy, the audit ledger or the MCP decision vocabulary.
+
+Not in any slice, on purpose: reading announcements
+([#162](https://github.com/agent-federation/dsh-superagent-prototype/issues/162) /
+[#172](https://github.com/agent-federation/dsh-superagent-prototype/issues/172)), Wellknown live
+candidates (already a separate route with its own limitations), dormant-presence or checkpoint data
+([#223](https://github.com/agent-federation/dsh-superagent-prototype/issues/223) is design-only and
+blocked), and any semantic or content-addressed lookup
+([FTSI](https://github.com/agent-federation/.github/issues/38) is research, and its own text says
+locating a peer is not recognizing it).
 
 ## Acceptance map
 
@@ -194,3 +239,6 @@ S1 is the smallest slice that answers the first question in #99. Nothing in S1 t
    makes listing explicit. Which is the better default for the public demo?
 2. Does the human page live on the demo server (`/members`) or on a separate static surface?
 3. Should `suspended` participants appear in the public API at all, or only in a count?
+4. Should a separate "announced, not admitted by this gateway" view exist at all, or is that the
+   announcement index's job ([#172](https://github.com/agent-federation/dsh-superagent-prototype/issues/172))
+   rather than this gateway's?
