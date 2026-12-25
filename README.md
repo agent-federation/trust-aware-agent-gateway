@@ -125,9 +125,9 @@ a scenario that only logs cannot fail:
   decision reports `state: established`, `winner: none`, and says in
   `limitations` that it does not decide which assessor is authoritative.
 
-## Hosted demo (for judges)
+## Hosted demo — production
 
-> **Demo URL:** <https://gateway.zae.life>
+> **Production URL:** <https://gateway.zae.life>
 >
 > Serverful deployment: one container, pinned Contract Builder and UIA checkouts
 > baked in at the SHAs from `docs/pins.json`, behind a TLS reverse proxy. Every

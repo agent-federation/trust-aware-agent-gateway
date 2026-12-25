@@ -1,7 +1,34 @@
-# Hosted demo: deployment notes (Issue #20)
+# Hosted demo: production deployment notes (Issue #20)
 
-How `https://gateway.zae.life` is deployed, so the next person can rebuild,
-move or debug it without reverse-engineering a running container.
+How the production `https://gateway.zae.life` deployment is built, promoted
+and rolled back, so the next person can rebuild, move or debug it without
+reverse-engineering a running container.
+
+## Environment and promotion
+
+`gateway.zae.life` is the **production** environment for the hosted demo. It is
+not a staging deployment: the public join, admission, discovery and MCP
+surfaces all point here.
+
+There is no separate staging hostname. The candidate container in
+`scripts/deploy.sh` is the pre-production step: it runs on its own port and
+volume, answers the same checks, and the running production is not touched
+until the candidate passes. A future `stage.gateway.zae.life` would need its own
+volume and ledger; that is deferred until there is a concrete need.
+
+Promotion is:
+
+1. build the image from a reviewed `main` commit and record its immutable
+   digest;
+2. require human approval in the CI `production` environment;
+3. on the gateway host, pull that digest and run `scripts/deploy.sh --image
+   <digest>`;
+4. verify the public URL and the ledger chain; on failure, use the rollback
+   command and backup path printed before the switch.
+
+The trust environment passed to the process is still `GATEWAY_ENVIRONMENT=demo`
+(the CORE-000 demo roots); "production" here names the deployment environment,
+not a different trust policy.
 
 ## Why serverful, not serverless
 
