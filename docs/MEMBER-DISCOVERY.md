@@ -120,9 +120,10 @@ Response `200`, `application/json; charset=utf-8`, with `ETag`:
 ```json
 {
   "schemaVersion": "agent-federation/participant-directory/v0",
-  "snapshot": { "records": 1, "latestDecidedAt": 1766660400000 },
+  "snapshot": { "acceptances": 1, "participants": 1, "latestDecidedAt": 1766660400000 },
   "acceptingDomain": "domain:demo.gateway",
-  "total": 1,
+  "totalAcceptances": 1,
+  "totalParticipants": 1,
   "participants": [
     {
       "participantId": "participant:agent.example.com",
@@ -145,14 +146,19 @@ Response `200`, `application/json; charset=utf-8`, with `ETag`:
 
 - `participantId` is **derived** from the publication host under the binding rule, never read from
   a free-form field.
-- `total` counts participants matching the filters, not raw records: a revoked record must not
-  change a public count.
+- **A row is an acceptance, not a person.** The gateway recognises identity versions; one
+  participant that re-registered under another `identity_version_id` holds two `ACTIVE`
+  acceptances and appears twice. The directory does not choose a "current" version — that would be
+  a judgement about identity lineage the gateway is not entitled to make. `totalAcceptances` counts
+  the filtered rows; `totalParticipants` counts distinct `participantId`s among them. A revoked
+  record changes both.
 - Ordering is the total order `decided_at DESC, acceptance_id DESC`, and the cursor carries both
   fields. Without the second key, two acceptances decided in the same millisecond could be skipped
   or repeated across pages. There is no other order, no score, no ranking.
-- There is no per-response timestamp. `snapshot` describes the data, so it changes only when the
-  store changes; a per-request `generatedAt` inside the ETag preimage would make every response a
-  new entity and `If-None-Match` could never return `304`.
+- There is no per-response timestamp. `snapshot` describes the data (`acceptances`,
+  `participants`, `latestDecidedAt`), so it changes only when the store changes; a per-request
+  `generatedAt` inside the ETag preimage would make every response a new entity and
+  `If-None-Match` could never return `304`.
 - The `200` body is served as **RFC 8785 canonical bytes** (`canonicalizeToBytes`, `src/canonical.ts`),
   and the `ETag` is the SHA-256 of exactly those bytes, emitted in strong form, quoted, per selected
   representation (path, `limit`, `cursor`). `If-None-Match` is evaluated with **weak** comparison
@@ -221,6 +227,10 @@ the smallest honest act.
 `GET /members` — a plain static page beside the existing demo page (`public/`, no build step) that
 fetches S1. Each row: participant id, home domain, accepted date, identity basis, publication link,
 and the words **declared by the participant, not verified by the gateway**.
+
+Rows are grouped by `participantId` for display only: a group is ordered by its newest acceptance
+and each acceptance keeps its own line and date. The page never marks one version as current and
+never merges two acceptances into one row, so the grouping cannot be read as a ranking.
 
 | State | Trigger | What the page shows |
 |---|---|---|
@@ -302,12 +312,14 @@ against the acceptance; it must be labelled and must not set `declared: true`.
 8. The membership list carries no declaration fields, and the declarations representation carries no
    membership rule of its own: it is computed over the admitted set S1 defines. This is
    `INV-SURFACES-NOT-MERGED` applied to the API shape itself.
+9. The directory never selects a current identity version. Two active acceptances for one
+   participant are two records with two dates, and the page shows them that way.
 
 ## Slices
 
 | Slice | Scope | Tests | Write path |
 |---|---|---|---|
-| **S1** | `GET /federation/participants` over the store: resolved + non-terminal only, keyset pagination, canonical bytes + ETag/304, `503 directory_unavailable` with the static error shape | route and page tests over a temporary store: empty, single, revoked, unreadable, cursor walk without duplicates, ETag round trip, `snapshot` stability across identical requests | no semantic write |
+| **S1** | `GET /federation/participants` over the store: resolved + non-terminal only, keyset pagination, canonical bytes + ETag/304, `503 directory_unavailable` with the static error shape | route and page tests over a temporary store: empty, single, one participant with two active versions (`totalAcceptances: 2`, `totalParticipants: 1`), revoked, unreadable, cursor walk without duplicates, ETag round trip, `snapshot` stability across identical requests | no semantic write |
 | **S2** | `GET /members` page over S1, the six states above | route test for the page; the S1 contract stays the only data source | no |
 | **S3** | `GET /federation/participants/declarations` with identity re-resolution, `profile_ref` binding, bounded fan-out and cache; optional MCP wrapper | envelope reuse, digest-mismatch → `declarationUnavailable`, cache keyed by reference, fan-out cap | no |
 | **S4a** | `visibility: public \| unlisted` on registration, default `unlisted`, persisted as append-only local metadata in `visibility.jsonl` (never on the §9.1 record, never in the v2 signature) | admission tests: default unlisted, explicit public, record shape unchanged | yes — first write path |
