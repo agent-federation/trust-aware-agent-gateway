@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Members — Trust-aware Agent Gateway</title>
+    <meta
+      name="description"
+      content="The participants this gateway has admitted, read live from its own acceptance directory. One row is one acceptance, not one person, and no version is marked current."
+    />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <a class="skip" href="#members-app">Skip to the directory</a>
+    <header class="masthead">
+      <div class="wrap">
+        <p class="eyebrow">Agent Stack 48 · member directory</p>
+        <h1>Members</h1>
+        <p class="lede">
+          Participants this gateway has admitted, read live from its own
+          <code>GET /federation/participants</code> directory. One row is an
+          <strong>acceptance</strong>, not a person: a participant that re-registered under another identity
+          version appears twice, each acceptance keeps its own date, and no version is marked current. There is
+          no ranking, score or trust verdict here.
+        </p>
+        <p class="members-nav"><a href="/">← Delegation demo</a></p>
+      </div>
+    </header>
+
+    <main class="wrap" id="main">
+      <section aria-labelledby="members-title">
+        <h2 id="members-title">Local acceptances</h2>
+        <p class="hint">
+          One gateway's local view. Nothing on this page writes, ranks or chooses a target; if the directory
+          cannot be read, the page says so instead of showing an empty list.
+        </p>
+        <div id="members-app" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <footer class="wrap foot">
+      <p>
+        Source: <a href="https://github.com/agent-federation/trust-aware-agent-gateway">trust-aware-agent-gateway</a>
+        · <a href="/federation/participants">directory JSON</a>
+        · <a href="/federation/participants/declarations">declarations JSON</a>
+        · <a href="/.well-known/agent-card.json">agent card</a>
+      </p>
+    </footer>
+    <script src="/members.js" type="module"></script>
+  </body>
+</html>

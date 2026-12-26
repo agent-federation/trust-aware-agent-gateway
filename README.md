@@ -209,6 +209,7 @@ says `error` instead of a startup that says why.
 | `GET /.well-known/agent-federation/profile.json` | the gateway's own Participant Profile v0 declaration (`role: gateway`; claims, not grants) |
 | `GET /federation/participants` | read-only member directory over the local acceptance store (Issue #118). A row is an **acceptance**, not a person: a participant with two active identity versions appears twice and no version is marked current. Lists `identity_basis: resolved` + non-terminal records only; keyset pagination over `(decided_at, acceptance_id)`, canonical JCS body with a strong `ETag` and weak `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`. An unreadable store is `503 directory_unavailable`, never an empty list. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
 | `GET /federation/participants/declarations` | capability/role declarations over the **same** acceptance rows, bound to the accepted identity version (Issue #122): re-resolve `identity.json`, compare its digest with the stored one, resolve the descriptor's `profile_ref`, fetch `profile.json` and compare its canonical hash. A declaration that cannot be bound is `declarationUnavailable` with a reason — never a claim dressed as verified, never "capability absent". ≤20 rows, 4 in flight, 15 s budget, 300 s positive-only cache; `?capability=` / `?role=` filter **after** resolution within a page. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
+| `GET /members` | the human page for the same local acceptances, served from `public/members.html` (Issue #121). A static page with no build step that fetches only `GET /federation/participants`; rows are grouped by participant **for display only**, every acceptance keeps its own line and date, no version is marked current. The six design states are implemented: empty (the default after a redeploy), loading, stale resolution (age, not a heartbeat), revoked detail, not listed, and error (503/network never reads as "no participants"). Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
 | `GET /healthz` | liveness and the deployed package version, read from `package.json` (Issue #126) |
 
 Cross-origin API calls are refused (same-origin only), the page ships with a
@@ -504,6 +505,11 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
   `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`, and the standing
   limitations in the payload. An unreadable store is `503`, never an empty directory. Design:
   [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md);
+- `GET /members` — the human face of that directory (Issue #121): a static page that reads the
+  endpoint above and nothing else. It groups acceptances by participant for display only, says
+  "declared by the participant, not verified by the gateway", keeps stale rows with their
+  resolution age, and turns a failed read into "The directory is unavailable" rather than an empty
+  list;
 - a local operator CLI: `bun scripts/admission.ts list` / `revoke --id ... --reason ...`.
 - `GET /federation/participants/declarations` — declared role, capability ids and interfaces for the
   same rows, each **bound** to its accepted identity version (Issue #122). A row whose publication no

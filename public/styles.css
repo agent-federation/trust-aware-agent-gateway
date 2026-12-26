@@ -314,6 +314,137 @@ td code { font-size: 0.82rem; }
   max-height: 400px;
 }
 
+/* ---- member directory (/members, Issue #121) --------------------------- */
+
+.members-link {
+  margin: 1.25rem 0 0;
+}
+
+.members-link a {
+  color: var(--ink);
+}
+
+.member-counts {
+  font-weight: 600;
+}
+
+.member-note,
+.member-home {
+  margin: 0.25rem 0 1rem;
+  color: var(--ink-muted);
+  font-size: 0.95rem;
+}
+
+.member-group {
+  border-top: 1px solid var(--rule);
+  padding: 1rem 0;
+}
+
+.member-group h2 {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 1rem;
+  word-break: break-all;
+}
+
+details.member {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+  background: var(--paper-2);
+}
+
+details.member summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  align-items: baseline;
+}
+
+.member-domain {
+  font-family: var(--mono);
+  font-size: 0.9rem;
+  word-break: break-all;
+}
+
+.member-version {
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--paper-2);
+}
+
+.member-group-note {
+  margin: 0.25rem 0 0.75rem;
+  color: var(--ink-muted);
+  font-size: 0.9rem;
+}
+
+.member-date,
+.member-basis {
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+}
+
+.member-detail dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0.75rem 0;
+}
+
+.member-detail dt {
+  font-weight: 600;
+}
+
+.member-detail dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.member-disclaimer {
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+  font-style: italic;
+  margin: 0;
+}
+
+.member-stale {
+  color: var(--review);
+  font-size: 0.85rem;
+  margin: 0 0 0.25rem;
+}
+
+.member-skeleton {
+  height: 1.5rem;
+  max-width: 32rem;
+  margin: 0.5rem 0;
+  border-radius: var(--radius);
+  background: var(--rule);
+}
+
+.member-empty,
+.member-error {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  padding: 1rem;
+  background: var(--paper-2);
+}
+
+.member-not-listed {
+  color: var(--ink-muted);
+  font-size: 0.9rem;
+}
+
+.member-limitations {
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+}
+
 /* ---- print ------------------------------------------------------------- */
 @media print {
   body { background: #fff; color: #000; background-image: none; font-size: 11pt; }

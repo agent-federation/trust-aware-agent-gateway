@@ -381,6 +381,41 @@ const HTML_HEADERS = {
   "x-frame-options": "DENY",
 } as const;
 
+const JS_HEADERS = {
+  "content-type": "text/javascript; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
+const CSS_HEADERS = {
+  "content-type": "text/css; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
+const SVG_HEADERS = {
+  "content-type": "image/svg+xml",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
+/**
+ * Exact-path static files. Nothing else under `public/` is reachable, and the
+ * member directory (Issue #121) uses the same table as the demo page instead of
+ * a second copy of the same route boilerplate.
+ */
+const STATIC_FILES: Readonly<
+  Record<string, { readonly file: string; readonly headers: Record<string, string> }>
+> = {
+  "/": { file: "index.html", headers: HTML_HEADERS },
+  "/index.html": { file: "index.html", headers: HTML_HEADERS },
+  "/app.js": { file: "app.js", headers: JS_HEADERS },
+  "/styles.css": { file: "styles.css", headers: CSS_HEADERS },
+  "/favicon.svg": { file: "favicon.svg", headers: SVG_HEADERS },
+  "/members": { file: "members.html", headers: HTML_HEADERS },
+  "/members.js": { file: "members.js", headers: JS_HEADERS },
+};
+
 function json(status: number, value: unknown, extra: Record<string, string> = {}): HttpResult {
   return { status, body: JSON.stringify(value), headers: { ...JSON_HEADERS, ...extra } };
 }
@@ -1319,47 +1354,13 @@ export function createHandler(
     }
 
     try {
-      if (route === "/" || route === "/index.html") {
+      const staticFile = STATIC_FILES[route];
+      if (staticFile !== undefined) {
         if (method !== "GET" && method !== "HEAD") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
         }
-        const page = Bun.file(path.join(PUBLIC_DIR, "index.html"));
-        return new Response(page, { headers: { ...HTML_HEADERS } });
-      }
-      if (route === "/app.js") {
-        if (method !== "GET" && method !== "HEAD") {
-          return toResponse(failure(405, "method_not_allowed", "GET only."));
-        }
-        return new Response(Bun.file(path.join(PUBLIC_DIR, "app.js")), {
-          headers: {
-            "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
-        });
-      }
-      if (route === "/styles.css") {
-        if (method !== "GET" && method !== "HEAD") {
-          return toResponse(failure(405, "method_not_allowed", "GET only."));
-        }
-        return new Response(Bun.file(path.join(PUBLIC_DIR, "styles.css")), {
-          headers: {
-            "content-type": "text/css; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
-        });
-      }
-      if (route === "/favicon.svg") {
-        if (method !== "GET" && method !== "HEAD") {
-          return toResponse(failure(405, "method_not_allowed", "GET only."));
-        }
-        return new Response(Bun.file(path.join(PUBLIC_DIR, "favicon.svg")), {
-          headers: {
-            "content-type": "image/svg+xml",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
+        return new Response(Bun.file(path.join(PUBLIC_DIR, staticFile.file)), {
+          headers: { ...staticFile.headers },
         });
       }
       if (route === "/api/scenarios") {
