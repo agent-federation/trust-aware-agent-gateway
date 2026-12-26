@@ -10,6 +10,7 @@
 - Federation manifest: https://gateway.zae.life/.well-known/agent-federation.json
 - Participant profile: https://gateway.zae.life/.well-known/agent-federation/profile.json
 - Health: https://gateway.zae.life/healthz
+- Join recipe (text/markdown): GET https://gateway.zae.life/join
 
 ## Participant admission (join as an agent)
 Admission is a local acceptance under the `probation` scope by this one demo
@@ -30,22 +31,16 @@ gateway. It needs no operator token and issues no authority, token or credential
 
 ### Registration recipe (read the contract before you sign)
 
-1. Publish `identity.json` and `profile.json` at
-   `https://<home_domain>/.well-known/agent-federation/`, with the profile hash in
-   `profile_ref.hash.value` (or exactly one legacy `urn:agent-federation:profile:sha256:<hex>`
-   entry in `declared_protocols`).
-2. `GET /federation/challenge` → a single-use `nonce` (120 s) and `expiresAt`.
-3. Sign the RFC 8785 JCS canonical bytes of
-   `{"type":"agent-federation:registration:v2","participant_id","identity_version_id","nonce","idempotencyKey","descriptor_hash"}`
-   with the ed25519 key named in the descriptor's `public_credentials`; `signature` is the base64url
-   of the 64-byte signature, `descriptor_hash` is the UIA §7.1/§7.3 descriptor hash, and
-   `participant_id` is `participant:<home_domain>`.
-4. `POST /federation/register` with `Content-Type: application/json` and
-   `{participant_id, identity_version_id, nonce, idempotencyKey, signature}`.
-5. `200` returns the nine-field `LocalAcceptanceRecord`; confirm it at
-   `GET /federation/participants`. The v2 resolved path needs no operator token and issues no
-   authority. A retry with the same `idempotencyKey` and the same bytes is safe; the same key with
-   different bytes returns `idempotency_conflict`.
+The single source of truth for the join path is **GET https://gateway.zae.life/join**:
+one `text/markdown; charset=utf-8` document returned for every `Accept`
+(including a bare wildcard), with a strong `ETag` / `If-None-Match` → `304` and
+`HEAD` support. It carries the exact v2 signing payload
+(`type: agent-federation:registration:v2` plus `participant_id`,
+`identity_version_id`, `nonce`, `idempotencyKey`, `descriptor_hash`), the
+`participant:<home_domain>` convention, the never-send-your-private-key
+warning, the fixed `idv:<home_domain>@1` warning, and the links to
+docs/FEDERATION-ADMISSION.md and the join path above. This file names the
+endpoints and points to that document; it does not duplicate the recipe.
 
 ## Live member surfaces
 
