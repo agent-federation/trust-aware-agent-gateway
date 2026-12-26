@@ -65,6 +65,8 @@ import {
   ParticipantDeclarationResolver,
   parseParticipantDeclarationsQuery,
   renderParticipantDeclarationsText,
+  type SerializedParticipantDeclarations,
+  serializeParticipantDeclarationsPage,
 } from "./participantDeclarations.js";
 import {
   buildParticipantDirectoryPage,
@@ -1603,24 +1605,43 @@ export function createHandler(
         if (method !== "GET" && method !== "HEAD") {
           return toResponse(failure(405, "method_not_allowed", "GET and HEAD only."));
         }
+        let serialized: SerializedParticipantDeclarations;
         try {
           const representation = selectApiRepresentation(url.searchParams, request.headers.get("accept"));
           const query = parseParticipantDeclarationsQuery(url.searchParams);
           const page = await declarationResolver.page(query);
-          return negotiatedResponse({
-            method,
-            ifNoneMatch: request.headers.get("if-none-match"),
-            body:
-              representation === "markdown" ? renderParticipantDeclarationsText(page) : JSON.stringify(page),
-            contentType:
-              representation === "markdown" ? MARKDOWN_CONTENT_TYPE : "application/json; charset=utf-8",
-            cacheControl: "no-store",
-          });
+          if (representation === "markdown") {
+            return negotiatedResponse({
+              method,
+              ifNoneMatch: request.headers.get("if-none-match"),
+              body: renderParticipantDeclarationsText(page),
+              contentType: MARKDOWN_CONTENT_TYPE,
+              cacheControl: "no-store",
+            });
+          }
+          // HEAD still resolves the page (same bounded fan-out and cache as
+          // GET). It is a freshness check with a stable ETag, not a cheap one.
+          serialized = serializeParticipantDeclarationsPage(page);
         } catch (error) {
           const handled = memberSurfaceFailure(error);
           if (handled !== null) return handled;
           throw error;
         }
+        if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: { etag: serialized.etag, "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL },
+          });
+        }
+        const headers = {
+          ...JSON_HEADERS,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(serialized.body.byteLength),
+          etag: serialized.etag,
+          "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+          vary: "accept",
+        };
+        return new Response(method === "HEAD" ? null : serialized.body, { status: 200, headers });
       }
       // Streamable-HTTP MCP surface (same tools as the stdio server).
       //

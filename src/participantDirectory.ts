@@ -31,14 +31,40 @@ export const PARTICIPANT_DIRECTORY_CACHE_CONTROL = "public, max-age=60, must-rev
  * Shipped with every response, not only in the documentation: the payload has
  * to carry its own limitations (see the repository convention on honest public
  * texts).
+ *
+ * Each limitation carries a stable id beside its prose so an agent can match
+ * on a closed vocabulary while the wording stays free to change. The pair is
+ * built from one ordered list, so the arrays cannot drift out of alignment.
  */
-export const PARTICIPANT_DIRECTORY_LIMITATIONS: readonly string[] = [
-  "One gateway's local view: these are local acceptance records, not a federation-wide registry.",
-  "A listed participant was accepted under context_scope probation; another gateway may disagree, and its disagreement is not an error.",
-  "A row is an acceptance, not a person: a participant with two active identity versions appears twice and no version is marked current.",
-  "Visibility is derived from identity_basis, not consented; self_asserted records are not listed.",
-  "Ordering is recency only. There is no ranking, score or trust verdict here.",
-];
+const DIRECTORY_LIMITATIONS = [
+  {
+    id: "one_gateway_local_view",
+    text: "One gateway's local view: these are local acceptance records, not a federation-wide registry.",
+  },
+  {
+    id: "local_probation_acceptance",
+    text: "A listed participant was accepted under context_scope probation; another gateway may disagree, and its disagreement is not an error.",
+  },
+  {
+    id: "row_is_acceptance_not_person",
+    text: "A row is an acceptance, not a person: a participant with two active identity versions appears twice and no version is marked current.",
+  },
+  {
+    id: "visibility_basis_derived_not_consented",
+    text: "Visibility is derived from identity_basis, not consented; self_asserted records are not listed.",
+  },
+  {
+    id: "recency_order_no_ranking",
+    text: "Ordering is recency only. There is no ranking, score or trust verdict here.",
+  },
+] as const satisfies readonly { readonly id: string; readonly text: string }[];
+
+export type ParticipantDirectoryLimitationId = (typeof DIRECTORY_LIMITATIONS)[number]["id"];
+export const PARTICIPANT_DIRECTORY_LIMITATIONS: readonly string[] = DIRECTORY_LIMITATIONS.map(
+  (entry) => entry.text,
+);
+export const PARTICIPANT_DIRECTORY_LIMITATION_IDS: readonly ParticipantDirectoryLimitationId[] =
+  DIRECTORY_LIMITATIONS.map((entry) => entry.id);
 
 export interface ParticipantDirectoryRow {
   readonly participantId: string;
@@ -69,6 +95,8 @@ export interface ParticipantDirectoryPage {
   readonly participants: readonly ParticipantDirectoryRow[];
   readonly nextCursor: string | null;
   readonly limitations: readonly string[];
+  /** Stable ids aligned 1:1 with `limitations[]`, in the same order. */
+  readonly limitationIds: readonly ParticipantDirectoryLimitationId[];
 }
 
 export interface ParticipantDirectoryCursor {
@@ -235,6 +263,7 @@ export function buildParticipantDirectoryPage(
         ? encodeCursor({ decidedAt: last.acceptedAt, acceptanceId: last.acceptanceId })
         : null,
     limitations: [...PARTICIPANT_DIRECTORY_LIMITATIONS],
+    limitationIds: [...PARTICIPANT_DIRECTORY_LIMITATION_IDS],
   };
 }
 

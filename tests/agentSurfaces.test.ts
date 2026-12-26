@@ -108,6 +108,7 @@ const declarationsPage: ParticipantDeclarationsPage = {
   ],
   nextCursor: null,
   limitations: ["One gateway's local view.", "declarationUnavailable means could not establish."],
+  limitationIds: ["one_gateway_local_view", "declaration_is_claim_not_guarantee"] as const,
 };
 
 const fakeResolver = {
@@ -324,6 +325,7 @@ describe("text renderers are pure and deterministic", () => {
         },
       ],
       limitations: ["limitation one"],
+      limitationIds: ["one_gateway_local_view"] as const,
     };
     expect(renderParticipantDirectoryText(page)).toBe(renderParticipantDirectoryText(page));
     expect(renderParticipantDeclarationsText(declarationsPage)).toBe(

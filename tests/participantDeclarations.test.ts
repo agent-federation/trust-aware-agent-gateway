@@ -20,11 +20,14 @@ import { createHandler } from "../src/demoServer.js";
 import { IDENTITY_PUBLICATION_FORMAT, parseIdentityPublication } from "../src/identityPublication.js";
 import {
   type DeclarationUia,
+  PARTICIPANT_DECLARATIONS_CACHE_TTL_MS,
   PARTICIPANT_DECLARATIONS_DEFAULT_LIMIT,
+  PARTICIPANT_DECLARATIONS_LIMITATION_IDS,
   PARTICIPANT_DECLARATIONS_MAX_LIMIT,
   PARTICIPANT_DECLARATIONS_SCHEMA_VERSION,
   ParticipantDeclarationResolver,
   parseParticipantDeclarationsQuery,
+  serializeParticipantDeclarationsPage,
 } from "../src/participantDeclarations.js";
 import { ParticipantDirectoryError } from "../src/participantDirectory.js";
 import { canonicalProfileFromBytes, profileBytesOf } from "../src/participantProfile.js";
@@ -259,6 +262,7 @@ describe("declarations: binding", () => {
       binding: null,
       declarationUnavailable: "identity_publication_mismatch",
     });
+    expect(page.declarations[0]).not.toHaveProperty("resolvedAt");
   });
 
   test("a profile whose canonical hash differs from the descriptor reference is unavailable", async () => {
@@ -358,11 +362,11 @@ describe("declarations: bounds, filters and page shape", () => {
 });
 
 describe("declarations: route", () => {
-  function handlerWith(store: AdmissionStore) {
+  function handlerDetailsWith(store: AdmissionStore, options: ResolverOptions = {}) {
     const dir = mkdtempSync(path.join(tmpdir(), "tagw-declarations-"));
     temporaryDirs.push(dir);
-    const { resolver } = resolverWith(store);
-    return createHandler(
+    const { resolver, counts } = resolverWith(store, options);
+    const handler = createHandler(
       {
         cbRepoRoot: "/pins/contract-builder",
         uiaRoot: "/pins/uia",
@@ -371,6 +375,11 @@ describe("declarations: route", () => {
       },
       { admissionStore: store, declarationResolver: resolver },
     );
+    return { handler, counts, resolver };
+  }
+
+  function handlerWith(store: AdmissionStore, options: ResolverOptions = {}) {
+    return handlerDetailsWith(store, options).handler;
   }
 
   function request(pathname: string, init: RequestInit = {}): Request {
@@ -417,5 +426,140 @@ describe("declarations: route", () => {
     expect(JSON.parse(text)).toEqual({
       error: { code: "directory_unavailable", message: "The participant directory is unavailable." },
     });
+  });
+
+  test("limitationIds align 1:1 with limitations and use the closed vocabulary", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store);
+    const response = await handlerWith(store)(request("/federation/participants/declarations"));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { limitations: string[]; limitationIds: string[] };
+    expect(body.limitationIds).toEqual([...PARTICIPANT_DECLARATIONS_LIMITATION_IDS]);
+    expect(body.limitationIds).toHaveLength(body.limitations.length);
+    expect(body.limitationIds).toEqual(
+      expect.arrayContaining([
+        "declaration_is_claim_not_guarantee",
+        "one_gateway_local_view",
+        "recency_order_no_ranking",
+      ]),
+    );
+  });
+
+  test("the declarations body is canonical JCS bytes and its ETag is stable", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store);
+    const { resolver } = resolverWith(store);
+    const page = await resolver.page(query());
+    const first = serializeParticipantDeclarationsPage(page);
+    const second = serializeParticipantDeclarationsPage(page);
+    expect(second.etag).toBe(first.etag);
+    expect(first.etag).toBe(`"${new Bun.CryptoHasher("sha256").update(first.body).digest("hex")}"`);
+    const text = new TextDecoder().decode(first.body);
+    expect(JSON.parse(text)).toEqual(JSON.parse(JSON.stringify(page)));
+    expect(text.startsWith('{"declarations":')).toBe(true);
+    expect(text.includes("\n")).toBe(false);
+  });
+
+  test("two consecutive GETs are byte-identical with the same ETag and resolvedAt; a new resolution changes them", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store);
+    let clock = DECIDED_AT;
+    const { handler, counts } = handlerDetailsWith(store, { now: () => clock });
+
+    const first = await handler(request("/federation/participants/declarations"));
+    expect(first.status).toBe(200);
+    expect(first.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(first.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+    const firstEtag = first.headers.get("etag");
+    expect(firstEtag).toMatch(/^"[0-9a-f]{64}"$/);
+    const firstBytes = new Uint8Array(await first.arrayBuffer());
+    const firstBody = JSON.parse(new TextDecoder().decode(firstBytes)) as {
+      declarations: { resolvedAt?: number }[];
+    };
+    expect(firstBody.declarations[0]?.resolvedAt).toBe(DECIDED_AT);
+    expect(counts.profile).toBe(1);
+
+    // A later request while the cache entry is still live serves that entry:
+    // resolvedAt is the resolution instant, not the request instant.
+    clock = DECIDED_AT + 1_000;
+    const second = await handler(request("/federation/participants/declarations"));
+    expect(second.status).toBe(200);
+    expect(second.headers.get("etag")).toBe(firstEtag);
+    const secondBytes = new Uint8Array(await second.arrayBuffer());
+    expect(secondBytes).toEqual(firstBytes);
+    const secondBody = JSON.parse(new TextDecoder().decode(secondBytes)) as {
+      declarations: { resolvedAt?: number }[];
+    };
+    expect(secondBody.declarations[0]?.resolvedAt).toBe(DECIDED_AT);
+    expect(counts.profile).toBe(1);
+
+    // Once the cache entry expires, a fresh resolution records a new instant
+    // and the bytes and ETag change with it.
+    clock = DECIDED_AT + PARTICIPANT_DECLARATIONS_CACHE_TTL_MS + 1;
+    const third = await handler(request("/federation/participants/declarations"));
+    expect(third.status).toBe(200);
+    expect(third.headers.get("etag")).not.toBe(firstEtag);
+    const thirdBody = (await third.json()) as { declarations: { resolvedAt?: number }[] };
+    expect(thirdBody.declarations[0]?.resolvedAt).toBe(clock);
+    expect(counts.profile).toBe(2);
+  });
+
+  test("If-None-Match with the current ETag returns 304 with no body", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store);
+    const handler = handlerWith(store);
+    const first = await handler(request("/federation/participants/declarations"));
+    const etag = first.headers.get("etag") ?? "";
+    expect(etag).toMatch(/^"[0-9a-f]{64}"$/);
+    for (const condition of [etag, `W/${etag}`, `"other", W/${etag}`, "*"]) {
+      const conditional = await handler(
+        request("/federation/participants/declarations", {
+          headers: { "if-none-match": condition },
+        }),
+      );
+      expect(conditional.status).toBe(304);
+      expect(await conditional.text()).toBe("");
+      expect(conditional.headers.get("etag")).toBe(etag);
+    }
+    const mismatch = await handler(
+      request("/federation/participants/declarations", {
+        headers: { "if-none-match": '"other"' },
+      }),
+    );
+    expect(mismatch.status).toBe(200);
+  });
+
+  test("HEAD has the same headers as GET with an empty body, still resolves, and other methods are 405", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store);
+    const getResponse = await handlerWith(store)(request("/federation/participants/declarations"));
+    expect(getResponse.status).toBe(200);
+    // x-request-id is per-request correlation, not representation metadata.
+    const stableHeaders = (response: Response): Record<string, string> =>
+      Object.fromEntries([...response.headers].filter(([name]) => name !== "x-request-id"));
+    const getHeaders = stableHeaders(getResponse);
+    await getResponse.arrayBuffer();
+    const getEtag = getResponse.headers.get("etag");
+
+    const headDetails = handlerDetailsWith(store);
+    const head = await headDetails.handler(
+      request("/federation/participants/declarations", { method: "HEAD" }),
+    );
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    expect(head.headers.get("etag")).toBe(getEtag);
+    // Including content-length, so HTTP GET and HEAD carry the same metadata.
+    expect(stableHeaders(head)).toEqual(getHeaders);
+    expect(head.headers.get("content-length")).toBe(String(getHeaders["content-length"]));
+    // HEAD resolves the page just like GET: bounded work, not a shortcut.
+    expect(headDetails.counts.identity).toBe(1);
+    expect(headDetails.counts.profile).toBe(1);
+
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      const response = await headDetails.handler(
+        request("/federation/participants/declarations", { method }),
+      );
+      expect(response.status).toBe(405);
+    }
   });
 });
