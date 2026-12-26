@@ -57,7 +57,7 @@ const DIRECTORY_LIMITATIONS = [
   },
   {
     id: "pre_field_visibility_basis_derived",
-    text: "Records admitted before the visibility field existed keep basis-derived visibility: resolved records are listed and self_asserted records are not.",
+    text: "Records admitted before the visibility field existed keep basis-derived visibility unless the participant opted out: resolved records are listed and self_asserted records are not.",
   },
   {
     id: "recency_order_no_ranking",

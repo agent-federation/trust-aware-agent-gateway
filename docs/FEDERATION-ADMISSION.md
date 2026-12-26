@@ -1,11 +1,13 @@
-# Participant admission registry (Slices 1-4a, verifier-only)
+# Participant admission registry (Slices 1-4b, verifier-only)
 
-Implementation of Issues #87 (Slice 1), #90 (Slice 2), #92 (Slice 3) and #123
-(Slice 4a, registration-time visibility), following the design decision
+Implementation of Issues #87 (Slice 1), #90 (Slice 2), #92 (Slice 3), #123
+(Slice 4a, registration-time visibility) and #124 (Slice 4b, participant
+opt-out), following the design decision
 recorded in Issue #89 and the admission registry design in Issue #86. Slice 3
 adopts UIA-CORE-001 Rev 0.4.0 `profile_ref` and Projection v2 while keeping
 the legacy profile URN alias for its deprecation window. Slice 4a adds local
-registration-time visibility metadata without extending the signed statement. The alias end condition is the next major revision of UIA-CORE-001
+registration-time visibility metadata, and Slice 4b adds participant opt-out; both stay
+local metadata without extending the signed statement. The alias end condition is the next major revision of UIA-CORE-001
 after Rev 0.4.0 (the window recorded by UIA-CORE-001 and
 `agent-federation/.github` `specs/participant-profile.md` §1.1); no calendar
 expiry date is fixed.
@@ -299,7 +301,13 @@ v2 resolved path:
    digest, resolution time), the append-only visibility metadata line
    (`visibility` defaults to `unlisted`), and supersede any non-terminal
    previous acceptance for the same `subject_version_id` with exactly one
-   `REVOKED` event.
+   `REVOKED` event. **Exception — participant opt-out (S4b):** when the
+   request is `visibility: "unlisted"` and an ACTIVE acceptance for the same
+   `subject_version_id` already exists, no replacement record and no §9.3
+   event are written; instead `visibility: unlisted` is appended for that
+   acceptance and for every other acknowledged record whose `participant_id`
+   matches (covering older identity versions that supersession would leave
+   ACTIVE).
 
 `idempotencyKey` binds the completed outcome to the exact request: a retry
 with the same key and same bytes returns the same record or refusal without
@@ -510,12 +518,16 @@ JSONL files:
   `identity_publication_url`, `identity_publication_digest`,
   `identity_resolved_at`). It is not a UIA record type and never adds fields to
   the §9.1 record;
-- `visibility.jsonl` — append-only registration-time visibility metadata
+- `visibility.jsonl` — append-only visibility metadata
   (`visibility_id`, `acceptance_id`, `participant_id`, `visibility`) keyed by
   `acceptance_id` (latest wins), with `participant_id` carried for the S4b
-  participant index. It is local gateway metadata supplied in the registration
-  request, not a UIA record type, never a field on the §9.1 record and never in
-  the signed v2 statement; a third party cannot verify it.
+  participant index. Registration-time entries come from the request; an
+  opt-out appends `unlisted` entries for the matching acceptance and for every
+  other acknowledged record with the same `participant_id` (a participant-level
+  hide), skipping records already effectively unlisted so repeats append
+  nothing. It is local gateway metadata, not a UIA record type, never a field
+  on the §9.1 record and never in the signed v2 statement; a third party cannot
+  verify it.
 
 **Commit protocol and recovery.** A logical change (for example a supersession
 that revokes prior acceptances and records the replacement, or an operator
@@ -595,9 +607,23 @@ membership endpoints (`GET /federation/participants` and the declarations view
 derived from it) list only `visibility: public` records once visibility
 metadata exists; records admitted before the field existed keep the
 basis-derived visibility S1 documents (`resolved` and non-terminal listed,
-`self_asserted` not listed) until S4b gives them an opt-out. A limitation on
-every directory response states both facts. `unlisted` is local consent
-metadata, not a deletion: the record remains in the acceptance store.
+`self_asserted` not listed) unless hidden by opt-out. A limitation on every
+directory response states both facts. `unlisted` is local consent metadata,
+not a deletion or revocation: the record remains in the acceptance store and
+its §9.1 form and lifecycle events are untouched.
+
+Participant opt-out (Issue #124, S4b): a participant re-registers on the v2
+resolved path with `visibility: "unlisted"` (the default). When an ACTIVE
+acceptance for the same `subject_version_id` already exists, the gateway
+appends `visibility: unlisted` for that acceptance instead of creating a new
+record or emitting a §9.3 event, and appends a participant-level hide — one
+`visibility: unlisted` entry per every other acknowledged record whose
+`participant_id` matches — so acceptances admitted under older identity
+versions that supersession leaves `ACTIVE` are hidden too. The hide is
+immediate for the next directory read. Repeating the opt-out with fresh
+nonce/idempotency key appends nothing once every matching record is already
+effectively unlisted. The signed v2 statement is unchanged, and the operator
+`revoke` path remains the destructive option.
 
 `discover_agents` adds a top-level `local_acceptances` object (read-only,
 bounded projection) with:
@@ -629,8 +655,8 @@ reporting an empty list.
 - durable nonce/idempotency/cache state across restarts (records, events,
   projection and visibility metadata are durable; challenge, idempotency and
   identity caches are in-process);
-- S4b participant-initiated opt-out for pre-field records, signed visibility
-  (a protocol change), and revocation/deletion through visibility metadata;
+- signed visibility (a protocol change), and revocation/deletion through
+  visibility metadata;
 - rate limiting/quota enforcement (split per Issue #86: edge per-IP limit and
   future per-participant gateway quota).
 
@@ -641,8 +667,10 @@ reporting an empty list.
 content failure matrix, concurrency lock, cap bound, fault-injected store
 recovery, resolved v2 registration, impersonation/binding, caching, projection
 and visibility persistence, registration-time visibility default/public/
-invalid/latest-wins and listing filter, no-token HTTP path, and `profile_ref`
-registration/parity/both-sources rejection on both inline and resolved paths),
+invalid/latest-wins and listing filter, S4b same-version and prior-version
+opt-out with idempotent repeats and unchanged §9.1/§9.3 invariants, no-token
+HTTP path, and `profile_ref` registration/parity/both-sources rejection on both
+inline and resolved paths),
 `tests/identityPublication.test.ts` (publication strict parsing, binding rule,
 `profile_ref`/legacy URN profile-reference extraction and Projection v1/v2
 hash selection),

@@ -492,7 +492,11 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
     record. An optional registration `visibility` (`public | unlisted`, default
     `unlisted`) is recorded as append-only local metadata in `visibility.jsonl`
     beside the acceptance store — never on the §9.1 record and never in the
-    signed v2 statement, so a third party cannot verify it. Bounded positive
+    signed v2 statement, so a third party cannot verify it. Re-registering with
+    `visibility: "unlisted"` opts an existing acceptance out: it appends
+    `unlisted` for the same `subject_version_id` and a participant-level hide
+    covering older identity versions, without a new record or lifecycle event;
+    repeats append nothing. Bounded positive
     resolution cache 300 s, bounded
     negative cache 60 s; all publication fetch/classification failures and
     unreachable/unknown domains surface to callers as `identity_fetch_failed`
@@ -525,7 +529,8 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
   [docs/MEMBER-DISCOVERY.md](docs/MEMBER-DISCOVERY.md) (#99): the JSON page, the
   human view, the capability query and the visibility rule. Post-field
   registrations are listed only with `visibility: public`; records admitted
-  before the field keep the S1 basis-derived rule.
+  before the field keep the S1 basis-derived rule unless the participant opts
+  out.
 
 `probation` is the only scope; `did:web`, portable attestations,
 `member`/`trusted`, multi-gateway convergence and rate-limit enforcement are out

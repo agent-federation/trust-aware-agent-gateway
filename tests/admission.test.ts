@@ -53,6 +53,7 @@ import type { IdentityFetchResult, ProfileFetchResult } from "../src/federationF
 import { IDENTITY_PUBLICATION_PATH } from "../src/federationFetch.js";
 import { IDENTITY_PUBLICATION_FORMAT } from "../src/identityPublication.js";
 import { createGatewayServer } from "../src/mcpServer.js";
+import { buildParticipantDirectoryPage } from "../src/participantDirectory.js";
 import { canonicalProfileFromBytes, profileBytesOf } from "../src/participantProfile.js";
 import { GATEWAY_DOMAIN } from "../src/registry.js";
 
@@ -2524,7 +2525,11 @@ describe("resolved identity registration (Slice 2)", () => {
   uiaTest("idempotency, positive 300 s cache and negative 60 s cache bound resolution work", async () => {
     const harness = makeHarness();
     const challenge = issueChallenge(harness.registry);
-    const request = makeResolvedRequest({ nonce: challenge.nonce, idempotencyKey: "cache-idempotent" });
+    const request = makeResolvedRequest({
+      nonce: challenge.nonce,
+      idempotencyKey: "cache-idempotent",
+      visibility: "public",
+    });
     const first = await harness.registry.register(request, null);
     expect(first.ok).toBe(true);
     if (!first.ok) return;
@@ -2535,7 +2540,10 @@ describe("resolved identity registration (Slice 2)", () => {
     expect(harness.fetchCalls()).toBe(1);
 
     harness.clock.value = BASE_TIME + 1_000;
-    const second = await registerResolved(harness, { idempotencyKey: "cache-second" });
+    const second = await registerResolved(harness, {
+      idempotencyKey: "cache-second",
+      visibility: "public",
+    });
     expect(second.outcome.ok).toBe(true);
     expect(harness.identityFetchCalls()).toBe(1);
     expect(harness.fetchCalls()).toBe(2);
@@ -2545,7 +2553,10 @@ describe("resolved identity registration (Slice 2)", () => {
     // The positive TTL is 300 s from resolution and is not silently extended
     // by a cache hit; after it expires the publication is fetched again.
     harness.clock.value = BASE_TIME + 1_000 + IDENTITY_POSITIVE_CACHE_TTL_MS;
-    const third = await registerResolved(harness, { idempotencyKey: "cache-third" });
+    const third = await registerResolved(harness, {
+      idempotencyKey: "cache-third",
+      visibility: "public",
+    });
     expect(third.outcome.ok).toBe(true);
     expect(harness.identityFetchCalls()).toBe(2);
 
@@ -2642,11 +2653,19 @@ describe("resolved identity registration (Slice 2)", () => {
     const c2 = issueChallenge(harness.registry);
     const p1 = submitResolved(
       harness.registry,
-      makeResolvedRequest({ nonce: c1.nonce, idempotencyKey: "resolved-concurrent-1" }),
+      makeResolvedRequest({
+        nonce: c1.nonce,
+        idempotencyKey: "resolved-concurrent-1",
+        visibility: "public",
+      }),
     );
     const p2 = submitResolved(
       harness.registry,
-      makeResolvedRequest({ nonce: c2.nonce, idempotencyKey: "resolved-concurrent-2" }),
+      makeResolvedRequest({
+        nonce: c2.nonce,
+        idempotencyKey: "resolved-concurrent-2",
+        visibility: "public",
+      }),
     );
     await Promise.resolve();
     release?.();
@@ -2785,7 +2804,7 @@ describe("registration-time visibility (S4a, Issue #123)", () => {
         });
         const second = await registerResolved(harness, {
           idempotencyKey: "visibility-file-2",
-          visibility: "unlisted",
+          visibility: "public",
         });
         expect(first.outcome.ok).toBe(true);
         expect(second.outcome.ok).toBe(true);
@@ -2803,7 +2822,7 @@ describe("registration-time visibility (S4a, Issue #123)", () => {
         expect(lines[1]).toMatchObject({
           acceptance_id: second.outcome.record.acceptance_id,
           participant_id: RESOLVED_PARTICIPANT_ID,
-          visibility: "unlisted",
+          visibility: "public",
         });
         const records = readFileSync(store.recordsPath, "utf8")
           .trim()
@@ -2896,6 +2915,321 @@ describe("registration-time visibility (S4a, Issue #123)", () => {
       expect(entries).toHaveLength(1);
       expect(entries[0]?.visibility).toBe("public");
       expect(acceptanceViews(reloaded)).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("participant opt-out (S4b, Issue #124)", () => {
+  const pageQuery = { limit: 20, cursor: null } as const;
+  const listing = (store: AdmissionStore) => buildParticipantDirectoryPage(store, pageQuery, GATEWAY_DOMAIN);
+  const readLines = (filePath: string): string[] =>
+    existsSync(filePath)
+      ? readFileSync(filePath, "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+      : [];
+
+  uiaTest("same subject_version_id opt-out appends unlisted metadata without a record or event", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-optout-same-"));
+    try {
+      const store = new FileAdmissionStore(dir);
+      const harness = makeHarness({ store });
+      const first = await registerResolved(harness, {
+        idempotencyKey: "optout-same-public",
+        visibility: "public",
+      });
+      expect(first.outcome.ok).toBe(true);
+      if (!first.outcome.ok) return;
+      expect(listing(store).totalAcceptances).toBe(1);
+      const recordsBefore = store.listRecords();
+      const eventsBefore = store.listEvents();
+      expect(eventsBefore).toHaveLength(0);
+
+      const optOut = await registerResolved(harness, {
+        idempotencyKey: "optout-same-unlisted",
+        visibility: "unlisted",
+      });
+      expect(optOut.outcome.ok).toBe(true);
+      if (!optOut.outcome.ok) return;
+      expect(optOut.outcome.record).toEqual(first.outcome.record);
+      expect(Object.keys(optOut.outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
+
+      // Frozen §9.1 records and §9.3 lifecycle events are untouched.
+      expect(store.listRecords()).toEqual(recordsBefore);
+      expect(store.listEvents()).toEqual(eventsBefore);
+      for (const record of store.listRecords()) {
+        expect(Object.keys(record).sort()).toEqual(ACCEPTANCE_FIELDS);
+      }
+      expect(store.listProjections?.() ?? []).toHaveLength(1);
+
+      const entries = store.listVisibility?.() ?? [];
+      expect(entries).toHaveLength(2);
+      expect(entries[0]).toMatchObject({
+        acceptance_id: first.outcome.record.acceptance_id,
+        participant_id: RESOLVED_PARTICIPANT_ID,
+        visibility: "public",
+      });
+      expect(entries[1]).toMatchObject({
+        acceptance_id: first.outcome.record.acceptance_id,
+        participant_id: RESOLVED_PARTICIPANT_ID,
+        visibility: "unlisted",
+      });
+
+      // Listing reflects the hide immediately after the commit.
+      expect(listing(store).totalAcceptances).toBe(0);
+      expect(listing(store).participants).toEqual([]);
+
+      // Repeating the opt-out with fresh nonce/idempotency key appends nothing.
+      const filesBeforeRepeat = {
+        records: readLines(store.recordsPath),
+        events: readLines(store.eventsPath),
+        projections: readLines(store.projectionsPath),
+        visibility: readLines(store.visibilityPath),
+        transactions: readLines(store.transactionsPath),
+      };
+      harness.clock.value = BASE_TIME + 500;
+      const repeat = await registerResolved(harness, {
+        idempotencyKey: "optout-same-repeat",
+        visibility: "unlisted",
+      });
+      expect(repeat.outcome.ok).toBe(true);
+      if (repeat.outcome.ok) expect(repeat.outcome.record).toEqual(first.outcome.record);
+      expect(readLines(store.recordsPath)).toEqual(filesBeforeRepeat.records);
+      expect(readLines(store.eventsPath)).toEqual(filesBeforeRepeat.events);
+      expect(readLines(store.projectionsPath)).toEqual(filesBeforeRepeat.projections);
+      expect(readLines(store.visibilityPath)).toEqual(filesBeforeRepeat.visibility);
+      expect(readLines(store.transactionsPath)).toEqual(filesBeforeRepeat.transactions);
+      expect(listing(store).totalAcceptances).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  uiaTest(
+    "participant-level hide covers prior identity versions and keeps §9.1 records and events unchanged",
+    async () => {
+      const secondVersion = "idv:resolved.example@2";
+      let publication = publicationBytes(
+        publicationEnvelope(resolvedParticipantRecord(), resolvedDescriptor()),
+      );
+      const harness = makeHarness({
+        fetchIdentityPublication: async (homeDomain) => {
+          if (homeDomain !== RESOLVED_DOMAIN) return { ok: false, reason: "identity_fetch_failed" };
+          return {
+            ok: true,
+            url: `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
+            bytes: publication,
+          };
+        },
+      });
+
+      const first = await registerResolved(harness, {
+        idempotencyKey: "optout-prior-v1",
+        visibility: "public",
+      });
+      expect(first.outcome.ok).toBe(true);
+      if (!first.outcome.ok) return;
+
+      // A different identity version is a new resolved acceptance; the older
+      // version is NOT superseded because supersession is by subject_version_id.
+      const secondDescriptor = resolvedDescriptor({ id: secondVersion });
+      harness.clock.value = BASE_TIME + IDENTITY_POSITIVE_CACHE_TTL_MS + 1_000;
+      publication = publicationBytes(publicationEnvelope(resolvedParticipantRecord(), secondDescriptor));
+      const second = await registerResolved(harness, {
+        identity_version_id: secondVersion,
+        descriptor: secondDescriptor,
+        idempotencyKey: "optout-prior-v2",
+        visibility: "public",
+      });
+      expect(second.outcome.ok).toBe(true);
+      if (!second.outcome.ok) return;
+
+      expect(harness.store.listRecords()).toHaveLength(2);
+      expect(harness.store.listEvents()).toHaveLength(0);
+      expect(listing(harness.store).totalAcceptances).toBe(2);
+      const recordsBefore = harness.store.listRecords();
+      const eventsBefore = harness.store.listEvents();
+      const projectionsBefore = harness.store.listProjections?.() ?? [];
+
+      harness.clock.value += 1_000;
+      const optOut = await registerResolved(harness, {
+        identity_version_id: secondVersion,
+        descriptor: secondDescriptor,
+        idempotencyKey: "optout-prior-unlisted",
+        visibility: "unlisted",
+      });
+      expect(optOut.outcome.ok).toBe(true);
+      if (!optOut.outcome.ok) return;
+      expect(optOut.outcome.record).toEqual(second.outcome.record);
+
+      // §9.1 records, projections and §9.3 events are unchanged.
+      expect(harness.store.listRecords()).toEqual(recordsBefore);
+      expect(harness.store.listEvents()).toEqual(eventsBefore);
+      expect(harness.store.listProjections?.() ?? []).toEqual(projectionsBefore);
+
+      // Same version gets its own unlisted append; the prior version is covered
+      // by the participant-level hide, using its participant_id index.
+      const latest = latestVisibilityByAcceptance(harness.store.listVisibility?.() ?? []);
+      expect(latest.get(first.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
+      expect(latest.get(second.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
+      const index = visibilityByParticipant(harness.store.listVisibility?.() ?? []);
+      expect(index.get(RESOLVED_PARTICIPANT_ID)?.map((entry) => entry.visibility)).toEqual([
+        "unlisted",
+        "unlisted",
+      ]);
+
+      // The directory reflects the participant-level hide immediately.
+      expect(listing(harness.store).totalAcceptances).toBe(0);
+
+      // A repeat appends nothing and returns the same acceptance.
+      const visibilityBeforeRepeat = harness.store.listVisibility?.() ?? [];
+      harness.clock.value += 500;
+      const repeat = await registerResolved(harness, {
+        identity_version_id: secondVersion,
+        descriptor: secondDescriptor,
+        idempotencyKey: "optout-prior-repeat",
+        visibility: "unlisted",
+      });
+      expect(repeat.outcome.ok).toBe(true);
+      if (repeat.outcome.ok) expect(repeat.outcome.record).toEqual(second.outcome.record);
+      expect(harness.store.listRecords()).toEqual(recordsBefore);
+      expect(harness.store.listEvents()).toEqual(eventsBefore);
+      expect(harness.store.listVisibility?.() ?? []).toEqual(visibilityBeforeRepeat);
+    },
+  );
+
+  uiaTest("opting out one participant leaves other participants untouched", async () => {
+    const otherDomain = "other.example";
+    const otherParticipantId = `participant:${otherDomain}`;
+    const otherVersionId = `idv:${otherDomain}@1`;
+    const otherParticipant = participantRecord({ id: otherParticipantId, home_domain: otherDomain });
+    const otherDescriptor = descriptorFor({ id: otherVersionId, participant_id: otherParticipantId });
+    const publications = new Map<string, Uint8Array>([
+      [
+        RESOLVED_DOMAIN,
+        publicationBytes(publicationEnvelope(resolvedParticipantRecord(), resolvedDescriptor())),
+      ],
+      [otherDomain, publicationBytes(publicationEnvelope(otherParticipant, otherDescriptor))],
+    ]);
+    const harness = makeHarness({
+      fetchProfile: async (homeDomain) => {
+        if (homeDomain !== RESOLVED_DOMAIN && homeDomain !== otherDomain) {
+          return { ok: false, reason: "profile_fetch_failed" };
+        }
+        return {
+          ok: true,
+          url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
+          bytes: PROFILE_BYTES,
+        };
+      },
+      fetchIdentityPublication: async (homeDomain) => {
+        const bytes = publications.get(homeDomain);
+        if (bytes === undefined) return { ok: false, reason: "identity_fetch_failed" };
+        return {
+          ok: true,
+          url: `https://${homeDomain}${IDENTITY_PUBLICATION_PATH}`,
+          bytes,
+        };
+      },
+    });
+
+    const first = await registerResolved(harness, {
+      idempotencyKey: "optout-other-a",
+      visibility: "public",
+    });
+    expect(first.outcome.ok).toBe(true);
+    if (!first.outcome.ok) return;
+    const other = await registerResolved(harness, {
+      participant_id: otherParticipantId,
+      identity_version_id: otherVersionId,
+      descriptor: otherDescriptor,
+      idempotencyKey: "optout-other-b",
+      visibility: "public",
+    });
+    expect(other.outcome.ok).toBe(true);
+    if (!other.outcome.ok) return;
+    expect(listing(harness.store).totalAcceptances).toBe(2);
+
+    const optOut = await registerResolved(harness, {
+      idempotencyKey: "optout-other-a-unlisted",
+      visibility: "unlisted",
+    });
+    expect(optOut.outcome.ok).toBe(true);
+
+    const page = listing(harness.store);
+    expect(page.totalAcceptances).toBe(1);
+    expect(page.participants.map((row) => row.acceptanceId)).toEqual([other.outcome.record.acceptance_id]);
+    const latest = latestVisibilityByAcceptance(harness.store.listVisibility?.() ?? []);
+    expect(latest.get(first.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
+    expect(latest.get(other.outcome.record.acceptance_id)?.visibility).toBe("public");
+  });
+
+  uiaTest("a fault while committing a multi-record hide recovers atomically", async () => {
+    const secondVersion = "idv:resolved.example@2";
+    let publication = publicationBytes(
+      publicationEnvelope(resolvedParticipantRecord(), resolvedDescriptor()),
+    );
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-optout-fault-"));
+    try {
+      let failSecondVisibility = false;
+      const store = new FileAdmissionStore(dir, {
+        onBeforeAppend: (boundary) => {
+          if (boundary === "visibility" && failSecondVisibility) {
+            failSecondVisibility = false;
+            throw new Error("injected fault at second visibility append");
+          }
+        },
+      });
+      const harness = makeHarness({
+        store,
+        fetchIdentityPublication: async (homeDomain) => {
+          if (homeDomain !== RESOLVED_DOMAIN) return { ok: false, reason: "identity_fetch_failed" };
+          return {
+            ok: true,
+            url: `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
+            bytes: publication,
+          };
+        },
+      });
+      const first = await registerResolved(harness, {
+        idempotencyKey: "optout-fault-v1",
+        visibility: "public",
+      });
+      expect(first.outcome.ok).toBe(true);
+      if (!first.outcome.ok) return;
+      const secondDescriptor = resolvedDescriptor({ id: secondVersion });
+      harness.clock.value = BASE_TIME + IDENTITY_POSITIVE_CACHE_TTL_MS + 1_000;
+      publication = publicationBytes(publicationEnvelope(resolvedParticipantRecord(), secondDescriptor));
+      const second = await registerResolved(harness, {
+        identity_version_id: secondVersion,
+        descriptor: secondDescriptor,
+        idempotencyKey: "optout-fault-v2",
+        visibility: "public",
+      });
+      expect(second.outcome.ok).toBe(true);
+      if (!second.outcome.ok) return;
+      const recordsBefore = store.listRecords();
+
+      // Fail the second visibility append after the transaction intent landed.
+      failSecondVisibility = true;
+      const failed = await registerResolved(harness, {
+        identity_version_id: secondVersion,
+        descriptor: secondDescriptor,
+        idempotencyKey: "optout-fault-unlisted",
+        visibility: "unlisted",
+      });
+      expect(failed.outcome).toMatchObject({ ok: false, reasons: ["internal_error"] });
+
+      // Reloading replays the intent and completes both unlisted entries.
+      const recovered = new FileAdmissionStore(dir);
+      expect(recovered.listRecords()).toEqual(recordsBefore);
+      expect(recovered.listEvents()).toHaveLength(0);
+      const latest = latestVisibilityByAcceptance(recovered.listVisibility?.() ?? []);
+      expect(latest.get(first.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
+      expect(latest.get(second.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
+      expect(listing(recovered).totalAcceptances).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
