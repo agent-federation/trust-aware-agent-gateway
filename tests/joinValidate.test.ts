@@ -9,7 +9,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { defaultUiaRoot, loadUia, type UiaModule } from "../src/adapters/uiaAdapter.js";
-import { ADMISSION_REFUSAL_REASONS, type AdmissionStore } from "../src/admission.js";
+import { ADMISSION_REFUSAL_REASONS } from "../src/admission.js";
 import { buildJoinInit, generateEd25519KeyPair, type JoinInitSuccess } from "../src/joinInit.js";
 import {
   createJoinRateLimiter,
@@ -34,7 +34,7 @@ import {
   validateJoinDocuments,
 } from "../src/joinValidate.js";
 import { profileBytesOf } from "../src/participantProfile.js";
-import { createTestDemoServer } from "./support/demoServer.js";
+import { createNoTouchTestServer, createTestDemoServer } from "./support/demoServer.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
@@ -257,51 +257,9 @@ describe("join validate: valid document sets", () => {
   });
 
   uiaTest("valid dry-run touches no store, fetches nothing and registers nothing", async () => {
-    const calls = { store: 0, profileFetch: 0, identityFetch: 0 };
-    const throwingStore: AdmissionStore = {
-      commit: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listRecords: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listEvents: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listProjections: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listVisibility: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-    };
-    const { handler, cleanUp } = createTestDemoServer(
+    const { handler, cleanUp, calls } = createNoTouchTestServer(
       { uiaRoot: UIA_ROOT_STRING ?? "/pins/uia" },
-      {
-        logger: () => undefined,
-        admissionNow: () => NOW,
-        admissionStore: throwingStore,
-        joinRateLimiter: createJoinRateLimiter({ capacity: 100_000 }),
-        profileFetch: async () => {
-          calls.profileFetch += 1;
-          throw new Error("profile fetch attempted");
-        },
-        identityPublicationFetch: async () => {
-          calls.identityFetch += 1;
-          throw new Error("identity fetch attempted");
-        },
-        evaluate: async () => {
-          throw new Error("evaluation attempted");
-        },
-        persist: () => {
-          throw new Error("persistence attempted");
-        },
-      },
+      () => NOW,
     );
     try {
       const lint = await handler(validateRequest(lintPayload()));
@@ -310,7 +268,13 @@ describe("join validate: valid document sets", () => {
       const registration = await handler(validateRequest(registrationPayload()));
       expect(registration.status).toBe(200);
       expect(((await registration.json()) as JoinValidateResult).valid).toBe(true);
-      expect(calls).toEqual({ store: 0, profileFetch: 0, identityFetch: 0 });
+      expect(calls).toEqual({
+        store: 0,
+        profileFetch: 0,
+        identityFetch: 0,
+        evaluate: 0,
+        persist: 0,
+      });
     } finally {
       cleanUp();
     }

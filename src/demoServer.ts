@@ -1154,6 +1154,58 @@ export function createHandler(
     return response;
   }
 
+  type JoinPostTransport =
+    | { readonly ok: true; readonly bytes: Uint8Array }
+    | { readonly ok: false; readonly response: Response };
+
+  /**
+   * Shared POST transport boundary for the hosted join routes (`/join/init`
+   * and `/join/validate`): method, shared rate limit, JSON content type and
+   * body byte cap. Both routes draw from the same `joinRateLimiter` instance.
+   */
+  async function readJoinPost(
+    request: Request,
+    method: string,
+    maxBodyBytes: number,
+    rateLimitMessage: string,
+  ): Promise<JoinPostTransport> {
+    if (method !== "POST") {
+      return { ok: false, response: toResponse(failure(405, "method_not_allowed", "POST only.")) };
+    }
+    const rate = joinRateLimiter.take(clientSourceOf(request));
+    if (!rate.allowed) {
+      return {
+        ok: false,
+        response: toResponse(
+          failure(
+            429,
+            "too_many_requests",
+            rateLimitMessage,
+            {},
+            { "retry-after": String(rate.retryAfterSeconds) },
+          ),
+        ),
+      };
+    }
+    const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (mediaType !== "application/json") {
+      return {
+        ok: false,
+        response: toResponse(failure(415, "unsupported_media_type", "Send application/json.")),
+      };
+    }
+    const body = await readBoundedBodyBytes(request, maxBodyBytes);
+    if (!body.ok) {
+      return {
+        ok: false,
+        response: toResponse(
+          failure(413, "request_too_large", `Request body exceeds ${String(maxBodyBytes)} bytes.`),
+        ),
+      };
+    }
+    return { ok: true, bytes: body.bytes };
+  }
+
   async function handleEvaluate(request: Request, requestId: string): Promise<Response> {
     const startedAt = Date.now();
     const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
@@ -1792,36 +1844,14 @@ export function createHandler(
       // publishes anything. It shares the slice 2 limiter instance so both join
       // POST routes draw from one per-source budget.
       if (route === "/join/init") {
-        if (method !== "POST") {
-          return toResponse(failure(405, "method_not_allowed", "POST only."));
-        }
-        const rate = joinRateLimiter.take(clientSourceOf(request));
-        if (!rate.allowed) {
-          return toResponse(
-            failure(
-              429,
-              "too_many_requests",
-              "Too many join init requests from this source; retry later.",
-              {},
-              { "retry-after": String(rate.retryAfterSeconds) },
-            ),
-          );
-        }
-        const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-        if (mediaType !== "application/json") {
-          return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
-        }
-        const body = await readBoundedBodyBytes(request, JOIN_INIT_MAX_BODY_BYTES);
-        if (!body.ok) {
-          return toResponse(
-            failure(
-              413,
-              "request_too_large",
-              `Request body exceeds ${String(JOIN_INIT_MAX_BODY_BYTES)} bytes.`,
-            ),
-          );
-        }
-        const parsed = parseJoinInitBody(body.bytes);
+        const transport = await readJoinPost(
+          request,
+          method,
+          JOIN_INIT_MAX_BODY_BYTES,
+          "Too many join init requests from this source; retry later.",
+        );
+        if (!transport.ok) return transport.response;
+        const parsed = parseJoinInitBody(transport.bytes);
         if (!parsed.ok) {
           return toResponse(failure(400, parsed.error, parsed.message));
         }
@@ -1852,36 +1882,14 @@ export function createHandler(
       // invalid outcomes. Rate limiting runs before body work and is shared
       // with slice 3's POST /join/init.
       if (route === "/join/validate") {
-        if (method !== "POST") {
-          return toResponse(failure(405, "method_not_allowed", "POST only."));
-        }
-        const rate = joinRateLimiter.take(clientSourceOf(request));
-        if (!rate.allowed) {
-          return toResponse(
-            failure(
-              429,
-              "too_many_requests",
-              "Too many join validation requests from this source; retry later.",
-              {},
-              { "retry-after": String(rate.retryAfterSeconds) },
-            ),
-          );
-        }
-        const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-        if (mediaType !== "application/json") {
-          return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
-        }
-        const body = await readBoundedBodyBytes(request, JOIN_VALIDATE_MAX_BODY_BYTES);
-        if (!body.ok) {
-          return toResponse(
-            failure(
-              413,
-              "request_too_large",
-              `Request body exceeds ${String(JOIN_VALIDATE_MAX_BODY_BYTES)} bytes.`,
-            ),
-          );
-        }
-        const parsed = parseJoinValidateBody(body.bytes);
+        const transport = await readJoinPost(
+          request,
+          method,
+          JOIN_VALIDATE_MAX_BODY_BYTES,
+          "Too many join validation requests from this source; retry later.",
+        );
+        if (!transport.ok) return transport.response;
+        const parsed = parseJoinValidateBody(transport.bytes);
         if (!parsed.ok) {
           return toResponse(failure(400, parsed.error, parsed.message));
         }

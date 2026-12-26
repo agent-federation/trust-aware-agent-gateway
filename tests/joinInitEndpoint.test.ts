@@ -10,7 +10,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { defaultUiaRoot, loadUia, type UiaModule } from "../src/adapters/uiaAdapter.js";
-import { AdmissionRegistry, type AdmissionStore, MemoryAdmissionStore } from "../src/admission.js";
+import { AdmissionRegistry, MemoryAdmissionStore } from "../src/admission.js";
 import { checkIdentityBinding, parseIdentityPublication } from "../src/identityPublication.js";
 import {
   buildJoinInit,
@@ -28,7 +28,7 @@ import { createJoinRateLimiter } from "../src/joinRateLimit.js";
 import { signJoinRegistrationStatement } from "../src/joinRegister.js";
 import { parseJoinRequestBody } from "../src/joinRequestBody.js";
 import { canonicalProfileFromBytes, profileBytesOf } from "../src/participantProfile.js";
-import { createTestDemoServer } from "./support/demoServer.js";
+import { createNoTouchTestServer, createTestDemoServer } from "./support/demoServer.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const UIA_ROOT = process.env.GATEWAY_UIA_ROOT ?? defaultUiaRoot(REPO_ROOT);
@@ -120,23 +120,15 @@ async function responseBody(response: Response): Promise<JoinInitResponse> {
 }
 
 function expectNoPrivateKeyFields(value: unknown, label: string): void {
-  const seen = new Set<object>();
-  const visit = (node: unknown, at: string): void => {
-    if (node === null || typeof node !== "object") return;
-    if (seen.has(node)) return;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (let index = 0; index < node.length; index += 1) {
-        visit(node[index], `${at}[${String(index)}]`);
-      }
-      return;
-    }
-    for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+  const pending: [unknown, string][] = [[value, "$"]];
+  while (pending.length > 0) {
+    const [node, at] = pending.pop() as [unknown, string];
+    if (node === null || typeof node !== "object") continue;
+    for (const [key, child] of Object.entries(node)) {
       expect(key.toLowerCase().includes("private"), `${label} key ${at}.${key}`).toBe(false);
-      visit(child, `${at}.${key}`);
+      pending.push([child, `${at}.${key}`]);
     }
-  };
-  visit(value, "$");
+  }
 }
 
 describe("join init: request boundary", () => {
@@ -581,53 +573,9 @@ describe("join init: transport, bounds, rate limiting and isolation", () => {
   });
 
   uiaTest("valid init touches no store, fetch, evaluation, persistence or publication path", async () => {
-    const calls = { store: 0, profileFetch: 0, identityFetch: 0, evaluate: 0, persist: 0 };
-    const throwingStore: AdmissionStore = {
-      commit: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listRecords: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listEvents: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listProjections: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-      listVisibility: () => {
-        calls.store += 1;
-        throw new Error("admission store touched");
-      },
-    };
-    const { handler, cleanUp } = createTestDemoServer(
+    const { handler, cleanUp, calls } = createNoTouchTestServer(
       { uiaRoot: UIA_ROOT_STRING ?? "/pins/uia" },
-      {
-        logger: () => undefined,
-        admissionNow: () => NOW,
-        admissionStore: throwingStore,
-        joinRateLimiter: createJoinRateLimiter({ capacity: 100_000 }),
-        profileFetch: async () => {
-          calls.profileFetch += 1;
-          throw new Error("profile fetch attempted");
-        },
-        identityPublicationFetch: async () => {
-          calls.identityFetch += 1;
-          throw new Error("identity fetch attempted");
-        },
-        evaluate: async () => {
-          calls.evaluate += 1;
-          throw new Error("evaluation attempted");
-        },
-        persist: () => {
-          calls.persist += 1;
-          throw new Error("persistence attempted");
-        },
-      },
+      () => NOW,
     );
     try {
       const response = await handler(joinRequest(JOIN_INIT_PATH, basePayload()));
