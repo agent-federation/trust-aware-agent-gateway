@@ -21,6 +21,8 @@ const SHARED_MARKERS = [
   "idv:<home_domain>@1",
   "docs/FEDERATION-ADMISSION.md",
   "https://github.com/agent-federation/.github/blob/main/docs/federation/join.md",
+  "POST https://gateway.zae.life/join/init",
+  "No private key, ever",
 ] as const;
 
 const { handler, cleanUp } = createTestDemoServer();

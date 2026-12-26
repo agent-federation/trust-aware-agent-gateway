@@ -54,6 +54,7 @@ import {
   selectApiRepresentation,
   selectPageRepresentation,
 } from "./contentNegotiation.js";
+import { buildJoinInitResponse, JOIN_INIT_MAX_BODY_BYTES, parseJoinInitBody } from "./joinInitEndpoint.js";
 import {
   createJoinRateLimiter,
   defaultJoinSourceKey,
@@ -1153,6 +1154,58 @@ export function createHandler(
     return response;
   }
 
+  type JoinPostTransport =
+    | { readonly ok: true; readonly bytes: Uint8Array }
+    | { readonly ok: false; readonly response: Response };
+
+  /**
+   * Shared POST transport boundary for the hosted join routes (`/join/init`
+   * and `/join/validate`): method, shared rate limit, JSON content type and
+   * body byte cap. Both routes draw from the same `joinRateLimiter` instance.
+   */
+  async function readJoinPost(
+    request: Request,
+    method: string,
+    maxBodyBytes: number,
+    rateLimitMessage: string,
+  ): Promise<JoinPostTransport> {
+    if (method !== "POST") {
+      return { ok: false, response: toResponse(failure(405, "method_not_allowed", "POST only.")) };
+    }
+    const rate = joinRateLimiter.take(clientSourceOf(request));
+    if (!rate.allowed) {
+      return {
+        ok: false,
+        response: toResponse(
+          failure(
+            429,
+            "too_many_requests",
+            rateLimitMessage,
+            {},
+            { "retry-after": String(rate.retryAfterSeconds) },
+          ),
+        ),
+      };
+    }
+    const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (mediaType !== "application/json") {
+      return {
+        ok: false,
+        response: toResponse(failure(415, "unsupported_media_type", "Send application/json.")),
+      };
+    }
+    const body = await readBoundedBodyBytes(request, maxBodyBytes);
+    if (!body.ok) {
+      return {
+        ok: false,
+        response: toResponse(
+          failure(413, "request_too_large", `Request body exceeds ${String(maxBodyBytes)} bytes.`),
+        ),
+      };
+    }
+    return { ok: true, bytes: body.bytes };
+  }
+
   async function handleEvaluate(request: Request, requestId: string): Promise<Response> {
     const startedAt = Date.now();
     const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
@@ -1784,42 +1837,59 @@ export function createHandler(
           headers: { ...JSON_HEADERS, "content-type": "application/json" },
         });
       }
+      // Issue #148: hosted builder for the participant's identity.json and
+      // profile.json from public inputs only. It parses the public key before
+      // calling the same buildJoinInit library as the CLI, refuses private key
+      // material statically, and never fetches, stores, logs bodies or
+      // publishes anything. It shares the slice 2 limiter instance so both join
+      // POST routes draw from one per-source budget.
+      if (route === "/join/init") {
+        const transport = await readJoinPost(
+          request,
+          method,
+          JOIN_INIT_MAX_BODY_BYTES,
+          "Too many join init requests from this source; retry later.",
+        );
+        if (!transport.ok) return transport.response;
+        const parsed = parseJoinInitBody(transport.bytes);
+        if (!parsed.ok) {
+          return toResponse(failure(400, parsed.error, parsed.message));
+        }
+        try {
+          const uia = await loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot });
+          const outcome = buildJoinInitResponse(parsed.value, uia, { now: validationNow() });
+          if (!outcome.ok) {
+            return toResponse(
+              failure(admissionRefusalHttpStatus(outcome.reason), outcome.reason, outcome.message),
+            );
+          }
+          return toResponse(json(200, outcome.value));
+        } catch (error) {
+          safeLog(logger, {
+            requestId,
+            route: "/join/init",
+            outcome: "join_init_failed",
+            exception: exceptionDetail(error),
+          });
+          return toResponse(
+            failure(500, "internal_error", "The join init operation could not be completed."),
+          );
+        }
+      }
       // Issue #147: read-only dry-run of an assembled document set. Fetches no
       // participant URL, touches no admission store, consumes no nonce, writes
       // nothing; 200 carries the closed findings result for both valid and
       // invalid outcomes. Rate limiting runs before body work and is shared
       // with slice 3's POST /join/init.
       if (route === "/join/validate") {
-        if (method !== "POST") {
-          return toResponse(failure(405, "method_not_allowed", "POST only."));
-        }
-        const rate = joinRateLimiter.take(clientSourceOf(request));
-        if (!rate.allowed) {
-          return toResponse(
-            failure(
-              429,
-              "too_many_requests",
-              "Too many join validation requests from this source; retry later.",
-              {},
-              { "retry-after": String(rate.retryAfterSeconds) },
-            ),
-          );
-        }
-        const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-        if (mediaType !== "application/json") {
-          return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
-        }
-        const body = await readBoundedBodyBytes(request, JOIN_VALIDATE_MAX_BODY_BYTES);
-        if (!body.ok) {
-          return toResponse(
-            failure(
-              413,
-              "request_too_large",
-              `Request body exceeds ${String(JOIN_VALIDATE_MAX_BODY_BYTES)} bytes.`,
-            ),
-          );
-        }
-        const parsed = parseJoinValidateBody(body.bytes);
+        const transport = await readJoinPost(
+          request,
+          method,
+          JOIN_VALIDATE_MAX_BODY_BYTES,
+          "Too many join validation requests from this source; retry later.",
+        );
+        if (!transport.ok) return transport.response;
+        const parsed = parseJoinValidateBody(transport.bytes);
         if (!parsed.ok) {
           return toResponse(failure(400, parsed.error, parsed.message));
         }
