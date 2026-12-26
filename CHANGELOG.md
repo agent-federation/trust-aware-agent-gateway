@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.3.0...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* **admission:** Issue 123 — registration-time visibility (S4a) ([#143](https://github.com/agent-federation/trust-aware-agent-gateway/issues/143)) ([c32a904](https://github.com/agent-federation/trust-aware-agent-gateway/commit/c32a90497b4d2baa2affa5022180e2aaa903ea3a))
+* **admission:** Issue 124 — S4b participant opt-out ([#145](https://github.com/agent-federation/trust-aware-agent-gateway/issues/145)) ([e061fab](https://github.com/agent-federation/trust-aware-agent-gateway/commit/e061fabd45e65acbf92af7fd675ec02b25ecb246))
+* **discovery:** Issue 121 — human member directory page at /members (S2) ([#134](https://github.com/agent-federation/trust-aware-agent-gateway/issues/134)) ([7eafe7f](https://github.com/agent-federation/trust-aware-agent-gateway/commit/7eafe7f60518da5fbd08e06978ba48dcf91b553c))
+* **discovery:** Issue 122 — declarations bound to the accepted identity version (S3) ([#132](https://github.com/agent-federation/trust-aware-agent-gateway/issues/132)) ([879e6c8](https://github.com/agent-federation/trust-aware-agent-gateway/commit/879e6c896cddd70a9a5c33a3dc4485dffae7064a))
+* **discovery:** Issue 135 — agent-readable member surfaces (text/markdown, Link, HEAD, llms.txt) ([#137](https://github.com/agent-federation/trust-aware-agent-gateway/issues/137)) ([0c5f062](https://github.com/agent-federation/trust-aware-agent-gateway/commit/0c5f0624cd0bb53c6eb631cf1b5cb41db7b38ac1))
+* **discovery:** Issue 136 — stable declarations ETag, cached resolvedAt, HEAD and limitationIds ([#141](https://github.com/agent-federation/trust-aware-agent-gateway/issues/141)) ([35a3660](https://github.com/agent-federation/trust-aware-agent-gateway/commit/35a36606783700695afefe8931527a52f74c716b))
+
 ## [0.3.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
