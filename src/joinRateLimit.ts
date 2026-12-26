@@ -1,0 +1,132 @@
+// Bounded per-source rate limiter for the hosted join routes (Issue #147).
+//
+// A small fixed-window bucket per source keeps the unauthenticated POST
+// /join/* surfaces from being an unbounded CPU or request amplifier. The table
+// is bounded (`maxSources`) and evicts expired/oldest buckets, so a caller
+// rotating source addresses cannot grow memory without bound. Slice 3
+// (`POST /join/init`) reuses the same limiter instance in the server handler;
+// the bucket is conservative and never grants anything.
+
+export const JOIN_RATE_LIMIT_CAPACITY = 30;
+export const JOIN_RATE_LIMIT_WINDOW_MS = 60_000;
+export const JOIN_RATE_LIMIT_MAX_SOURCES = 1024;
+export const JOIN_RATE_LIMIT_UNKNOWN_SOURCE = "unknown";
+export const JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH = 128;
+
+export interface JoinRateLimiterOptions {
+  /** Requests allowed per source inside one window (default 30). */
+  readonly capacity?: number;
+  /** Fixed window length in milliseconds (default 60,000). */
+  readonly windowMs?: number;
+  /** Maximum retained source buckets (default 1,024). */
+  readonly maxSources?: number;
+  /** Clock injection for deterministic tests. */
+  readonly now?: () => number;
+}
+
+export type JoinRateLimitDecision =
+  | {
+      readonly allowed: true;
+      readonly limit: number;
+      readonly remaining: number;
+    }
+  | {
+      readonly allowed: false;
+      readonly limit: number;
+      readonly remaining: 0;
+      readonly retryAfterSeconds: number;
+    };
+
+interface Bucket {
+  readonly windowStart: number;
+  count: number;
+}
+
+function positiveInteger(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < 1) return fallback;
+  return Math.floor(value);
+}
+
+function normalizeSource(source: string): string {
+  const trimmed = source.trim().slice(0, JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
+  return trimmed.length > 0 ? trimmed : JOIN_RATE_LIMIT_UNKNOWN_SOURCE;
+}
+
+/**
+ * First `X-Forwarded-For` address (set by the deployment's reverse proxy) else
+ * one shared `unknown` bucket. This is a resource-guard key, not an identity
+ * or authority claim; an absent header fails closed by sharing a bucket.
+ */
+export function defaultJoinSourceKey(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded === null) return JOIN_RATE_LIMIT_UNKNOWN_SOURCE;
+  const first = forwarded.split(",")[0]?.trim() ?? "";
+  return normalizeSource(first);
+}
+
+export class JoinRateLimiter {
+  private readonly capacity: number;
+  private readonly windowMs: number;
+  private readonly maxSources: number;
+  private readonly now: () => number;
+  private readonly buckets = new Map<string, Bucket>();
+
+  constructor(options: JoinRateLimiterOptions = {}) {
+    this.capacity = positiveInteger(options.capacity, JOIN_RATE_LIMIT_CAPACITY);
+    this.windowMs = positiveInteger(options.windowMs, JOIN_RATE_LIMIT_WINDOW_MS);
+    this.maxSources = positiveInteger(options.maxSources, JOIN_RATE_LIMIT_MAX_SOURCES);
+    this.now = options.now ?? Date.now;
+  }
+
+  /** Number of retained source buckets (bounded by `maxSources`). */
+  get size(): number {
+    return this.buckets.size;
+  }
+
+  /** Takes one request slot for `source` inside the current window. */
+  take(source: string): JoinRateLimitDecision {
+    const now = this.now();
+    const key = normalizeSource(source);
+    let bucket = this.buckets.get(key);
+    if (bucket !== undefined && now - bucket.windowStart >= this.windowMs) {
+      this.buckets.delete(key);
+      bucket = undefined;
+    }
+    if (bucket === undefined) {
+      this.evictFor(now);
+      bucket = { windowStart: now, count: 0 };
+      this.buckets.set(key, bucket);
+    }
+    if (bucket.count >= this.capacity) {
+      const remainingMs = Math.max(1, bucket.windowStart + this.windowMs - now);
+      return {
+        allowed: false,
+        limit: this.capacity,
+        remaining: 0,
+        retryAfterSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+      };
+    }
+    bucket.count += 1;
+    return {
+      allowed: true,
+      limit: this.capacity,
+      remaining: this.capacity - bucket.count,
+    };
+  }
+
+  private evictFor(now: number): void {
+    if (this.buckets.size < this.maxSources) return;
+    for (const [key, bucket] of this.buckets) {
+      if (now - bucket.windowStart >= this.windowMs) this.buckets.delete(key);
+    }
+    while (this.buckets.size >= this.maxSources) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+  }
+}
+
+export function createJoinRateLimiter(options: JoinRateLimiterOptions = {}): JoinRateLimiter {
+  return new JoinRateLimiter(options);
+}

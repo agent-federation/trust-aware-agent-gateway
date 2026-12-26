@@ -54,6 +54,12 @@ import {
   selectApiRepresentation,
   selectPageRepresentation,
 } from "./contentNegotiation.js";
+import { createJoinRateLimiter, defaultJoinSourceKey, type JoinRateLimiter } from "./joinRateLimit.js";
+import {
+  JOIN_VALIDATE_MAX_BODY_BYTES,
+  parseJoinValidateBody,
+  validateJoinDocuments,
+} from "./joinValidate.js";
 import {
   LIVE_DISCOVERY_FLAG,
   LIVE_LIMITATIONS,
@@ -680,6 +686,10 @@ export interface DemoServerDeps {
   readonly profileFetch?: AdmissionProfileFetcher;
   /** Identity publication fetch injection for admission tests. */
   readonly identityPublicationFetch?: AdmissionIdentityPublicationFetcher;
+  /** Shared bounded per-source limiter for POST /join/* (Issue #147). */
+  readonly joinRateLimiter?: JoinRateLimiter;
+  /** Client source key for POST /join/* rate limiting (defaults to X-Forwarded-For). */
+  readonly clientSource?: (request: Request) => string;
 }
 
 export interface DemoServer {
@@ -793,18 +803,18 @@ function parseTail(url: URL): number | null {
   return value;
 }
 
-/** Reads the body with a hard byte cap; never buffers more than the cap allows. */
-async function readBoundedBody(
+/** Reads the raw body bytes with a hard cap; never buffers more than the cap allows. */
+async function readBoundedBodyBytes(
   request: Request,
-  cap: number = MAX_REQUEST_BYTES,
-): Promise<{ ok: true; text: string } | { ok: false }> {
+  cap: number,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false }> {
   const declared = request.headers.get("content-length");
   if (declared !== null && Number(declared) > cap) {
     return { ok: false };
   }
   const body = request.body;
   if (body === null) {
-    return { ok: true, text: "" };
+    return { ok: true, bytes: new Uint8Array(0) };
   }
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
@@ -830,7 +840,17 @@ async function readBoundedBody(
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { ok: true, text: new TextDecoder().decode(merged) };
+  return { ok: true, bytes: merged };
+}
+
+/** Reads the body with a hard byte cap; never buffers more than the cap allows. */
+async function readBoundedBody(
+  request: Request,
+  cap: number = MAX_REQUEST_BYTES,
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  const result = await readBoundedBodyBytes(request, cap);
+  if (!result.ok) return result;
+  return { ok: true, text: new TextDecoder().decode(result.bytes) };
 }
 
 /**
@@ -882,6 +902,9 @@ export function createHandler(
         : { fetchIdentityPublication: deps.identityPublicationFetch }),
     });
   const operatorToken = env[ADMISSION_OPERATOR_TOKEN_ENV];
+  const joinRateLimiter = deps.joinRateLimiter ?? createJoinRateLimiter();
+  const clientSourceOf = deps.clientSource ?? defaultJoinSourceKey;
+  const validationNow = deps.admissionNow ?? runtimeNow;
   const admission = new AdmissionRegistry({
     store: admissionStore,
     uiaProvider: () => loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot }),
@@ -1756,6 +1779,59 @@ export function createHandler(
           headers: { ...JSON_HEADERS, "content-type": "application/json" },
         });
       }
+      // Issue #147: read-only dry-run of an assembled document set. Fetches no
+      // participant URL, touches no admission store, consumes no nonce, writes
+      // nothing; 200 carries the closed findings result for both valid and
+      // invalid outcomes. Rate limiting runs before body work and is shared
+      // with slice 3's POST /join/init.
+      if (route === "/join/validate") {
+        if (method !== "POST") {
+          return toResponse(failure(405, "method_not_allowed", "POST only."));
+        }
+        const rate = joinRateLimiter.take(clientSourceOf(request));
+        if (!rate.allowed) {
+          return toResponse(
+            failure(
+              429,
+              "too_many_requests",
+              "Too many join validation requests from this source; retry later.",
+              {},
+              { "retry-after": String(rate.retryAfterSeconds) },
+            ),
+          );
+        }
+        const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+        if (mediaType !== "application/json") {
+          return toResponse(failure(415, "unsupported_media_type", "Send application/json."));
+        }
+        const body = await readBoundedBodyBytes(request, JOIN_VALIDATE_MAX_BODY_BYTES);
+        if (!body.ok) {
+          return toResponse(
+            failure(
+              413,
+              "request_too_large",
+              `Request body exceeds ${String(JOIN_VALIDATE_MAX_BODY_BYTES)} bytes.`,
+            ),
+          );
+        }
+        const parsed = parseJoinValidateBody(body.bytes);
+        if (!parsed.ok) {
+          return toResponse(failure(400, parsed.error, parsed.message));
+        }
+        try {
+          const uia = await loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot });
+          const result = validateJoinDocuments(parsed.value, uia, { now: validationNow() });
+          return toResponse(json(200, result));
+        } catch (error) {
+          safeLog(logger, {
+            requestId,
+            route: "/join/validate",
+            outcome: "join_validate_failed",
+            exception: exceptionDetail(error),
+          });
+          return toResponse(failure(500, "internal_error", "The join validation could not be completed."));
+        }
+      }
       // Issue #146: the join recipe. Unlike the member surfaces there is nothing
       // to negotiate: every Accept (including curl's `*/*`) receives the same
       // markdown representation. The strong ETag is over the served bytes;
@@ -1873,17 +1949,31 @@ export function startDemoServer(options: DemoServerOptions = {}, deps: DemoServe
     throw new Error(problems.join(" "));
   }
   const roots = resolveAdapterRoots(env);
+  const requestSources = new WeakMap<Request, string>();
   const handler = createHandler(
     {
       ...options,
       cbRepoRoot: options.cbRepoRoot ?? roots.cbRepoRoot,
       uiaRoot: options.uiaRoot ?? roots.uiaRoot,
     },
-    deps,
+    {
+      ...deps,
+      clientSource:
+        deps.clientSource ?? ((request) => requestSources.get(request) ?? defaultJoinSourceKey(request)),
+    },
   );
   const port = options.port ?? Number(env.PORT ?? 8080);
   const hostname = options.hostname ?? env.HOST ?? "0.0.0.0";
-  const server = Bun.serve({ port, hostname, fetch: handler, idleTimeout: 60 });
+  const server = Bun.serve({
+    port,
+    hostname,
+    idleTimeout: 60,
+    fetch: (request, server) => {
+      const address = server.requestIP(request)?.address;
+      if (address !== undefined) requestSources.set(request, address);
+      return handler(request);
+    },
+  });
   return {
     url: server.url.href,
     stop: async () => {

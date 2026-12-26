@@ -1288,12 +1288,7 @@ function decodeSignature(value: string): Uint8Array | null {
   return bytes !== null && bytes.length === 64 ? bytes : null;
 }
 
-function verifyRegistrationSignature(
-  descriptor: Record<string, unknown>,
-  payload: Uint8Array,
-  signatureText: string,
-  now: number,
-): "ok" | "no_verification_key" | "signature_invalid" {
+function descriptorVerificationKeys(descriptor: Record<string, unknown>, now: number): KeyObject[] {
   const credentials = Array.isArray(descriptor.public_credentials) ? descriptor.public_credentials : [];
   const keys: KeyObject[] = [];
   for (const raw of credentials) {
@@ -1311,6 +1306,22 @@ function verifyRegistrationSignature(
     const key = parseEd25519PublicKey(raw.public_key_canonical);
     if (key !== null) keys.push(key);
   }
+  return keys;
+}
+
+/**
+ * Verifies a v2 registration signature over the supplied signing payload using
+ * the descriptor's active ed25519 AUTHENTICATION/SIGNING credentials. Exported
+ * for the read-only join validator (Issue #147), so both paths share the exact
+ * same key selection, signature decoding and verification boundary.
+ */
+export function verifyRegistrationSignature(
+  descriptor: Record<string, unknown>,
+  payload: Uint8Array,
+  signatureText: string,
+  now: number,
+): "ok" | "no_verification_key" | "signature_invalid" {
+  const keys = descriptorVerificationKeys(descriptor, now);
   if (keys.length === 0) return "no_verification_key";
   const signature = decodeSignature(signatureText);
   if (signature === null) return "signature_invalid";
@@ -1322,6 +1333,38 @@ function verifyRegistrationSignature(
     }
   }
   return "signature_invalid";
+}
+
+/**
+ * True when the supplied public-key text matches an active ed25519
+ * AUTHENTICATION/SIGNING credential in the descriptor at `now`. Only public
+ * encodings are parsed (SPKI PEM, raw base64url/base64/64-hex); private key
+ * material never matches and is never echoed.
+ */
+export function descriptorHasActiveEd25519PublicKey(
+  descriptor: Record<string, unknown>,
+  publicKeyText: string,
+  now: number,
+): boolean {
+  const keys = descriptorVerificationKeys(descriptor, now);
+  if (keys.length === 0) return false;
+  const candidate = parseEd25519PublicKey(publicKeyText);
+  if (candidate === null) return false;
+  let candidateDer: Buffer;
+  try {
+    candidateDer = candidate.export({ format: "der", type: "spki" }) as Buffer;
+  } catch {
+    return false;
+  }
+  for (const key of keys) {
+    try {
+      const keyDer = key.export({ format: "der", type: "spki" }) as Buffer;
+      if (keyDer.equals(candidateDer)) return true;
+    } catch {
+      // A malformed descriptor key does not match anything.
+    }
+  }
+  return false;
 }
 
 const ADMISSION_LIFECYCLE_POLICY = {

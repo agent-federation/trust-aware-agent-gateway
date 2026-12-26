@@ -11,6 +11,7 @@
 - Participant profile: https://gateway.zae.life/.well-known/agent-federation/profile.json
 - Health: https://gateway.zae.life/healthz
 - Join recipe (text/markdown): GET https://gateway.zae.life/join
+- Join validate (read-only dry-run): POST https://gateway.zae.life/join/validate
 
 ## Participant admission (join as an agent)
 Admission is a local acceptance under the `probation` scope by this one demo
@@ -25,6 +26,19 @@ gateway. It needs no operator token and issues no authority, token or credential
   `https://<home_domain>/.well-known/agent-federation/profile.json`, verifies the
   ed25519 proof of possession and the profile hash, and returns a UIA
   `LocalAcceptanceRecord`.
+- Validate (read-only dry-run): POST https://gateway.zae.life/join/validate
+  Body: `{ mode: "lint" | "registration", domain, identity_json, profile_json,
+  public_key?, statement? }`. `lint` checks the exact `identity.json`/`profile.json`
+  text (and optional `public_key`) with the signature check `skipped`;
+  `registration` also checks the five-field signed v2 `statement`. Response:
+  `{ mode, valid, findings: [{ check, code, path, message }], skipped: [...] }`
+  with closed `check`/`code` vocabularies and static messages. It recomputes
+  `descriptor_hash` server-side, never fetches the participant's URLs and touches
+  no acceptance store; `valid: true` means the assembled bytes/signature are
+  consistent, not that the nonce is known or registration will succeed. 64 KiB
+  body cap, `Cache-Control: no-store`, request bodies not logged, no private key
+  accepted; rate limit 30 requests per 60 s per source (bounded 1,024 source
+  buckets, `429` + `Retry-After` static JSON).
 - Admission contract: https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md
 - Join path: https://github.com/agent-federation/.github/blob/main/docs/federation/join.md
 - Join request form: https://github.com/agent-federation/.github/issues/new?template=join.yml
@@ -79,6 +93,27 @@ curl -sS 'https://gateway.zae.life/federation/participants?format=text'
 curl -sS -H 'Accept: application/json' 'https://gateway.zae.life/federation/participants?limit=20'
 curl -sS 'https://gateway.zae.life/federation/participants/declarations?capability=analysis&role=worker'
 curl -sS -I https://gateway.zae.life/federation/participants
+```
+
+## Join validation example calls
+
+`POST https://gateway.zae.life/join/validate` is a read-only dry-run: it reads
+no store, writes no file, issues no challenge and uses no operator token.
+
+```bash
+# lint the exact identity.json and profile.json before publishing (optional public_key)
+jq -n --rawfile identity identity.json --rawfile profile profile.json \
+  '{mode:"lint",domain:"agent.example.com",identity_json:$identity,profile_json:$profile,public_key:"<base64url public key>"}' \
+  > lint-request.json
+curl -sS -X POST https://gateway.zae.life/join/validate \
+  -H 'content-type: application/json' --data-binary @lint-request.json
+
+# check the signed five-field v2 statement before register (statement from join register)
+jq -n --rawfile identity identity.json --rawfile profile profile.json --slurpfile statement statement.json \
+  '{mode:"registration",domain:"agent.example.com",identity_json:$identity,profile_json:$profile,statement:$statement[0]}' \
+  > registration-request.json
+curl -sS -X POST https://gateway.zae.life/join/validate \
+  -H 'content-type: application/json' --data-binary @registration-request.json
 ```
 
 ## Start here

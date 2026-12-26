@@ -1,9 +1,10 @@
 # Gateway join entry point — design
 
-Status: **design for #98** (S1 implemented in #103, S2 implemented in #108),
-parent decision recorded in #93. This document authorizes no implementation by
-itself; each slice lands against its own reviewed PR. It does not create a new
-repository.
+Status: **design for #98** (S1 implemented in #103, S2 implemented in #108;
+hosted recipe `GET /join` in #146 and dry-run validator `POST /join/validate`
+in #147; hosted `POST /join/init` remains #148), parent decision recorded in
+#93. This document authorizes no implementation by itself; each slice lands
+against its own reviewed PR. It does not create a new repository.
 
 ## Decision
 
@@ -262,6 +263,107 @@ bun scripts/join.ts register \
   sent. `--record-out` contains only the public acceptance record. S1's fixed
   `idv:<home_domain>@1` identity version id limitation remains documented;
   rotation/version selection is not part of S2.
+
+## Hosted validation (Issue #147)
+
+`POST /join/validate` is the read-only dry-run of an assembled document set
+implemented in `src/joinValidate.ts`, with its route in `src/demoServer.ts`.
+It reuses the gateway's own parsers and verifier rather than a parallel checker:
+
+- `parseIdentityPublication` (strict envelope, pinned UIA
+  `validateParticipantRecord`/`validateIdentityVersionDescriptor`, descriptor
+  hash input), `checkIdentityBinding`, `extractIdentityProfileRef`;
+- `canonicalProfileFromBytes` (strict UTF-8/no BOM/duplicate-free JSON, depth,
+  Participant Profile v0 schema, RFC 8785 JCS SHA-256);
+- `parseResolvedRegistrationRequest`, `resolvedRegistrationSigningPayload` and
+  `verifyRegistrationSignature` from `src/admission.ts`, with the descriptor
+  hash recomputed server-side (never read from the caller).
+
+Request shape (`application/json`, at most 64 KiB):
+
+```json
+{
+  "mode": "lint | registration",
+  "domain": "agent.example.com",
+  "identity_json": "<exact identity.json text>",
+  "profile_json": "<exact profile.json text>",
+  "public_key": "<optional public key text>",
+  "statement": {
+    "participant_id": "participant:agent.example.com",
+    "identity_version_id": "idv:agent.example.com@1",
+    "nonce": "<challenge nonce>",
+    "idempotencyKey": "<client key>",
+    "signature": "<base64url ed25519 signature>"
+  }
+}
+```
+
+`public_key` is optional in either mode (it is matched against an active
+ed25519 AUTHENTICATION/SIGNING credential in the descriptor when supplied, and
+reported as skipped when omitted); private key material never matches.
+`statement` is required only in `registration` mode and accepts the same shape
+rules as `parseResolvedRegistrationRequest`, including optional `visibility`
+(`public | unlisted`, local metadata only, never signed).
+
+Response (`200` for a completed validation whether or not it is valid;
+transport/shape failures stay `400` / `413` / `415` / `429`):
+
+```json
+{
+  "mode": "lint",
+  "valid": false,
+  "findings": [
+    {
+      "check": "profile_hash",
+      "code": "profile_hash_mismatch",
+      "path": "identity_version_descriptor.profile_ref.hash.value",
+      "message": "The profile hash does not match profile_ref."
+    }
+  ],
+  "skipped": ["signature"]
+}
+```
+
+- `valid: true` only when every applicable check passes. `findings` is in a
+  fixed check order and every applicable check runs (no fail-fast). `skipped`
+  names checks that did not apply: `public_key` when omitted, `signature` in
+  `lint` mode. A valid `lint` set with `public_key` reports
+  `skipped: ["signature"]`.
+- Closed `check` vocabulary: `identity_json`, `participant_record`,
+  `identity_descriptor`, `publication_url`, `binding`, `profile_ref`,
+  `profile_json`, `profile_hash`, `descriptor_hash`, `public_key`, `statement`,
+  `signature`. Closed `code` vocabulary (all existing admission refusal
+  reasons): `invalid_request`, `identity_publication_invalid`,
+  `participant_record_invalid`, `identity_descriptor_invalid`,
+  `identity_url_invalid`, `identity_domain_mismatch`,
+  `identity_version_mismatch`, `identity_profile_ref_missing`,
+  `identity_profile_ref_ambiguous`, `profile_ref_invalid`,
+  `profile_body_too_large`, `profile_invalid_encoding`, `profile_invalid_json`,
+  `profile_too_deep`, `profile_schema_invalid`, `profile_hash_mismatch`,
+  `no_verification_key`, `signature_invalid`. Messages are fixed static text;
+  no exception text, filesystem path, input echo or key material is returned.
+- `profile_ref` honours the legacy `urn:agent-federation:profile:sha256:<hex>`
+  window; the descriptor validator rejects carrying both `profile_ref` and the
+  legacy URN (the extractor also refuses both as ambiguous).
+- `registration` mode verifies the ed25519 signature over the JCS canonical v2
+  payload (`type`, `participant_id`, `identity_version_id`, `nonce`,
+  `idempotencyKey`, recomputed `descriptor_hash`) using the descriptor's active
+  credential at server `now`. It does **not** check nonce issuance, expiry or
+  replay and does not check idempotency history: `valid: true` means the
+  assembled bytes and signature are consistent, not that registration will be
+  accepted.
+- Read-only hard boundary: no fetch of `identity.json`/`profile.json` or any
+  participant URL, no admission-store read or write, no challenge, no
+  registration, no document generation, no writes. `Cache-Control: no-store`
+  on every response, request bodies are never logged, and no private key is
+  accepted. A store that throws if touched is used in tests to pin this.
+- `src/joinRateLimit.ts` provides the bounded per-source fixed-window limiter:
+  default `30` requests per `60` seconds per source, at most `1024` retained
+  source buckets with expired/oldest eviction. The source key is the serving
+  process's client IP (or first `X-Forwarded-For` address for injected/test
+  handlers; absent header shares one `unknown` bucket). Exceeding the budget is
+  `429` with a `Retry-After` header and static JSON, before body work. The same
+  limiter instance is shared with slice 3's `POST /join/init`.
 
 ## Open questions
 
