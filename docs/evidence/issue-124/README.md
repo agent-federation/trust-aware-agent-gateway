@@ -7,7 +7,7 @@ Same scenario, viewport and UI state for both captures:
 - Viewport: 1280 × 900, light colour scheme, full-page capture; no store or
   network data beyond a temporary local admission store seeded for the capture.
 - Before: `origin/main` at `c32a904` (the pre-S4b baseline, after S4a).
-- After: candidate revision `c0c6519` on this ticket branch with S4b participant
+- After: candidate revision `0bd5d7e` on this ticket branch with S4b participant
   opt-out and the updated pre-field visibility wording.
 
 The only visible change is the member-page explanatory copy: the footer now
