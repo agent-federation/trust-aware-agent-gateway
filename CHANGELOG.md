@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.6.0...v0.7.0) (2026-12-26)
+
+
+### Features
+
+* **admission:** Issue 161 — request budget and verified-participant quota ([#162](https://github.com/agent-federation/trust-aware-agent-gateway/issues/162)) ([0900c01](https://github.com/agent-federation/trust-aware-agent-gateway/commit/0900c01eac599d9fbec0651b18744b82624e0166))
+
 ## [0.6.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.5.0...v0.6.0) (2026-12-26)
 
 
