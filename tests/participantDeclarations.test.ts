@@ -419,3 +419,152 @@ describe("declarations: route", () => {
     });
   });
 });
+
+describe("declarations: agent-readable text (Issue #135, slice A)", () => {
+  function handlerWithResolver(store: AdmissionStore, resolver: ParticipantDeclarationResolver) {
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-declarations-text-"));
+    temporaryDirs.push(dir);
+    return createHandler(
+      {
+        cbRepoRoot: "/pins/contract-builder",
+        uiaRoot: "/pins/uia",
+        auditLedgerPath: path.join(dir, "audit-demo.jsonl"),
+        admissionStoreDir: path.join(dir, "admission"),
+      },
+      { admissionStore: store, declarationResolver: resolver },
+    );
+  }
+
+  function request(pathname: string, init: RequestInit = {}): Request {
+    return new Request(`http://localhost:8080${pathname}`, init);
+  }
+
+  test("text keeps rows, order, nextCursor and limitations with its own ETag; JSON gains only Vary", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store, { id: "acceptance:admission:two", decidedAt: DECIDED_AT });
+    seed(store, {
+      id: "acceptance:admission:one",
+      host: "other.example.com",
+      version: "1",
+      decidedAt: DECIDED_AT - 1,
+    });
+    const { resolver } = resolverWith(store);
+    const handler = handlerWithResolver(store, resolver);
+
+    const jsonResponse = await handler(request("/federation/participants/declarations"));
+    expect(jsonResponse.status).toBe(200);
+    expect(jsonResponse.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(jsonResponse.headers.get("cache-control")).toBe("no-store");
+    expect(jsonResponse.headers.get("etag")).toBeNull();
+    expect(jsonResponse.headers.get("vary")).toBe("Accept");
+    const json = (await jsonResponse.json()) as {
+      declarations: { acceptanceId: string }[];
+      nextCursor: string | null;
+      limitations: string[];
+    };
+    const ids = json.declarations.map((row) => row.acceptanceId);
+    expect(ids).toEqual(["acceptance:admission:two", "acceptance:admission:one"]);
+
+    const byAccept = await handler(
+      request("/federation/participants/declarations", { headers: { accept: "text/markdown" } }),
+    );
+    const byQuery = await handler(request("/federation/participants/declarations?format=text"));
+    for (const response of [byAccept, byQuery]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+      expect(response.headers.get("vary")).toBe("Accept");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("link")).toBeNull();
+      expect(response.headers.get("etag")).toMatch(/^"[0-9a-f]{64}"$/);
+      const text = await response.text();
+      const positions = ids.map((id) => text.indexOf(`- acceptanceId: \`${id}\``));
+      expect(positions.every((position) => position >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((left, right) => left - right));
+      expect(text).toContain("Declared by the participant, not verified by the gateway.");
+      expect(text).toContain(`- nextCursor: ${json.nextCursor === null ? "none" : `\`${json.nextCursor}\``}`);
+      for (const limitation of json.limitations) expect(text).toContain(limitation);
+    }
+
+    // Explicit format wins over Accept; unknown format is 400.
+    const explicit = await handler(
+      request("/federation/participants/declarations?format=text", {
+        headers: { accept: "application/json" },
+      }),
+    );
+    expect(explicit.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+    const refused = await handler(
+      request("/federation/participants/declarations", { headers: { accept: "text/markdown;q=0" } }),
+    );
+    expect(refused.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    const badFormat = await handler(request("/federation/participants/declarations?format=json"));
+    expect(badFormat.status).toBe(400);
+    expect(((await badFormat.json()) as { error: { code: string } }).error.code).toBe("invalid_request");
+  });
+
+  test("text ETag is deterministic even while the JSON resolvedAt moves", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store);
+    let now = DECIDED_AT;
+    const { resolver } = resolverWith(store, { now: () => now });
+    const handler = handlerWithResolver(store, resolver);
+
+    const firstText = await handler(
+      request("/federation/participants/declarations", { headers: { accept: "text/markdown" } }),
+    );
+    const firstBody = await firstText.text();
+    const firstEtag = firstText.headers.get("etag");
+    expect(firstEtag).toMatch(/^"[0-9a-f]{64}"$/);
+
+    now = DECIDED_AT + 5;
+    const json = (await (await handler(request("/federation/participants/declarations"))).json()) as {
+      declarations: { resolvedAt?: number }[];
+    };
+    expect(json.declarations[0]?.resolvedAt).toBe(DECIDED_AT + 5);
+
+    const secondText = await handler(
+      request("/federation/participants/declarations", { headers: { accept: "text/markdown" } }),
+    );
+    expect(secondText.headers.get("etag")).toBe(firstEtag);
+    expect(await secondText.text()).toBe(firstBody);
+    expect(firstBody).not.toContain("resolvedAt");
+
+    const conditional = await handler(
+      request("/federation/participants/declarations", {
+        headers: { accept: "text/markdown", "if-none-match": `W/${firstEtag ?? ""}` },
+      }),
+    );
+    expect(conditional.status).toBe(304);
+    expect(conditional.headers.get("etag")).toBe(firstEtag);
+    expect(conditional.headers.get("vary")).toBe("Accept");
+    expect(await conditional.text()).toBe("");
+  });
+
+  test("HEAD on declarations remains 405 (slice B is deferred) and text failures keep the JSON error shape", async () => {
+    const store = new MemoryAdmissionStore();
+    seed(store);
+    const { resolver } = resolverWith(store);
+    const handler = handlerWithResolver(store, resolver);
+    const head = await handler(
+      request("/federation/participants/declarations?format=text", { method: "HEAD" }),
+    );
+    expect(head.status).toBe(405);
+
+    const broken: AdmissionStore = {
+      commit: () => undefined,
+      listRecords: () => {
+        throw new Error("internal detail");
+      },
+      listEvents: () => [],
+    };
+    const { resolver: brokenResolver } = resolverWith(broken);
+    const failure = await handlerWithResolver(
+      broken,
+      brokenResolver,
+    )(request("/federation/participants/declarations", { headers: { accept: "text/markdown" } }));
+    expect(failure.status).toBe(503);
+    expect(failure.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(JSON.parse(await failure.text())).toEqual({
+      error: { code: "directory_unavailable", message: "The participant directory is unavailable." },
+    });
+  });
+});

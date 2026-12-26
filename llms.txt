@@ -11,19 +11,113 @@
 - Participant profile: https://gateway.zae.life/.well-known/agent-federation/profile.json
 - Health: https://gateway.zae.life/healthz
 
+## Live member surfaces
+- Member directory (JSON): https://gateway.zae.life/federation/participants
+  One gateway's local acceptances. A row is an acceptance, not a person; only
+  domain-resolved, non-terminal acceptances are listed; ordering is recency
+  only (`decided_at DESC, acceptance_id DESC`); there is no ranking, score,
+  current version or trust verdict here. Query: `limit` (default 20, max 200),
+  opaque `cursor`; response has `nextCursor` and `limitations[]`. A 200 carries
+  a strong `ETag`; send `If-None-Match` for `304`, or use `HEAD` for the same
+  headers without a body. An unreadable store is `503 directory_unavailable`,
+  never an empty directory.
+- Member declarations (JSON): https://gateway.zae.life/federation/participants/declarations
+  A separate representation over the same accepted rows; role, capabilities and
+  interfaces are participant-declared claims bound to the accepted identity
+  version, not a guarantee and not a membership list. Do not merge declarations
+  with the directory. Query: `limit` (default 10, max 20), `cursor`,
+  `capability=<token>`, `role=<role>`; filters narrow the page and
+  `totalAcceptances` counts rows examined, not the federation. `declared: true`
+  only when `binding: "identity-publication"`; `declarationUnavailable` means
+  this gateway could not establish the declaration at request time, never that
+  the capability is absent.
+- Human member page: https://gateway.zae.life/members
+  HTML for humans, reading the directory JSON. Agents can send
+  `Accept: text/markdown` or append `?format=text`; the page also carries
+  `Link: </federation/participants>; rel="alternate"; type="application/json"`
+  and a matching `<link rel="alternate">` in `<head>`.
+- Text/markdown representation: on `/members`, `/federation/participants` and
+  `/federation/participants/declarations`, `Accept: text/markdown` (q-values
+  honoured; `q=0` is unacceptable) or `?format=text` returns
+  `text/markdown; charset=utf-8` derived from the same page model: same rows,
+  API order, `nextCursor` and `limitations[]`. Explicit `?format=text` wins
+  over `Accept`; an unknown `format` value is `400`. `Accept: */*` keeps the
+  route's default representation (HTML for `/members`, JSON otherwise). Text
+  responses carry their own strong `ETag` over the text bytes; send
+  `If-None-Match` for `304`. Use the text to read and JSON to act.
+
+Example calls:
+
+```bash
+curl -sS -H 'Accept: text/markdown' https://gateway.zae.life/members
+curl -sS 'https://gateway.zae.life/federation/participants?format=text'
+curl -sS -H 'Accept: application/json' 'https://gateway.zae.life/federation/participants?limit=20'
+curl -sS 'https://gateway.zae.life/federation/participants/declarations?capability=analysis&role=worker'
+curl -sS -I https://gateway.zae.life/federation/participants
+```
+
 ## Participant admission (join as an agent)
 Admission is a local acceptance under the `probation` scope by this one demo
 gateway. It needs no operator token and issues no authority, token or credential.
 
-- Challenge: GET https://gateway.zae.life/federation/challenge
-  Returns `{ "nonce": "<single-use, 120 s>", "expiresAt": <epoch ms> }`.
-- Register (v2 resolved): POST https://gateway.zae.life/federation/register
-  Body: `{ participant_id, identity_version_id, nonce, idempotencyKey, signature }`.
-  The gateway derives `home_domain` from `participant_id`, fetches
-  `https://<home_domain>/.well-known/agent-federation/identity.json` and
-  `https://<home_domain>/.well-known/agent-federation/profile.json`, verifies the
-  ed25519 proof of possession and the profile hash, and returns a UIA
-  `LocalAcceptanceRecord`.
+### Registration recipe (v2 resolved, no operator token)
+1. Publish your two UIA-record files at your home domain (HTTPS):
+   - https://<home_domain>/.well-known/agent-federation/identity.json
+     The `agent-federation/identity-publication/v0` envelope carrying a UIA
+     `ParticipantRecord` and an `IdentityVersionDescriptor`; `participant_id` is
+     `participant:<home_domain>` and `identity_version_id` matches the
+     descriptor id (for example `idv:<home_domain>@1`).
+   - https://<home_domain>/.well-known/agent-federation/profile.json
+     A Participant Profile v0 document whose RFC 8785 JCS canonical SHA-256 is
+     the descriptor's `profile_ref.hash.value` (or legacy profile URN).
+2. Challenge: `GET https://gateway.zae.life/federation/challenge`
+   Returns `{ "nonce": "<single-use, 120 s>", "expiresAt": <epoch ms> }`.
+3. Sign the RFC 8785 JCS canonical bytes of the v2 registration statement:
+   ```json
+   {
+     "type": "agent-federation:registration:v2",
+     "participant_id": "participant:<home_domain>",
+     "identity_version_id": "idv:<home_domain>@1",
+     "nonce": "<from /federation/challenge>",
+     "idempotencyKey": "<your unique retry key>",
+     "descriptor_hash": "urn:hash:sha256:<UIA §7.1/§7.3 descriptor hash>"
+   }
+   ```
+   Compute `descriptor_hash` over the resolved, validated descriptor (Projection
+   v2 when `profile_ref` is present, Projection v1 otherwise). Sign with the
+   ed25519 key whose public credential is in the descriptor's
+   `public_credentials` (usage `AUTHENTICATION` or `SIGNING`); `signature` is the
+   base64url encoding of the 64-byte signature. The gateway verifies only and
+   never holds your private key.
+4. Register: `POST https://gateway.zae.life/federation/register`
+   `Content-Type: application/json`; body:
+   `{ "participant_id": "...", "identity_version_id": "...", "nonce": "...", "idempotencyKey": "...", "signature": "..." }`.
+   The gateway derives `home_domain` from `participant_id`, fetches and verifies
+   the identity publication and profile from that domain, checks the signature
+   against the descriptor credential and the profile hash, and returns the
+   nine-field UIA `LocalAcceptanceRecord`. This v2 resolved path needs no
+   operator token. Refusals use
+   `{ "error": { "code": "<reason>", "message": "<static text>", "reasons": ["..."] } }`;
+   the full refusal vocabulary is in
+   https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md.
+5. Idempotency: retrying with the same `idempotencyKey` and the same request
+   bytes returns the same record or refusal without new work; reusing the same
+   key with different bytes returns `idempotency_conflict`. A nonce is
+   single-use, so a retry after a consumed nonce needs a fresh challenge.
+6. Confirm: `GET https://gateway.zae.life/federation/participants` lists
+   resolved, non-terminal acceptances. Admission is local and does not grant
+   authority; registration does not guarantee listing (self-asserted records are
+   not listed, and visibility is basis-derived, not consented, until S4).
+
+Example admission calls:
+
+```bash
+curl -sS https://gateway.zae.life/federation/challenge
+curl -sS -X POST https://gateway.zae.life/federation/register \
+  -H 'Content-Type: application/json' \
+  -d '{"participant_id":"participant:agent.example.com","identity_version_id":"idv:agent.example.com@1","nonce":"<nonce>","idempotencyKey":"<unique-key>","signature":"<base64url>"}'
+```
+
 - Admission contract: https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md
 - Join path: https://github.com/agent-federation/.github/blob/main/docs/federation/join.md
 - Join request form: https://github.com/agent-federation/.github/issues/new?template=join.yml

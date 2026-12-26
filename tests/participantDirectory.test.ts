@@ -350,3 +350,182 @@ describe("participant directory: route", () => {
     });
   });
 });
+
+describe("participant directory: agent-readable text and HEAD (Issue #135, slice A)", () => {
+  test("HEAD returns the same headers as GET, no body, and honours If-None-Match", async () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, { id: "acceptance:admission:head", host: "agent.example.com" });
+    const handler = handlerWith(store);
+
+    const get = await handler(request("/federation/participants"));
+    expect(get.status).toBe(200);
+    const etag = get.headers.get("etag");
+    expect(etag).toMatch(/^"[0-9a-f]{64}"$/);
+    expect(get.headers.get("vary")).toBe("Accept");
+
+    const head = await handler(request("/federation/participants", { method: "HEAD" }));
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-type")).toBe(get.headers.get("content-type"));
+    expect(head.headers.get("etag")).toBe(etag);
+    expect(head.headers.get("cache-control")).toBe(get.headers.get("cache-control"));
+    expect(head.headers.get("vary")).toBe("Accept");
+    expect(await head.text()).toBe("");
+
+    const conditional = await handler(
+      request("/federation/participants", {
+        method: "HEAD",
+        headers: { "if-none-match": `W/${etag ?? ""}` },
+      }),
+    );
+    expect(conditional.status).toBe(304);
+    expect(conditional.headers.get("etag")).toBe(etag);
+    expect(conditional.headers.get("cache-control")).toBe(get.headers.get("cache-control"));
+    expect(conditional.headers.get("vary")).toBe("Accept");
+    expect(await conditional.text()).toBe("");
+  });
+
+  test("text/markdown and ?format=text keep rows, order, nextCursor and limitations with their own ETag", async () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, {
+      id: "acceptance:admission:newest",
+      host: "newest.example.com",
+      decidedAt: DECIDED_AT,
+    });
+    seedResolved(store, {
+      id: "acceptance:admission:middle",
+      host: "middle.example.com",
+      decidedAt: DECIDED_AT - 1,
+    });
+    seedResolved(store, {
+      id: "acceptance:admission:oldest",
+      host: "oldest.example.com",
+      decidedAt: DECIDED_AT - 2,
+    });
+    const handler = handlerWith(store);
+
+    const jsonResponse = await handler(request("/federation/participants?limit=2"));
+    const directory = (await jsonResponse.json()) as {
+      participants: { acceptanceId: string }[];
+      nextCursor: string | null;
+      limitations: string[];
+    };
+    const ids = directory.participants.map((row) => row.acceptanceId);
+    expect(ids).toEqual(["acceptance:admission:newest", "acceptance:admission:middle"]);
+    expect(directory.nextCursor).not.toBeNull();
+
+    const byAccept = await handler(
+      request("/federation/participants?limit=2", { headers: { accept: "text/markdown" } }),
+    );
+    const byQuery = await handler(request("/federation/participants?limit=2&format=text"));
+    for (const response of [byAccept, byQuery]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+      expect(response.headers.get("vary")).toBe("Accept");
+      expect(response.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+      expect(response.headers.get("link")).toBeNull();
+      expect(response.headers.get("etag")).toMatch(/^"[0-9a-f]{64}"$/);
+      expect(response.headers.get("etag")).not.toBe(jsonResponse.headers.get("etag"));
+      const text = await response.text();
+      const positions = ids.map((id) => text.indexOf(`- acceptanceId: \`${id}\``));
+      expect(positions.every((position) => position >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((left, right) => left - right));
+      expect(text).not.toContain("acceptance:admission:oldest");
+      expect(text).toContain(`- nextCursor: \`${directory.nextCursor ?? ""}\``);
+      for (const limitation of directory.limitations) expect(text).toContain(limitation);
+      expect(text).not.toContain("declarationUnavailable");
+      expect(text).not.toContain("declaration fields");
+    }
+
+    const jsonEtag = jsonResponse.headers.get("etag");
+    const jsonWithMarkdownAccept = await handler(
+      request("/federation/participants?limit=2", { headers: { accept: "text/markdown;q=0" } }),
+    );
+    expect(jsonWithMarkdownAccept.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(jsonWithMarkdownAccept.headers.get("etag")).toBe(jsonEtag);
+    expect((await handler(request("/federation/participants?limit=2"))).headers.get("etag")).toBe(jsonEtag);
+
+    const preferred = await handler(
+      request("/federation/participants?limit=2", {
+        headers: { accept: "text/markdown, application/json;q=0.9" },
+      }),
+    );
+    expect(preferred.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+    const wildcard = await handler(
+      request("/federation/participants?limit=2", { headers: { accept: "*/*" } }),
+    );
+    expect(wildcard.headers.get("content-type")).toBe("application/json; charset=utf-8");
+  });
+
+  test("text variant revalidates with its own ETag and supports HEAD", async () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, { id: "acceptance:admission:text", host: "agent.example.com" });
+    const handler = handlerWith(store);
+    const first = await handler(
+      request("/federation/participants", { headers: { accept: "text/markdown" } }),
+    );
+    const etag = first.headers.get("etag");
+    expect(etag).toMatch(/^"[0-9a-f]{64}"$/);
+    expect(
+      (
+        await handler(request("/federation/participants", { headers: { accept: "text/markdown" } }))
+      ).headers.get("etag"),
+    ).toBe(etag);
+
+    const conditional = await handler(
+      request("/federation/participants", {
+        headers: { accept: "text/markdown", "if-none-match": `W/${etag ?? ""}` },
+      }),
+    );
+    expect(conditional.status).toBe(304);
+    expect(conditional.headers.get("etag")).toBe(etag);
+    expect(conditional.headers.get("vary")).toBe("Accept");
+    expect(await conditional.text()).toBe("");
+
+    const jsonEtag = (await handler(request("/federation/participants"))).headers.get("etag");
+    expect(jsonEtag).not.toBe(etag);
+
+    const head = await handler(
+      request("/federation/participants", { method: "HEAD", headers: { accept: "text/markdown" } }),
+    );
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+    expect(head.headers.get("etag")).toBe(etag);
+    expect(head.headers.get("vary")).toBe("Accept");
+    expect(await head.text()).toBe("");
+
+    const headConditional = await handler(
+      request("/federation/participants", {
+        method: "HEAD",
+        headers: { accept: "text/markdown", "if-none-match": etag ?? "" },
+      }),
+    );
+    expect(headConditional.status).toBe(304);
+    expect(await headConditional.text()).toBe("");
+  });
+
+  test("unknown format is 400 JSON and text requests keep the JSON error shape on failure", async () => {
+    const handler = handlerWith(new MemoryAdmissionStore());
+    const badFormat = await handler(request("/federation/participants?format=json"));
+    expect(badFormat.status).toBe(400);
+    expect(badFormat.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    const badBody = (await badFormat.json()) as { error: { code: string; message: string } };
+    expect(badBody.error.code).toBe("invalid_request");
+    expect(badBody.error.message).toBe('"format" must be "text".');
+
+    const broken: AdmissionStore = {
+      commit: () => undefined,
+      listRecords: () => {
+        throw new Error("internal detail");
+      },
+      listEvents: () => [],
+    };
+    const textFailure = await handlerWith(broken)(
+      request("/federation/participants", { headers: { accept: "text/markdown" } }),
+    );
+    expect(textFailure.status).toBe(503);
+    expect(textFailure.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(JSON.parse(await textFailure.text())).toEqual({
+      error: { code: "directory_unavailable", message: "The participant directory is unavailable." },
+    });
+  });
+});

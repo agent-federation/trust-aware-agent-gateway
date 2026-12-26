@@ -54,6 +54,10 @@ import {
   liveDiscoveryEnabled,
 } from "./liveDiscovery.js";
 import { createGatewayServer as createMcpGatewayServer } from "./mcpServer.js";
+import {
+  serializeParticipantDeclarationsText,
+  serializeParticipantDirectoryText,
+} from "./memberSurfaceText.js";
 import { type DelegationDecision, type DelegationRequest, evaluateDelegation } from "./orchestrator.js";
 import {
   ParticipantDeclarationResolver,
@@ -65,10 +69,15 @@ import {
   PARTICIPANT_DIRECTORY_CACHE_CONTROL,
   ParticipantDirectoryError,
   parseParticipantDirectoryQuery,
-  type SerializedParticipantDirectory,
   serializeParticipantDirectoryPage,
 } from "./participantDirectory.js";
 import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs } from "./registry.js";
+import {
+  chooseSurfaceRepresentation,
+  MEMBERS_ALTERNATE_LINK,
+  TEXT_MARKDOWN_CONTENT_TYPE,
+  VARY_ACCEPT,
+} from "./surfaceNegotiation.js";
 import { deploymentEnvironment, type SnapshotAuthorityKey } from "./trustRoots.js";
 import {
   DEFAULT_TRUST_SNAPSHOT_PATH,
@@ -412,7 +421,6 @@ const STATIC_FILES: Readonly<
   "/app.js": { file: "app.js", headers: JS_HEADERS },
   "/styles.css": { file: "styles.css", headers: CSS_HEADERS },
   "/favicon.svg": { file: "favicon.svg", headers: SVG_HEADERS },
-  "/members": { file: "members.html", headers: HTML_HEADERS },
   "/members.js": { file: "members.js", headers: JS_HEADERS },
 };
 
@@ -1033,6 +1041,14 @@ export function createHandler(
   const toResponse = (result: HttpResult): Response =>
     new Response(result.body, { status: result.status, headers: result.headers });
 
+  // HEAD on a route that supports it must return GET's status and headers with
+  // no body (the directory route builds HttpResult before this point).
+  const toHeadAwareResponse = (result: HttpResult, method: string): Response =>
+    new Response(method === "HEAD" ? null : result.body, {
+      status: result.status,
+      headers: result.headers,
+    });
+
   /** Machine-readable admission refusal: static message, never exception text. */
   function admissionRefusalResponse(outcome: AdmissionRefusal): Response {
     const reasons = outcome.reasons.filter((reason): reason is (typeof ADMISSION_REFUSAL_REASONS)[number] =>
@@ -1354,6 +1370,87 @@ export function createHandler(
     }
 
     try {
+      // Issue #135 (slice A): `/members` is the human page with an
+      // agent-readable text rendering and machine-discovery headers. The HTML
+      // stays the default for `*/*`; `?format=text` or `Accept: text/markdown`
+      // renders the same directory page model as markdown.
+      if (route === "/members") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        }
+        const representation = chooseSurfaceRepresentation(
+          url.searchParams,
+          request.headers.get("accept"),
+          "text/html",
+        );
+        if (!representation.ok) {
+          return toHeadAwareResponse(
+            failure(400, "invalid_request", representation.message, {}, { "cache-control": "no-store" }),
+            method,
+          );
+        }
+        if (representation.representation === "text") {
+          let serialized: { readonly body: Uint8Array; readonly etag: string };
+          try {
+            const query = parseParticipantDirectoryQuery(url.searchParams);
+            const page = buildParticipantDirectoryPage(admissionStore, query, GATEWAY_DOMAIN);
+            serialized = serializeParticipantDirectoryText(page);
+          } catch (error) {
+            if (error instanceof ParticipantDirectoryError) {
+              if (error.code === "directory_unavailable") {
+                return toHeadAwareResponse(
+                  failure(
+                    503,
+                    "directory_unavailable",
+                    "The participant directory is unavailable.",
+                    {},
+                    { "cache-control": "no-store" },
+                  ),
+                  method,
+                );
+              }
+              return toHeadAwareResponse(
+                failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
+                method,
+              );
+            }
+            throw error;
+          }
+          if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
+            return new Response(null, {
+              status: 304,
+              headers: {
+                etag: serialized.etag,
+                "cache-control": "no-store",
+                vary: VARY_ACCEPT,
+                link: MEMBERS_ALTERNATE_LINK,
+              },
+            });
+          }
+          return toHeadAwareResponse(
+            {
+              status: 200,
+              body: serialized.body,
+              headers: {
+                ...JSON_HEADERS,
+                "content-type": TEXT_MARKDOWN_CONTENT_TYPE,
+                etag: serialized.etag,
+                "cache-control": "no-store",
+                vary: VARY_ACCEPT,
+                link: MEMBERS_ALTERNATE_LINK,
+              },
+            },
+            method,
+          );
+        }
+        return new Response(method === "HEAD" ? null : Bun.file(path.join(PUBLIC_DIR, "members.html")), {
+          headers: {
+            ...HTML_HEADERS,
+            vary: VARY_ACCEPT,
+            link: MEMBERS_ALTERNATE_LINK,
+          },
+        });
+      }
       const staticFile = STATIC_FILES[route];
       if (staticFile !== undefined) {
         if (method !== "GET" && method !== "HEAD") {
@@ -1473,18 +1570,59 @@ export function createHandler(
       // nothing is ranked, and an unreadable store is a 503 rather than an empty
       // list. Design: docs/MEMBER-DISCOVERY.md.
       if (route === "/federation/participants") {
-        if (method !== "GET") {
-          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET or HEAD only."));
         }
-        let serialized: SerializedParticipantDirectory;
+        const representation = chooseSurfaceRepresentation(
+          url.searchParams,
+          request.headers.get("accept"),
+          "application/json",
+        );
+        if (!representation.ok) {
+          return toHeadAwareResponse(
+            failure(400, "invalid_request", representation.message, {}, { "cache-control": "no-store" }),
+            method,
+          );
+        }
         try {
           const query = parseParticipantDirectoryQuery(url.searchParams);
           const page = buildParticipantDirectoryPage(admissionStore, query, GATEWAY_DOMAIN);
-          serialized = serializeParticipantDirectoryPage(page);
+          const serialized =
+            representation.representation === "text"
+              ? serializeParticipantDirectoryText(page)
+              : serializeParticipantDirectoryPage(page);
+          const contentType =
+            representation.representation === "text"
+              ? TEXT_MARKDOWN_CONTENT_TYPE
+              : "application/json; charset=utf-8";
+          if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
+            return new Response(null, {
+              status: 304,
+              headers: {
+                etag: serialized.etag,
+                "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+                vary: VARY_ACCEPT,
+              },
+            });
+          }
+          return toHeadAwareResponse(
+            {
+              status: 200,
+              body: serialized.body,
+              headers: {
+                ...JSON_HEADERS,
+                "content-type": contentType,
+                etag: serialized.etag,
+                "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+                vary: VARY_ACCEPT,
+              },
+            },
+            method,
+          );
         } catch (error) {
           if (error instanceof ParticipantDirectoryError) {
             if (error.code === "directory_unavailable") {
-              return toResponse(
+              return toHeadAwareResponse(
                 failure(
                   503,
                   "directory_unavailable",
@@ -1494,29 +1632,16 @@ export function createHandler(
                     "cache-control": "no-store",
                   },
                 ),
+                method,
               );
             }
-            return toResponse(
+            return toHeadAwareResponse(
               failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
+              method,
             );
           }
           throw error;
         }
-        if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
-          return new Response(null, {
-            status: 304,
-            headers: { etag: serialized.etag, "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL },
-          });
-        }
-        return new Response(serialized.body, {
-          status: 200,
-          headers: {
-            ...JSON_HEADERS,
-            "content-type": "application/json; charset=utf-8",
-            etag: serialized.etag,
-            "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
-          },
-        });
       }
       // Issue #122: a separate declarations representation over the same
       // admitted rows. Filtering by capability or role narrows one page of
@@ -1525,10 +1650,43 @@ export function createHandler(
         if (method !== "GET") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
         }
+        const representation = chooseSurfaceRepresentation(
+          url.searchParams,
+          request.headers.get("accept"),
+          "application/json",
+        );
+        if (!representation.ok) {
+          return toResponse(
+            failure(400, "invalid_request", representation.message, {}, { "cache-control": "no-store" }),
+          );
+        }
         try {
           const query = parseParticipantDeclarationsQuery(url.searchParams);
           const page = await declarationResolver.page(query);
-          return toResponse(json(200, page));
+          if (representation.representation === "text") {
+            const serialized = serializeParticipantDeclarationsText(page);
+            if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
+              return new Response(null, {
+                status: 304,
+                headers: {
+                  etag: serialized.etag,
+                  "cache-control": "no-store",
+                  vary: VARY_ACCEPT,
+                },
+              });
+            }
+            return new Response(serialized.body, {
+              status: 200,
+              headers: {
+                ...JSON_HEADERS,
+                "content-type": TEXT_MARKDOWN_CONTENT_TYPE,
+                etag: serialized.etag,
+                "cache-control": "no-store",
+                vary: VARY_ACCEPT,
+              },
+            });
+          }
+          return toResponse(json(200, page, { vary: VARY_ACCEPT }));
         } catch (error) {
           if (error instanceof ParticipantDirectoryError) {
             if (error.code === "directory_unavailable") {

@@ -63,6 +63,27 @@ describe("discovery: GET /llms.txt", () => {
     const response = await handler()(post("/llms.txt"));
     expect(response.status).toBe(405);
   });
+
+  test("names the live member surfaces and the full registration recipe", () => {
+    const text = readFileSync(path.join(REPO_ROOT, "llms.txt"), "utf8");
+    expect(text).toContain("## Live member surfaces");
+    expect(text).toContain("https://gateway.zae.life/federation/participants");
+    expect(text).toContain("https://gateway.zae.life/federation/participants/declarations");
+    expect(text).toContain("https://gateway.zae.life/members");
+    expect(text).toContain("Accept: text/markdown");
+    expect(text).toContain("?format=text");
+    expect(text).toContain('Link: </federation/participants>; rel="alternate"; type="application/json"');
+    expect(text).toContain("If-None-Match");
+    expect(text).toContain("HEAD");
+    expect(text).toContain("agent-federation:registration:v2");
+    expect(text).toContain("descriptor_hash");
+    expect(text).toContain("idempotencyKey");
+    expect(text).toContain("idempotency_conflict");
+    expect(text).toContain("identity.json");
+    expect(text).toContain("profile.json");
+    expect(text).toContain("decided_at DESC, acceptance_id DESC");
+    expect(text).toContain("declarationUnavailable");
+  });
 });
 
 describe("discovery: GET /.well-known/agent-federation.json", () => {
