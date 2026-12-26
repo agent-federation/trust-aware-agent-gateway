@@ -359,11 +359,18 @@ transport/shape failures stay `400` / `413` / `415` / `429`):
   accepted. A store that throws if touched is used in tests to pin this.
 - `src/joinRateLimit.ts` provides the bounded per-source fixed-window limiter:
   default `30` requests per `60` seconds per source, at most `1024` retained
-  source buckets with expired/oldest eviction. The source key is the serving
-  process's client IP (or first `X-Forwarded-For` address for injected/test
-  handlers; absent header shares one `unknown` bucket). Exceeding the budget is
-  `429` with a `Retry-After` header and static JSON, before body work. The same
-  limiter instance is shared with slice 3's `POST /join/init`.
+  source buckets with expired/least-recently-used eviction (bucket order is
+  refreshed on every access, including denied requests). The source key
+  prefers the first `X-Forwarded-For` address set by the trusted reverse proxy
+  (Caddy in the hosted deployment), falls back to the connecting peer address
+  from Bun's `requestIP`, and shares one `unknown` bucket when neither is
+  available. Exceeding the budget is `429` with a `Retry-After` header and
+  static JSON, before body work. The same limiter instance is shared with slice
+  3's `POST /join/init`.
+- Trust boundary for the limiter: it is a resource guard, not identity or
+  authority. Preferring `X-Forwarded-For` assumes a trusted reverse proxy sets
+  or overwrites that header; a direct-exposure deployment must not trust
+  arbitrary client-supplied XFF (strip it or key by the peer address instead).
 
 ## Open questions
 

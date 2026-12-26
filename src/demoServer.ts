@@ -54,7 +54,12 @@ import {
   selectApiRepresentation,
   selectPageRepresentation,
 } from "./contentNegotiation.js";
-import { createJoinRateLimiter, defaultJoinSourceKey, type JoinRateLimiter } from "./joinRateLimit.js";
+import {
+  createJoinRateLimiter,
+  defaultJoinSourceKey,
+  type JoinRateLimiter,
+  joinSourceKeyFrom,
+} from "./joinRateLimit.js";
 import {
   JOIN_VALIDATE_MAX_BODY_BYTES,
   parseJoinValidateBody,
@@ -1959,7 +1964,7 @@ export function startDemoServer(options: DemoServerOptions = {}, deps: DemoServe
     {
       ...deps,
       clientSource:
-        deps.clientSource ?? ((request) => requestSources.get(request) ?? defaultJoinSourceKey(request)),
+        deps.clientSource ?? ((request) => joinSourceKeyFrom(request, requestSources.get(request))),
     },
   );
   const port = options.port ?? Number(env.PORT ?? 8080);

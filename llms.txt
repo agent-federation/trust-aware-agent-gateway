@@ -37,8 +37,11 @@ gateway. It needs no operator token and issues no authority, token or credential
   no acceptance store; `valid: true` means the assembled bytes/signature are
   consistent, not that the nonce is known or registration will succeed. 64 KiB
   body cap, `Cache-Control: no-store`, request bodies not logged, no private key
-  accepted; rate limit 30 requests per 60 s per source (bounded 1,024 source
-  buckets, `429` + `Retry-After` static JSON).
+  accepted; rate limit 30 requests per 60 s per source (source is the trusted
+  proxy's first `X-Forwarded-For` address, else the peer address; bounded 1,024
+  source buckets with LRU eviction, `429` + `Retry-After` static JSON). The
+  limit is a resource guard, not identity: trusting `X-Forwarded-For` assumes a
+  trusted reverse proxy sets it; direct exposure must not trust arbitrary XFF.
 - Admission contract: https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md
 - Join path: https://github.com/agent-federation/.github/blob/main/docs/federation/join.md
 - Join request form: https://github.com/agent-federation/.github/issues/new?template=join.yml
