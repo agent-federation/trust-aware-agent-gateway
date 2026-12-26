@@ -352,6 +352,26 @@ re-deriving the prefix.
 9. The directory never selects a current identity version. Two active acceptances for one
    participant are two records with two dates, and the page shows them that way.
 
+## Agent view: text/markdown (Issue #135)
+
+The JSON pages above stay canonical for acting; the text rendering is the same page model serialized
+for reading, and it is a **format, not a surface**: same rows, same order (`decided_at DESC,
+acceptance_id DESC`), same `nextCursor`, same `limitations[]` verbatim. It never adds declaration
+fields to the directory or membership predicates to the declarations.
+
+- Selected by an explicit `?format=text` (alias `markdown`) or `Accept: text/markdown`, on
+  `/federation/participants`, `/federation/participants/declarations` and `/members`. An explicit
+  `format` wins over `Accept`; an unknown `format` is `400`, never a silent fallback.
+- A wildcard `Accept` (curl's default, a shared cache, a browser) never selects markdown: JSON stays
+  the API default and HTML the page default. Browsers send `text/html`, so humans are unaffected.
+- Negotiated responses carry `Vary: Accept`. The text variant has its own strong `ETag` over its own
+  bytes (`If-None-Match` → `304`), never the JSON one. Declarations have no `ETag` until `resolvedAt`
+  is stable (#136).
+- `HEAD` is supported on the directory and declarations routes (same headers, no body).
+- `/members` advertises the machine view with `Link: </federation/participants>; rel="alternate";
+  type="application/json"` and the matching `<link rel="alternate">`; `?format=json` on the page
+  returns the directory JSON, `?format=text` returns the directory markdown — one serializer, no copy.
+
 ## Slices
 
 | Slice | Scope | Tests | Write path |

@@ -29,6 +29,7 @@ import { extractIdentityProfileRef, parseIdentityPublication } from "./identityP
 import {
   buildParticipantDirectoryPage,
   decodeCursor,
+  isoTimestamp,
   type ParticipantDirectoryCursor,
   ParticipantDirectoryError,
   type ParticipantDirectoryPage,
@@ -168,6 +169,62 @@ function parseFilter(value: string | null, name: string): string | null {
     throw invalid(`"${name}" must be a non-empty token of at most 64 characters.`);
   }
   return trimmed;
+}
+
+export const PARTICIPANT_DECLARATIONS_TEXT_MEDIA_TYPE = "text/markdown";
+
+function declaredInterfaceText(entry: DeclaredInterface): string {
+  const version = entry.version === undefined ? "" : ` (${entry.version})`;
+  return `${entry.protocol} <${entry.endpoint}>${version}`;
+}
+
+function declarationBlock(index: number, declaration: ParticipantDeclaration): string[] {
+  const heading = `## ${index + 1}. ${declaration.subjectVersionId} — ${declaration.acceptanceId}`;
+  const common = [`participantId: ${declaration.participantId}`, `homeDomain: ${declaration.homeDomain}`];
+  if (!declaration.declared) {
+    return [
+      heading,
+      "",
+      ...common,
+      "declared: false",
+      `declarationUnavailable: ${declaration.declarationUnavailable ?? "unknown"}`,
+      "This means the gateway could not establish the declaration at request time; it does not mean the capability is absent.",
+    ];
+  }
+  const lines = [heading, "", ...common, "declared: true", `binding: ${declaration.binding ?? "none"}`];
+  if (declaration.role !== undefined) lines.push(`role: ${declaration.role}`);
+  lines.push(`capabilities: ${(declaration.capabilities ?? []).join(", ") || "none"}`);
+  const interfaces = (declaration.interfaces ?? []).map(declaredInterfaceText);
+  lines.push(`interfaces: ${interfaces.join("; ") || "none"}`);
+  if (declaration.profileDigest !== undefined) lines.push(`profileDigest: ${declaration.profileDigest}`);
+  if (declaration.resolvedAt !== undefined) lines.push(`resolvedAt: ${isoTimestamp(declaration.resolvedAt)}`);
+  lines.push("Declared by the participant, not verified by the gateway.");
+  return lines;
+}
+
+/**
+ * Markdown rendering of the same declarations page (Issue #135): same rows, same
+ * order, same reasons, same `limitations[]` verbatim. A reading view — the JSON
+ * remains the acting view, and this rendering never merges the directory into it.
+ */
+export function renderParticipantDeclarationsText(page: ParticipantDeclarationsPage): string {
+  const header = [
+    "# Member declarations",
+    "",
+    `schemaVersion: ${page.schemaVersion}`,
+    `snapshot: acceptances=${String(page.snapshot.acceptances)}, participants=${String(page.snapshot.participants)}, latestDecidedAt=${isoTimestamp(page.snapshot.latestDecidedAt)}`,
+    `totalAcceptances: ${String(page.totalAcceptances)} (acceptance rows examined in this request)`,
+    `nextCursor: ${page.nextCursor ?? "none"}`,
+    "",
+    "Declarations are claims published by the participant and bound to the accepted identity version; they are not a membership rule and not a guarantee.",
+    "",
+  ];
+  const blocks = page.declarations.flatMap((declaration, index) => [
+    ...declarationBlock(index, declaration),
+    "",
+  ]);
+  const limitations = page.limitations.map((entry) => `- ${entry}`);
+  return [...header, ...blocks, "## Limitations", "", ...limitations, ""].join("\n");
 }
 
 export function parseParticipantDeclarationsQuery(params: URLSearchParams): ParticipantDeclarationsQuery {

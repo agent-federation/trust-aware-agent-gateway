@@ -246,6 +246,73 @@ export function serializeParticipantDirectoryPage(
   return { body, etag };
 }
 
+export const PARTICIPANT_DIRECTORY_TEXT_MEDIA_TYPE = "text/markdown";
+
+/** Escape one value for a markdown table cell; empty for absent values. */
+export function markdownCell(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  return String(value).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+
+/** ISO 8601, UTC — the form an agent can compare without a locale. */
+export function isoTimestamp(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "none";
+  return new Date(ms).toISOString();
+}
+
+/**
+ * Markdown rendering of the *same* page model as the JSON response (Issue #135).
+ * Same rows, same order, same `nextCursor`, same `limitations[]` verbatim — only
+ * the serialization differs. It is a reading view, never an acting view.
+ */
+export function renderParticipantDirectoryText(page: ParticipantDirectoryPage): string {
+  const header = [
+    "# Member directory",
+    "",
+    `schemaVersion: ${page.schemaVersion}`,
+    `acceptingDomain: ${page.acceptingDomain}`,
+    `totalAcceptances: ${String(page.totalAcceptances)}`,
+    `totalParticipants: ${String(page.totalParticipants)}`,
+    `snapshot: acceptances=${String(page.snapshot.acceptances)}, participants=${String(page.snapshot.participants)}, latestDecidedAt=${isoTimestamp(page.snapshot.latestDecidedAt)}`,
+    `nextCursor: ${page.nextCursor ?? "none"}`,
+    "",
+    "One row is an acceptance, not a person; no version is marked current.",
+    "",
+    "| participantId | homeDomain | subjectVersionId | acceptanceId | acceptedAt | lifecycleState | identityBasis | identityResolvedAt | identityPublicationUrl | identityPublicationDigest |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  ];
+  const rows = page.participants.map((row) =>
+    [
+      markdownCell(row.participantId),
+      markdownCell(row.homeDomain),
+      markdownCell(row.subjectVersionId),
+      markdownCell(row.acceptanceId),
+      isoTimestamp(row.acceptedAt),
+      markdownCell(row.lifecycleState),
+      markdownCell(row.identityBasis),
+      isoTimestamp(row.identityResolvedAt),
+      markdownCell(row.identityPublicationUrl),
+      markdownCell(row.identityPublicationDigest),
+    ]
+      .map((cell) => ` ${cell} `)
+      .join("|")
+      .replace(/^/, "|")
+      .replace(/$/, "|"),
+  );
+  const limitations = page.limitations.map((entry) => `- ${entry}`);
+  return [...header, ...rows, "", "## Limitations", "", ...limitations, ""].join("\n");
+}
+
+/** Text body plus its own strong entity tag, never the JSON one. */
+export function serializeParticipantDirectoryText(page: ParticipantDirectoryPage): {
+  readonly body: string;
+  readonly etag: string;
+} {
+  const body = renderParticipantDirectoryText(page);
+  const etag = `"${createHash("sha256").update(body).digest("hex")}"`;
+  return { body, etag };
+}
+
 /**
  * `If-None-Match` uses **weak** comparison (RFC 9110 §13.1.2), even though this
  * server only emits strong tags: a client or proxy may send `W/"…"`, and a
