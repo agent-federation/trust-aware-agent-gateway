@@ -27,6 +27,18 @@ gateway. It needs no operator token and issues no authority, token or credential
   `https://<home_domain>/.well-known/agent-federation/profile.json`, verifies the
   ed25519 proof of possession and the profile hash, and returns a UIA
   `LocalAcceptanceRecord`.
+- Admission request budget: both admission routes share a bounded per-source
+  budget separate from `/join/*` (default 30 requests per 60 s; source is the
+  trusted proxy's first `X-Forwarded-For`, else the peer; 1,024 buckets with
+  LRU eviction; `429` `too_many_requests` + `Retry-After` static JSON before
+  body/nonce work). The v2 resolved path also has a verified-participant quota
+  of 10 attempts per 3,600 s keyed on `participant_id`, charged after proof of
+  possession and before profile resolution; over quota is `429`
+  `admission_quota_exceeded` + `Retry-After` with no store write. The v1
+  operator path is excluded from the participant quota. Both are resource
+  guards, not identity or authority; quota state is in-process and resets on
+  restart; defaults are configurable and validated, and malformed config fails
+  closed. The edge per-IP limit (Caddy 120/min) is a separate deployment guard.
 - Validate (read-only dry-run): POST https://gateway.zae.life/join/validate
   Body: `{ mode: "lint" | "registration", domain, identity_json, profile_json,
   public_key?, statement? }`. `lint` checks the exact `identity.json`/`profile.json`

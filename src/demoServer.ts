@@ -40,6 +40,11 @@ import {
   DEFAULT_ADMISSION_STORE_DIR,
   FileAdmissionStore,
 } from "./admission.js";
+import {
+  ADMISSION_BUDGET_MAX_KEYS,
+  type AdmissionBudgetInput,
+  resolveAdmissionBudgetConfig,
+} from "./admissionBudget.js";
 import { renderAgentLine } from "./agentLine.js";
 import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from "./assessors.js";
 import {
@@ -58,6 +63,7 @@ import {
 } from "./contentNegotiation.js";
 import { buildJoinInitResponse, JOIN_INIT_MAX_BODY_BYTES, parseJoinInitBody } from "./joinInitEndpoint.js";
 import {
+  createFixedWindowRateLimiter,
   createJoinRateLimiter,
   defaultJoinSourceKey,
   type JoinRateLimiter,
@@ -306,6 +312,12 @@ export interface DemoServerOptions {
   /** Directory of the local acceptance store (Issue #87). Default: data/admission. */
   readonly admissionStoreDir?: string;
   /**
+   * Admission request-budget overrides (Issue #161). Defaults are the decided
+   * initial policy (per-source 30/60 s; per-participant 10/3600 s); invalid
+   * values fail startup closed.
+   */
+  readonly admissionBudget?: AdmissionBudgetInput;
+  /**
    * TEST SEAM: an authority set whose private halves a test controls, so a
    * hot-reload can be exercised end to end. Production omits it and the pinned
    * authorities in src/trustRoots.ts are the only ones accepted.
@@ -382,6 +394,11 @@ export function demoEnvironmentProblems(env: Record<string, string | undefined>)
   // evaluation later. Checked here so the message names the missing setting.
   try {
     deploymentEnvironment(env.GATEWAY_ENVIRONMENT);
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
+  }
+  try {
+    resolveAdmissionBudgetConfig(undefined, env);
   } catch (error) {
     problems.push(error instanceof Error ? error.message : String(error));
   }
@@ -762,7 +779,13 @@ export interface DemoServerDeps {
   readonly identityPublicationFetch?: AdmissionIdentityPublicationFetcher;
   /** Shared bounded per-source limiter for POST /join/* (Issue #147). */
   readonly joinRateLimiter?: JoinRateLimiter;
-  /** Client source key for POST /join/* rate limiting (defaults to X-Forwarded-For). */
+  /**
+   * Bounded per-source limiter for `/federation/*` (Issue #161). Defaults to a
+   * separate instance configured from the resolved admission budget; never
+   * shared with the join limiter.
+   */
+  readonly admissionRateLimiter?: JoinRateLimiter;
+  /** Client source key for POST /join/* and /federation/* rate limiting (defaults to X-Forwarded-For). */
   readonly clientSource?: (request: Request) => string;
 }
 
@@ -958,6 +981,9 @@ export function createHandler(
   // The same environment startup validated. Reading `Bun.env` here would make the
   // injected env used by startup and tests invisible to the routes.
   const env = deps.env ?? (Bun.env as Record<string, string | undefined>);
+  // Resolve and validate the admission budget once at handler startup; a
+  // malformed env/options value throws (fail closed) rather than disabling it.
+  const admissionBudget = resolveAdmissionBudgetConfig(options.admissionBudget, env);
   const evaluate = deps.evaluate ?? evaluateDelegation;
   const auditView = deps.auditView ?? readAuditView;
   const timeoutMs = options.evaluationTimeoutMs ?? EVALUATION_TIMEOUT_MS;
@@ -998,10 +1024,19 @@ export function createHandler(
   const joinRateLimiter = deps.joinRateLimiter ?? createJoinRateLimiter();
   const clientSourceOf = deps.clientSource ?? defaultJoinSourceKey;
   const validationNow = deps.admissionNow ?? runtimeNow;
+  const admissionRateLimiter =
+    deps.admissionRateLimiter ??
+    createFixedWindowRateLimiter({
+      capacity: admissionBudget.perSource.limit,
+      windowMs: admissionBudget.perSource.windowSeconds * 1000,
+      maxSources: ADMISSION_BUDGET_MAX_KEYS,
+      now: validationNow,
+    });
   const admission = new AdmissionRegistry({
     store: admissionStore,
     uiaProvider: () => loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot }),
-    now: deps.admissionNow ?? runtimeNow,
+    now: validationNow,
+    admissionBudget,
     ...(operatorToken === undefined ? {} : { operatorToken }),
     ...(deps.profileFetch === undefined ? {} : { fetchProfile: deps.profileFetch }),
     ...(deps.identityPublicationFetch === undefined
@@ -1237,6 +1272,9 @@ export function createHandler(
     );
     if (primary === "registration_unauthorized") {
       response.headers.set("www-authenticate", "Bearer");
+    }
+    if (outcome.retryAfterSeconds !== undefined) {
+      response.headers.set("retry-after", String(outcome.retryAfterSeconds));
     }
     return response;
   }
@@ -1708,6 +1746,18 @@ export function createHandler(
         if (method !== "GET") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
         }
+        const rate = admissionRateLimiter.take(clientSourceOf(request));
+        if (!rate.allowed) {
+          return toResponse(
+            failure(
+              429,
+              "too_many_requests",
+              "Too many admission challenge requests from this source; retry later.",
+              {},
+              { "retry-after": String(rate.retryAfterSeconds) },
+            ),
+          );
+        }
         const issued = admission.issueChallenge();
         if (!issued.ok) return admissionRefusalResponse(issued);
         return toResponse(json(200, { nonce: issued.nonce, expiresAt: issued.expiresAt }));
@@ -1715,6 +1765,18 @@ export function createHandler(
       if (route === "/federation/register") {
         if (method !== "POST") {
           return toResponse(failure(405, "method_not_allowed", "POST only."));
+        }
+        const rate = admissionRateLimiter.take(clientSourceOf(request));
+        if (!rate.allowed) {
+          return toResponse(
+            failure(
+              429,
+              "too_many_requests",
+              "Too many admission registration requests from this source; retry later.",
+              {},
+              { "retry-after": String(rate.retryAfterSeconds) },
+            ),
+          );
         }
         const authorization = request.headers.get("authorization");
         const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();

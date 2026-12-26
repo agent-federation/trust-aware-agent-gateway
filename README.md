@@ -508,6 +508,17 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
     `GATEWAY_ADMISSION_OPERATOR_TOKEN` bearer token (closed with
     `registration_disabled` when unset), validates caller-supplied UIA records
     and the v1 proof-of-possession signature, and remains `self_asserted`;
+- **admission request budget (Issue #161):** a separate bounded `/federation/*`
+  per-source limiter (default 30 requests/60 s, shared by challenge and
+  register; separate from `/join/*`; `429` + `Retry-After` with
+  `too_many_requests` before body/nonce work) and a verified-participant quota
+  on the v2 resolved path (default 10 attempts/3,600 s keyed on
+  `participant_id`, charged after proof of possession and before profile
+  resolution; `429` + `Retry-After` with `admission_quota_exceeded`, no store
+  write; the v1 operator path is excluded). Both are resource guards, not
+  identity or authority; quota state is in-process and resets on restart;
+  defaults are configurable and validated (malformed config fails closed). See
+  [`docs/FEDERATION-ADMISSION.md`](docs/FEDERATION-ADMISSION.md);
 - `discover_agents` bounded read-only `local_acceptances` state whose discovery
   projection carries `identity_basis` (`resolved` with publication URL, digest
   and resolution time, or `self_asserted`); neither is authority or ranking;
@@ -536,7 +547,8 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
   out.
 
 `probation` is the only scope; `did:web`, portable attestations,
-`member`/`trusted`, multi-gateway convergence and rate-limit enforcement are out
+`member`/`trusted`, multi-gateway convergence, edge per-IP rate limiting,
+durable quota state and per-participant quotas on read/evaluate surfaces are out
 of scope. Full contract, binding rule, reason codes, store layout and
 limitations: [docs/FEDERATION-ADMISSION.md](docs/FEDERATION-ADMISSION.md).
 
@@ -848,7 +860,8 @@ trust token.
 | `src/joinRegister.ts` | #108: online `join register` — challenge, v2 statement signature, resolved registration and static refusals |
 | `src/joinValidate.ts` | #147: read-only `POST /join/validate` dry-run — lint/registration modes, closed findings vocabulary, shared admission parsers/verifier |
 | `src/agentLine.ts` | #156: `[SCOPE][subject][code] key=value` line renderer — closed tag/key shapes, PAP-compatible escaping; a projection, not a schema |
-| `src/joinRateLimit.ts` | #147: bounded per-source fixed-window limiter for `POST /join/*` (`429` + `Retry-After`) |
+| `src/joinRateLimit.ts` | #147/#161: bounded fixed-window limiter shared by `POST /join/*` and the `/federation/*` admission budget (`429` + `Retry-After`) |
+| `src/admissionBudget.ts` | #161: validated admission per-source and verified-participant quota configuration (defaults, env/options, fail-closed) |
 | `src/assessors.ts` | assessor registry: who may vouch, and with which key |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
@@ -861,7 +874,7 @@ trust token.
 | `docs/ARCHITECTURE.md` | as-built architecture, frozen semantics, fail-closed surfaces |
 | `docs/SIGNED-EVIDENCE.md` | signatures: what they establish, and what they do not |
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
-| `docs/FEDERATION-ADMISSION.md` | #87/#90/#92: admission endpoints, identity publication/binding, `profile_ref`/URN alias, fetch safety, local acceptance store and limitations |
+| `docs/FEDERATION-ADMISSION.md` | #87/#90/#92/#161: admission endpoints, identity publication/binding, `profile_ref`/URN alias, fetch safety, request budget/quota, local acceptance store and limitations |
 | `docs/JOIN-ENTRYPOINT.md` | #98: gateway join generator design, CLI/API slices and security boundary |
 | `docs/AGENT-LINES.md` | #156: tagged agent lines (`[SCOPE][subject][code] key=value`) — grammar, closed scopes, PAP-compatible escaping, and the "rendering, not a schema" rule |
 | `docs/join-recipe.md` | #146: checked-in participant join recipe served at `GET /join`; one source of truth with the `llms.txt` join section |
@@ -887,6 +900,7 @@ trust token.
 | `tests/joinRecipe.test.ts` | Issue #146: `GET`/`HEAD` `/join`, strong `ETag`/`304`, `405`, wildcard `Accept`, recipe/`llms.txt` sync |
 | `tests/joinValidate.test.ts` | Issue #147: `POST /join/validate` lint/registration checks, closed vocabularies, read-only/no-network bound, rate limit, `no-store` and log hygiene |
 | `tests/joinInitEndpoint.test.ts` | Issue #148: `POST /join/init` exact canonical texts, parity with validate/admission, public key encodings, private-key refusal, transport/bounds/limiter and no-fetch/store/log hygiene |
+| `tests/admissionBudget.test.ts` | Issue #161: admission budget config/env/defaults, shared limiter separation/LRU/reset and `/federation/*` 429 paths |
 
 ## License
 

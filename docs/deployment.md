@@ -181,6 +181,20 @@ Two things that cost an hour the first time and are worth knowing:
   once. The slot covers the whole evaluation including cleanup, so the limit
   caps real child processes and temp workspaces, not a counter. Over the limit
   the server answers `429` with `Retry-After` and starts nothing.
+- **Admission request budget (Issue #161):** the gateway enforces its own
+  `/federation/*` per-source budget (default 30 requests/60 s, separate from
+  `/join/*`) and verified-participant quota (default 10 attempts/3,600 s keyed
+  on `participant_id`); defaults are configurable with
+  `GATEWAY_ADMISSION_PER_SOURCE_LIMIT`,
+  `GATEWAY_ADMISSION_PER_SOURCE_WINDOW_SECONDS`,
+  `GATEWAY_ADMISSION_PER_PARTICIPANT_LIMIT` and
+  `GATEWAY_ADMISSION_PER_PARTICIPANT_WINDOW_SECONDS` (malformed values fail
+  startup closed). The edge per-IP limit (Caddy `120`/min) is an additional
+  **operator/deployment action**, not part of the checked-in Caddy config
+  above: stock Caddy has no built-in rate-limit directive, so it needs a
+  plugin/custom build or another edge layer, and must be verified on staging.
+  Trust `X-Forwarded-For` only from the proxy that sets it; the gateway and
+  edge guards are resource guards, not identity or authority.
 - **Timeouts do not free slots.** The evaluation budget only stops the HTTP
   response from waiting. A timed-out evaluation keeps running and keeps its
   slot until it settles; only then is the slot released. Repeated timeouts

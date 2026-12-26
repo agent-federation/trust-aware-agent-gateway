@@ -47,6 +47,7 @@ import {
   resolvedRegistrationSigningPayload,
   visibilityByParticipant,
 } from "../src/admission.js";
+import type { AdmissionBudgetInput } from "../src/admissionBudget.js";
 import { canonicalizeToBytes } from "../src/canonical.js";
 import { createHandler } from "../src/demoServer.js";
 import type { IdentityFetchResult, ProfileFetchResult } from "../src/federationFetch.js";
@@ -335,6 +336,7 @@ function makeHarness(
     readonly maxIdentityPositiveCacheEntries?: number;
     readonly maxIdentityNegativeCacheEntries?: number;
     readonly operatorToken?: string | null;
+    readonly admissionBudget?: AdmissionBudgetInput;
   } = {},
 ): Harness {
   const library = requireUia();
@@ -385,6 +387,7 @@ function makeHarness(
     ...(options.maxIdentityNegativeCacheEntries === undefined
       ? {}
       : { maxIdentityNegativeCacheEntries: options.maxIdentityNegativeCacheEntries }),
+    ...(options.admissionBudget === undefined ? {} : { admissionBudget: options.admissionBudget }),
   });
   return {
     registry,
@@ -1615,6 +1618,7 @@ describe("admission HTTP endpoints", () => {
       readonly fetchProfile?: (homeDomain: string) => Promise<ProfileFetchResult>;
       readonly identityPublicationFetch?: AdmissionIdentityPublicationFetcher;
       readonly operatorToken?: string | null;
+      readonly admissionBudget?: AdmissionBudgetInput;
     } = {},
   ) {
     const dir = mkdtempSync(path.join(tmpdir(), "tagw-admission-http-"));
@@ -1627,6 +1631,7 @@ describe("admission HTTP endpoints", () => {
         auditLedgerPath: path.join(dir, "audit.jsonl"),
         admissionStoreDir: path.join(dir, "admission"),
         now: BASE_TIME,
+        ...(options.admissionBudget === undefined ? {} : { admissionBudget: options.admissionBudget }),
       },
       {
         env:
@@ -2053,6 +2058,171 @@ describe("admission HTTP endpoints", () => {
       harness.cleanup();
     }
   });
+
+  uiaTest(
+    "per-source admission budget is shared by challenge/register, separate from /join/*, and consumed before nonce reservation",
+    async () => {
+      const harness = httpHarness({
+        operatorToken: null,
+        identityPublicationFetch: identityFetchFor(),
+        admissionBudget: { perSource: { limit: 2, windowSeconds: 10 } },
+      });
+      try {
+        const challengeResponse = await harness.handler(
+          new Request("http://localhost:8080/federation/challenge"),
+        );
+        expect(challengeResponse.status).toBe(200);
+        const challenge = (await challengeResponse.json()) as { nonce: string };
+
+        // Second slot is spent by a malformed body; the route starts no work.
+        const bad = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{not json",
+          }),
+        );
+        expect(bad.status).not.toBe(429);
+
+        const request = makeResolvedRequest({
+          nonce: challenge.nonce,
+          idempotencyKey: "http-budget-refused",
+        });
+        const refused = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(request),
+          }),
+        );
+        expect(refused.status).toBe(429);
+        expect(refused.headers.get("retry-after")).toBe("10");
+        expect(refused.headers.get("cache-control")).toBe("no-store");
+        const body = (await refused.json()) as {
+          error: { code: string; message: string };
+        };
+        expect(body.error.code).toBe("too_many_requests");
+        expect(body.error.message).toBe(
+          "Too many admission registration requests from this source; retry later.",
+        );
+        expect(JSON.stringify(body)).not.toContain("nonce");
+        expect(acceptanceViews(new FileAdmissionStore(harness.storeDir))).toHaveLength(0);
+
+        // /join/* has its own limiter instance and is unaffected by the
+        // exhausted admission budget for the same source.
+        const joinResponse = await harness.handler(
+          new Request("http://localhost:8080/join/validate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+          }),
+        );
+        expect(joinResponse.status).toBe(400);
+
+        // The per-source refusal consumed no nonce: after the window resets,
+        // the same nonce/request registers successfully without a new challenge.
+        harness.clock.value = BASE_TIME + 11_000;
+        const accepted = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(request),
+          }),
+        );
+        expect(accepted.status).toBe(200);
+        expect(acceptanceViews(new FileAdmissionStore(harness.storeDir))).toHaveLength(1);
+      } finally {
+        harness.cleanup();
+      }
+    },
+  );
+
+  uiaTest(
+    "verified-participant quota returns 429 admission_quota_exceeded with Retry-After and skips profile fetch/store writes",
+    async () => {
+      let profileCalls = 0;
+      const harness = httpHarness({
+        operatorToken: null,
+        identityPublicationFetch: identityFetchFor(),
+        admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+        fetchProfile: async (homeDomain) => {
+          profileCalls += 1;
+          return {
+            ok: true,
+            url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
+            bytes: PROFILE_BYTES,
+          };
+        },
+      });
+      try {
+        const challengeResponse = await harness.handler(
+          new Request("http://localhost:8080/federation/challenge"),
+        );
+        const challenge = (await challengeResponse.json()) as { nonce: string };
+        const firstRequest = makeResolvedRequest({
+          nonce: challenge.nonce,
+          idempotencyKey: "http-quota-first",
+        });
+        const first = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(firstRequest),
+          }),
+        );
+        expect(first.status).toBe(200);
+        const firstRecord = (await first.json()) as Record<string, unknown>;
+        expect(profileCalls).toBe(1);
+
+        const challenge2Response = await harness.handler(
+          new Request("http://localhost:8080/federation/challenge"),
+        );
+        const challenge2 = (await challenge2Response.json()) as { nonce: string };
+        const secondRequest = makeResolvedRequest({
+          nonce: challenge2.nonce,
+          idempotencyKey: "http-quota-second",
+        });
+        const refused = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(secondRequest),
+          }),
+        );
+        expect(refused.status).toBe(429);
+        expect(refused.headers.get("retry-after")).toBe("3600");
+        expect(refused.headers.get("cache-control")).toBe("no-store");
+        const body = (await refused.json()) as {
+          error: { code: string; message: string; reasons: string[] };
+        };
+        expect(body.error.code).toBe("admission_quota_exceeded");
+        expect(body.error.reasons).toEqual(["admission_quota_exceeded"]);
+        expect(body.error.message).toBe(
+          "The participant has reached its admission quota; retry after the quota window resets.",
+        );
+        expect(body.error.message).not.toMatch(/nonce|token|key|path|tmp/i);
+        expect(profileCalls).toBe(1);
+        const stored = acceptanceViews(new FileAdmissionStore(harness.storeDir));
+        expect(stored).toHaveLength(1);
+        expect(stored[0]?.acceptance_id).toBe(String(firstRecord.acceptance_id));
+        expect(stored[0]?.lifecycle_state).toBe("ACTIVE");
+
+        // The quota refusal consumed the reserved nonce; a new idempotency key
+        // with the same nonce is a replay, not another quota charge.
+        const replay = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...secondRequest, idempotencyKey: "http-quota-replay" }),
+          }),
+        );
+        expect(replay.status).toBe(409);
+        expect(((await replay.json()) as { error: { code: string } }).error.code).toBe("nonce_replayed");
+      } finally {
+        harness.cleanup();
+      }
+    },
+  );
 });
 
 describe("resolved identity registration (Slice 2)", () => {
@@ -3532,5 +3702,326 @@ describe("identity resolution cache bounds and expiry", () => {
     const refreshed = await registerResolved(harness, { idempotencyKey: "ttl-clock-3" });
     expect(refreshed.outcome.ok).toBe(true);
     expect(calls).toBe(2);
+  });
+});
+
+describe("admission request budget and verified-participant quota (Issue #161)", () => {
+  uiaTest(
+    "verified-participant quota charges post-proof attempts and refuses before profile fetch and store commit",
+    async () => {
+      let profileCalls = 0;
+      const harness = makeHarness({
+        operatorToken: null,
+        admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+        fetchProfile: async (homeDomain) => {
+          profileCalls += 1;
+          if (profileCalls === 1) return { ok: false, reason: "profile_fetch_failed" };
+          return {
+            ok: true,
+            url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
+            bytes: PROFILE_BYTES,
+          };
+        },
+      });
+
+      const first = await registerResolved(harness, { idempotencyKey: "quota-post-1" });
+      expect(first.outcome).toMatchObject({ ok: false, reasons: ["profile_fetch_failed"] });
+      expect(profileCalls).toBe(1);
+      expect(harness.store.listRecords()).toHaveLength(0);
+
+      const second = await registerResolved(harness, { idempotencyKey: "quota-post-2" });
+      expect(second.outcome).toMatchObject({ ok: false, reasons: ["admission_quota_exceeded"] });
+      const retryAfter = (second.outcome as { retryAfterSeconds?: number }).retryAfterSeconds;
+      expect(retryAfter).toBeGreaterThan(0);
+      expect(profileCalls).toBe(1);
+      expect(harness.store.listRecords()).toHaveLength(0);
+
+      // A fresh window allows the next verified attempt.
+      harness.clock.value = BASE_TIME + 3_600_000;
+      const third = await registerResolved(harness, { idempotencyKey: "quota-post-3" });
+      expect(third.outcome.ok).toBe(true);
+      expect(profileCalls).toBe(2);
+      expect(harness.store.listRecords()).toHaveLength(1);
+    },
+  );
+
+  uiaTest("profile hash and schema refusals after proof are charged to the participant quota", async () => {
+    const wrongButValidProfile = profileBytesOf(
+      '{"profile_version":"0.1.0","role":"worker","name":"different","capabilities":[],"interfaces":[],"constraints":{}}',
+    );
+    const schemaInvalidProfile = profileBytesOf(
+      '{"profile_version":"0.1.0","role":"worker","capabilities":[],"interfaces":[],"constraints":{},"extra":true}',
+    );
+    let profileCalls = 0;
+    const harness = makeHarness({
+      operatorToken: null,
+      admissionBudget: { perParticipant: { limit: 2, windowSeconds: 3600 } },
+      fetchProfile: async (homeDomain) => {
+        profileCalls += 1;
+        return {
+          ok: true,
+          url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
+          bytes: profileCalls === 1 ? wrongButValidProfile : schemaInvalidProfile,
+        };
+      },
+    });
+
+    const hashFailure = await registerResolved(harness, { idempotencyKey: "post-proof-hash" });
+    expect(hashFailure.outcome).toMatchObject({
+      ok: false,
+      reasons: ["profile_hash_mismatch"],
+    });
+    const schemaFailure = await registerResolved(harness, {
+      idempotencyKey: "post-proof-schema",
+    });
+    expect(schemaFailure.outcome).toMatchObject({
+      ok: false,
+      reasons: ["profile_schema_invalid"],
+    });
+    const over = await registerResolved(harness, { idempotencyKey: "post-proof-over" });
+    expect(over.outcome).toMatchObject({
+      ok: false,
+      reasons: ["admission_quota_exceeded"],
+    });
+    expect(profileCalls).toBe(2);
+    expect(harness.store.listRecords()).toHaveLength(0);
+  });
+
+  uiaTest(
+    "a forged/invalid attempt does not charge a victim's bucket, and participants have separate buckets",
+    async () => {
+      const VICTIM_DOMAIN = "victim.example";
+      const VICTIM_PARTICIPANT_ID = `participant:${VICTIM_DOMAIN}`;
+      const VICTIM_VERSION_ID = `idv:${VICTIM_DOMAIN}@1`;
+      const victimParticipant = resolvedParticipantRecord({
+        id: VICTIM_PARTICIPANT_ID,
+        home_domain: VICTIM_DOMAIN,
+      });
+      const victimDescriptor = resolvedDescriptor({
+        id: VICTIM_VERSION_ID,
+        participant_id: VICTIM_PARTICIPANT_ID,
+      });
+      const victimBytes = publicationBytes(publicationEnvelope(victimParticipant, victimDescriptor));
+      const attackerParticipant = resolvedParticipantRecord({
+        id: "participant:attacker.example",
+        home_domain: "attacker.example",
+      });
+      const attackerDescriptor = resolvedDescriptor({
+        id: "idv:attacker.example@1",
+        participant_id: "participant:attacker.example",
+      });
+      const attackerBytes = publicationBytes(publicationEnvelope(attackerParticipant, attackerDescriptor));
+      const resolvedBytes = publicationBytes();
+      let servedForVictim = attackerBytes;
+      const harness = makeHarness({
+        operatorToken: null,
+        admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+        fetchProfile: async (homeDomain) => {
+          if (homeDomain !== VICTIM_DOMAIN && homeDomain !== RESOLVED_DOMAIN) {
+            return { ok: false, reason: "profile_fetch_failed" };
+          }
+          return {
+            ok: true,
+            url: `https://${homeDomain}/.well-known/agent-federation/profile.json`,
+            bytes: PROFILE_BYTES,
+          };
+        },
+        fetchIdentityPublication: async (homeDomain) => {
+          if (homeDomain === VICTIM_DOMAIN) {
+            return {
+              ok: true,
+              url: `https://${VICTIM_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
+              bytes: servedForVictim,
+            };
+          }
+          if (homeDomain === RESOLVED_DOMAIN) {
+            return { ok: true, url: RESOLVED_PUBLICATION_URL, bytes: resolvedBytes };
+          }
+          return { ok: false, reason: "identity_fetch_failed" };
+        },
+      });
+
+      // An invalid binding (a publication that does not match the victim's
+      // host/participant) is refused before proof and does not charge the victim.
+      const bindingChallenge = issueChallenge(harness.registry);
+      const badBinding = makeResolvedRequest({
+        participant_id: VICTIM_PARTICIPANT_ID,
+        identity_version_id: VICTIM_VERSION_ID,
+        descriptor: victimDescriptor,
+        nonce: bindingChallenge.nonce,
+        idempotencyKey: "victim-bad-binding",
+      });
+      const bindingOutcome = await submitResolved(harness.registry, badBinding);
+      expect(bindingOutcome).toMatchObject({
+        ok: false,
+        reasons: ["identity_domain_mismatch"],
+      });
+
+      // A forged signature naming the victim is refused by proof of
+      // possession and also does not charge the victim's bucket. Expire the
+      // 60 s negative identity cache from the binding mismatch first (still
+      // inside the 3,600 s quota window).
+      harness.clock.value = BASE_TIME + IDENTITY_NEGATIVE_CACHE_TTL_MS + 1;
+      servedForVictim = victimBytes;
+      const forgedChallenge = issueChallenge(harness.registry);
+      const forged = makeResolvedRequest({
+        participant_id: VICTIM_PARTICIPANT_ID,
+        identity_version_id: VICTIM_VERSION_ID,
+        descriptor: victimDescriptor,
+        nonce: forgedChallenge.nonce,
+        idempotencyKey: "victim-forged",
+        signKey: OTHER_KEY,
+      });
+      const forgedOutcome = await submitResolved(harness.registry, forged);
+      expect(forgedOutcome).toMatchObject({ ok: false, reasons: ["signature_invalid"] });
+
+      // The invalid attempts did not charge the victim (limit is 1): a valid
+      // victim registration still succeeds.
+      const victim = await registerResolved(harness, {
+        participant_id: VICTIM_PARTICIPANT_ID,
+        identity_version_id: VICTIM_VERSION_ID,
+        descriptor: victimDescriptor,
+        idempotencyKey: "victim-valid",
+      });
+      expect(victim.outcome.ok).toBe(true);
+
+      // A different participant has a separate bucket and also succeeds.
+      const other = await registerResolved(harness, { idempotencyKey: "other-participant" });
+      expect(other.outcome.ok).toBe(true);
+      expect(harness.store.listRecords()).toHaveLength(2);
+    },
+  );
+
+  uiaTest("quota key is participant_id across identity versions and never subject_version_id", async () => {
+    const VERSION_2 = "idv:resolved.example@2";
+    let publication = publicationBytes();
+    const harness = makeHarness({
+      operatorToken: null,
+      admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+      fetchIdentityPublication: async (homeDomain: string) =>
+        homeDomain === RESOLVED_DOMAIN
+          ? { ok: true, url: RESOLVED_PUBLICATION_URL, bytes: publication }
+          : { ok: false, reason: "identity_fetch_failed" },
+    });
+
+    const first = await registerResolved(harness, { idempotencyKey: "version-1" });
+    expect(first.outcome.ok).toBe(true);
+
+    // Expire the 300 s positive identity cache without leaving the 3,600 s
+    // quota window, then attempt a second identity version of the same
+    // participant. The new version still shares the participant's bucket.
+    harness.clock.value = BASE_TIME + IDENTITY_POSITIVE_CACHE_TTL_MS + 1_000;
+    const descriptor2 = resolvedDescriptor({ id: VERSION_2 });
+    publication = publicationBytes(publicationEnvelope(resolvedParticipantRecord(), descriptor2));
+    const second = await registerResolved(harness, {
+      identity_version_id: VERSION_2,
+      descriptor: descriptor2,
+      idempotencyKey: "version-2",
+    });
+    expect(second.outcome).toMatchObject({
+      ok: false,
+      reasons: ["admission_quota_exceeded"],
+    });
+    expect(harness.store.listRecords()).toHaveLength(1);
+  });
+
+  uiaTest(
+    "idempotent retry does not double-charge while conflicting bytes stay idempotency_conflict and quota refusal consumes the nonce",
+    async () => {
+      const harness = makeHarness({
+        operatorToken: null,
+        admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+      });
+      const challenge = issueChallenge(harness.registry);
+      const request = makeResolvedRequest({
+        nonce: challenge.nonce,
+        idempotencyKey: "quota-idem",
+      });
+      const first = await submitResolved(harness.registry, request);
+      expect(first.ok).toBe(true);
+      if (!first.ok) return;
+      const replay = await submitResolved(harness.registry, request);
+      expect(replay.ok).toBe(true);
+      if (replay.ok) expect(replay.record.acceptance_id).toBe(first.record.acceptance_id);
+
+      const conflict = await submitResolved(harness.registry, {
+        ...request,
+        nonce: "different-nonce",
+      });
+      expect(conflict).toMatchObject({ ok: false, reasons: ["idempotency_conflict"] });
+
+      const over = await registerResolved(harness, { idempotencyKey: "quota-idem-over" });
+      expect(over.outcome).toMatchObject({ ok: false, reasons: ["admission_quota_exceeded"] });
+      const replayNonce = await submitResolved(harness.registry, {
+        ...over.request,
+        idempotencyKey: "quota-idem-over-replay",
+      });
+      expect(replayNonce).toMatchObject({ ok: false, reasons: ["nonce_replayed"] });
+    },
+  );
+
+  uiaTest("the v1 inline operator path is excluded from the per-participant quota", async () => {
+    const harness = makeHarness({
+      operatorToken: OPERATOR_TOKEN,
+      admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+    });
+    const first = await registerWithChallenge(harness, { idempotencyKey: "v1-quota-1" });
+    expect(first.outcome.ok).toBe(true);
+    const second = await registerWithChallenge(harness, { idempotencyKey: "v1-quota-2" });
+    expect(second.outcome.ok).toBe(true);
+    expect(harness.store.listRecords()).toHaveLength(2);
+  });
+
+  uiaTest("concurrent verified attempts cannot exceed the per-participant quota", async () => {
+    const harness = makeHarness({
+      operatorToken: null,
+      admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+    });
+    const firstChallenge = issueChallenge(harness.registry);
+    const secondChallenge = issueChallenge(harness.registry);
+    const firstRequest = makeResolvedRequest({
+      nonce: firstChallenge.nonce,
+      idempotencyKey: "quota-concurrent-1",
+    });
+    const secondRequest = makeResolvedRequest({
+      nonce: secondChallenge.nonce,
+      idempotencyKey: "quota-concurrent-2",
+    });
+    const outcomes = await Promise.all([
+      submitResolved(harness.registry, firstRequest),
+      submitResolved(harness.registry, secondRequest),
+    ]);
+    expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
+    const refused = outcomes.find((outcome) => !outcome.ok);
+    expect(refused).toMatchObject({ ok: false, reasons: ["admission_quota_exceeded"] });
+    expect(harness.store.listRecords()).toHaveLength(1);
+  });
+
+  uiaTest("quota state is in-process and resets on a new registry/store instance", async () => {
+    const store = new MemoryAdmissionStore();
+    const clock = { value: BASE_TIME };
+    const firstHarness = makeHarness({
+      store,
+      clock,
+      operatorToken: null,
+      admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+    });
+    const first = await registerResolved(firstHarness, { idempotencyKey: "restart-1" });
+    expect(first.outcome.ok).toBe(true);
+    const refused = await registerResolved(firstHarness, { idempotencyKey: "restart-2" });
+    expect(refused.outcome).toMatchObject({
+      ok: false,
+      reasons: ["admission_quota_exceeded"],
+    });
+
+    // A new registry over the same durable store resets the in-process quota.
+    const secondHarness = makeHarness({
+      store,
+      clock,
+      operatorToken: null,
+      admissionBudget: { perParticipant: { limit: 1, windowSeconds: 3600 } },
+    });
+    const afterRestart = await registerResolved(secondHarness, { idempotencyKey: "restart-3" });
+    expect(afterRestart.outcome.ok).toBe(true);
   });
 });

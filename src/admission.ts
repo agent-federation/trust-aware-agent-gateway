@@ -40,6 +40,11 @@ import {
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { UiaModule } from "./adapters/uiaAdapter.js";
+import {
+  ADMISSION_BUDGET_MAX_KEYS,
+  type AdmissionBudgetInput,
+  resolveAdmissionBudgetConfig,
+} from "./admissionBudget.js";
 import { canonicalizeToBytes, canonicalizeToString } from "./canonical.js";
 import {
   fetchIdentityPublication,
@@ -54,6 +59,7 @@ import {
   homeDomainFromPublicationUrl,
   parseIdentityPublication,
 } from "./identityPublication.js";
+import { createFixedWindowRateLimiter, type JoinRateLimiter } from "./joinRateLimit.js";
 import { canonicalProfileFromBytes, isProfileHashRef } from "./participantProfile.js";
 import { GATEWAY_DOMAIN } from "./registry.js";
 
@@ -95,6 +101,7 @@ export const ADMISSION_REFUSAL_REASONS = [
   "registration_disabled",
   "registration_unauthorized",
   "idempotency_conflict",
+  "admission_quota_exceeded",
   "participant_record_invalid",
   "identity_descriptor_invalid",
   "participant_id_mismatch",
@@ -143,6 +150,8 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   registration_disabled: "Registration is disabled because no operator token is configured on this gateway.",
   registration_unauthorized: "A valid operator bearer token is required for registration.",
   idempotency_conflict: "The idempotencyKey was already used with a different request.",
+  admission_quota_exceeded:
+    "The participant has reached its admission quota; retry after the quota window resets.",
   participant_record_invalid: "The participant_record does not match UIA ParticipantRecord §3.1.",
   identity_descriptor_invalid:
     "The identity_version_descriptor does not match UIA IdentityVersionDescriptor §3.2.",
@@ -195,6 +204,7 @@ export function admissionRefusalHttpStatus(reason: AdmissionRefusalReason): numb
   if (reason === "challenge_capacity_exhausted" || reason === "admission_store_full") return 503;
   if (reason === "acceptance_not_found") return 404;
   if (reason === "registration_unauthorized") return 401;
+  if (reason === "admission_quota_exceeded") return 429;
   if (reason === "registration_disabled") return 503;
   if (
     reason === "nonce_unknown" ||
@@ -948,6 +958,8 @@ export interface AdmissionRefusal {
   readonly ok: false;
   readonly reasons: readonly AdmissionRefusalReason[];
   readonly problems?: readonly string[];
+  /** Seconds until a retry can succeed (set for quota refusals). */
+  readonly retryAfterSeconds?: number;
 }
 
 export interface RegistrationAccepted {
@@ -967,11 +979,16 @@ export interface RevokeAccepted {
 
 export type RevokeOutcome = RevokeAccepted | AdmissionRefusal;
 
-function refusal(reasons: readonly AdmissionRefusalReason[], problems?: readonly string[]): AdmissionRefusal {
+function refusal(
+  reasons: readonly AdmissionRefusalReason[],
+  problems?: readonly string[],
+  retryAfterSeconds?: number,
+): AdmissionRefusal {
   return {
     ok: false,
     reasons: [...reasons],
     ...(problems === undefined ? {} : { problems: [...problems] }),
+    ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
   };
 }
 
@@ -1436,6 +1453,12 @@ export interface AdmissionRegistryOptions {
   readonly operatorToken?: string;
   /** Maximum stored acceptance records before new registrations are refused. */
   readonly maxAcceptanceRecords?: number;
+  /**
+   * Admission request-budget configuration (Issue #161). The registry uses
+   * `perParticipant` for the v2 verified-registration quota; defaults are the
+   * decided initial policy. Invalid configuration throws (fail closed).
+   */
+  readonly admissionBudget?: AdmissionBudgetInput;
 }
 
 interface NonceState {
@@ -1471,6 +1494,7 @@ export class AdmissionRegistry {
   private readonly maxIdentityPositiveCacheEntries: number;
   private readonly maxIdentityNegativeCacheEntries: number;
   private readonly operatorToken: string | undefined;
+  private readonly participantQuota: JoinRateLimiter;
   private readonly nonces = new Map<string, NonceState>();
   private readonly idempotency = new Map<string, IdempotencyEntry>();
   private readonly identityPositiveByKey = new Map<string, PositiveIdentityCacheEntry>();
@@ -1511,6 +1535,14 @@ export class AdmissionRegistry {
       options.operatorToken !== undefined && options.operatorToken.trim().length > 0
         ? options.operatorToken
         : undefined;
+    const admissionBudget = resolveAdmissionBudgetConfig(options.admissionBudget);
+    this.participantQuota = createFixedWindowRateLimiter({
+      capacity: admissionBudget.perParticipant.limit,
+      windowMs: admissionBudget.perParticipant.windowSeconds * 1000,
+      maxSources: ADMISSION_BUDGET_MAX_KEYS,
+      keyMaxLength: 512,
+      now: this.now,
+    });
   }
 
   /** Gate for the public registration surface; returns null when authorized. */
@@ -1854,10 +1886,11 @@ export class AdmissionRegistry {
     const finishRefusal = (
       reason: AdmissionRefusalReason,
       problems?: readonly string[],
+      retryAfterSeconds?: number,
     ): AdmissionRefusal => {
       completed = true;
       nonceState.status = "consumed";
-      return refusal([reason], problems);
+      return refusal([reason], problems, retryAfterSeconds);
     };
     try {
       const uia = await this.uiaModule();
@@ -1885,6 +1918,16 @@ export class AdmissionRegistry {
       }
       if (signatureOutcome === "signature_invalid") {
         return finishRefusal("signature_invalid");
+      }
+
+      // Issue #161 / #159: charge verified registration attempts after proof
+      // of possession and before profile resolution/fetch/commit. Invalid
+      // bindings, signatures and forged names never reach this point; post-proof
+      // refusals such as profile/hash errors are charged because they consumed
+      // fetch/hash work. The quota key is the verified participant_id only.
+      const quota = this.participantQuota.take(request.participant_id);
+      if (!quota.allowed) {
+        return finishRefusal("admission_quota_exceeded", undefined, quota.retryAfterSeconds);
       }
 
       const profileRefResult = extractIdentityProfileRef(resolved.descriptor);

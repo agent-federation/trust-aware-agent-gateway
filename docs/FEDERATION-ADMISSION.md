@@ -1,8 +1,8 @@
-# Participant admission registry (Slices 1-4b, verifier-only)
+# Participant admission registry (Slices 1-4b and request budget, verifier-only)
 
 Implementation of Issues #87 (Slice 1), #90 (Slice 2), #92 (Slice 3), #123
-(Slice 4a, registration-time visibility) and #124 (Slice 4b, participant
-opt-out), following the design decision
+(Slice 4a, registration-time visibility), #124 (Slice 4b, participant
+opt-out) and #161 (request budget and verified-participant quota), following the design decision
 recorded in Issue #89 and the admission registry design in Issue #86. Slice 3
 adopts UIA-CORE-001 Rev 0.4.0 `profile_ref` and Projection v2 while keeping
 the legacy profile URN alias for its deprecation window. Slice 4a adds local
@@ -78,14 +78,18 @@ May stay open without an operator token. Returns exactly:
   oldest unused issued entries; if all capacity is genuinely in-flight the
   endpoint refuses issuance with `challenge_capacity_exhausted` (HTTP 503)
   instead of exceeding the bound;
-- nonce state is in-process (not persisted).
+- nonce state is in-process (not persisted);
+- requests are subject to the per-source request budget described under
+  "Request budget and verified-participant quota" below.
 
 ### `POST /federation/register`
 
 The request shape selects the path: a body containing any of `participant_record`,
 `identity_version_descriptor` or `profileHashRef` is the v1 inline path; the
 five-field v2 body is the resolved path. Both require content type
-`application/json` and a body bounded to 64 KiB.
+`application/json` and a body bounded to 64 KiB. The endpoint is subject to the
+per-source request budget below; the v2 resolved path is also subject to the
+verified-participant quota.
 
 **v1 inline path (operator gate, `self_asserted`).** It requires
 `Authorization: Bearer <token>` where the token comes from the gateway
@@ -187,8 +191,9 @@ record; they belong to the discovery projection):
 Refusals are machine-readable and use only the static reason vocabulary below:
 `{ "error": { "code": "<reason>", "message": "<static text>", "reasons": ["<reason>", ...] } }`.
 Transport errors use the same JSON error shape (`invalid_json`,
-`request_too_large`). Internal exception text, paths, environment details and
-tokens are never returned or logged.
+`request_too_large`, `too_many_requests` with `429` + `Retry-After` for the
+per-source request budget). Internal exception text, paths, environment details
+and tokens are never returned or logged.
 
 `grounding_assessments` is empty on both admission paths: this surface produces
 no assessment artifacts and does not claim PAP conformance.
@@ -204,6 +209,7 @@ exception text is ever returned):
 | `nonce_unknown` / `nonce_expired` / `nonce_replayed` | challenge nonce missing, older than 120 s, or already used |
 | `challenge_capacity_exhausted` | all retained challenge capacity is in-flight; retry after settlement/expiry |
 | `idempotency_conflict` | `idempotencyKey` reused for a different request |
+| `admission_quota_exceeded` | verified v2 participant reached the per-participant quota (HTTP `429` + `Retry-After`, no store write, nonce consumed) |
 | `participant_record_invalid` / `identity_descriptor_invalid` | UIA structural boundary validation failed (including malformed `profile_ref` or both profile sources present) |
 | `participant_id_mismatch` / `identity_version_id_mismatch` | v1 presented records and request ids disagree |
 | `profile_ref_invalid` / `profile_ref_not_declared` | malformed profile reference, or a legacy v1 `profileHashRef` missing from `declared_protocols` |
@@ -291,12 +297,15 @@ v2 resolved path:
 5. compute the UIA §7.1/§7.3 descriptor hash (Projection v2 when `profile_ref`
    is present, Projection v1 otherwise) and verify the v2 signature against a
    valid ed25519 key in `public_credentials`;
-6. resolve the descriptor's profile reference — `profile_ref.hash.value` when
+6. check and charge the verified-participant `participant_id` quota after
+   proof of possession and before profile resolution/fetch/commit; over quota
+   is `admission_quota_exceeded` (`429` + `Retry-After`) with no store write;
+7. resolve the descriptor's profile reference — `profile_ref.hash.value` when
    present, otherwise exactly one legacy URN from `declared_protocols`
    (`identity_profile_ref_missing` / `identity_profile_ref_ambiguous`) — fetch
    the profile with the same envelope and compare the canonical JCS hash
    (`profile_hash_mismatch` on disagreement);
-7. under the same commit lock, commit the exact §9.1 record plus a gateway-local
+8. under the same commit lock, commit the exact §9.1 record plus a gateway-local
    projection entry (`identity_basis: "resolved"`, publication URL, publication
    digest, resolution time), the append-only visibility metadata line
    (`visibility` defaults to `unlisted`), and supersede any non-terminal
@@ -313,6 +322,71 @@ v2 resolved path:
 with the same key and same bytes returns the same record or refusal without
 new work; the same key with different bytes is `idempotency_conflict`.
 Idempotency state is in-process.
+
+## Request budget and verified-participant quota (Issue #161)
+
+Both are gateway-local **resource guards**, never identity, authority, a trust
+score or a verdict. They are separate from the edge per-IP layer.
+
+### Per-source request budget (`/federation/*`)
+
+- A **separate** bounded fixed-window limiter instance from `/join/*`:
+  `GET /federation/challenge` and `POST /federation/register` share the
+  `/federation/*` budget, while `/join/*` cannot consume it and vice versa.
+- Defaults: `30` requests per `60` s per source. The source key prefers the
+  first `X-Forwarded-For` address set by the trusted reverse proxy, then the
+  connecting peer address, else one shared `unknown` bucket; at most 1,024
+  retained buckets with expiry/least-recently-used eviction.
+- Runs after the method check and before content-type/body reading, fetch or
+  nonce reservation. On exceed: HTTP `429` + `Retry-After` static JSON
+  `{"error":{"code":"too_many_requests","message":"…"}}`. A per-source refusal
+  consumes no nonce, starts no verification/fetch and writes nothing.
+- `challenge_capacity_exhausted` (503) remains separate and unchanged.
+- The v1 inline operator path is also subject to this per-source budget.
+
+### Verified-participant quota (`POST /federation/register` v2 only)
+
+- Defaults: `10` verified registration attempts per `3,600` s per
+  **`participant_id`** only (never keyed on `subject_version_id`; one
+  participant may have several identity versions).
+- In-process bounded buckets (1,024 keys) using the same fixed-window limiter
+  shape; state resets on restart and is never a UIA record field.
+- Check-and-charge happens after identity binding and proof-of-possession
+  signature verification, and before profile-reference resolution, profile
+  fetch and commit. Every verified attempt is charged, including post-proof
+  refusals such as profile fetch/hash/schema errors; invalid signatures,
+  invalid bindings and unverified forged names are never charged.
+- Over quota: HTTP `429` + `Retry-After` with the static admission refusal
+  `admission_quota_exceeded`. No profile fetch, no
+  acceptance/lifecycle/projection/visibility write and no prior-state
+  mutation; the reserved nonce is consumed as a completed refusal.
+- A same-`idempotencyKey`/same-bytes retry returns the completed outcome without
+  a second charge; conflicting bytes remain `idempotency_conflict`.
+- The v1 inline operator path is **excluded** from the per-participant quota
+  (the operator token is a trusted local path); it remains subject to the
+  per-source budget.
+
+### Configuration
+
+Defaults are initial policy, not permanent. Overrides are validated positive
+integers through server options (`admissionBudget`:
+`{version?, perSource?:{windowSeconds?,limit?}, perParticipant?:{windowSeconds?,limit?}}`)
+and/or the deployed environment; options override env over defaults:
+
+| Env variable | Default |
+|---|---|
+| `GATEWAY_ADMISSION_PER_SOURCE_LIMIT` | `30` |
+| `GATEWAY_ADMISSION_PER_SOURCE_WINDOW_SECONDS` | `60` |
+| `GATEWAY_ADMISSION_PER_PARTICIPANT_LIMIT` | `10` |
+| `GATEWAY_ADMISSION_PER_PARTICIPANT_WINDOW_SECONDS` | `3600` |
+
+Scheme: `admission-quota/v0`. Any malformed value (non-positive, non-integer,
+unknown field or wrong version) fails server startup closed rather than
+silently disabling the bound.
+
+The edge per-IP limit (Caddy `120`/min) is an outer operator/deployment action
+documented in `docs/deployment.md`; it is not enforced or tested by this
+repository slice.
 
 ## Identity publication and resolution (Slice 2, pilot)
 
@@ -657,20 +731,28 @@ reporting an empty list.
   identity caches are in-process);
 - signed visibility (a protocol change), and revocation/deletion through
   visibility metadata;
-- rate limiting/quota enforcement (split per Issue #86: edge per-IP limit and
-  future per-participant gateway quota).
+- edge per-IP rate limiting and durable quota state: the gateway-side
+  per-source admission budget and verified-participant quota are implemented in
+  #161; the edge Caddy per-IP limit is an operator/deployment action, durable
+  quota state across restarts is a separate decision, and per-participant quotas
+  on read/evaluate surfaces remain out of scope.
 
 ## Checks
 
 `bun run check` runs typecheck, lint and the test suite. Tests:
+`tests/admissionBudget.test.ts` (budget config parsing/env/defaults and
+fail-closed malformed values, fixed-window separation/LRU/reset, `/federation/*`
+per-source 429 + `Retry-After` before body/nonce work),
 `tests/admission.test.ts` (operator gate, challenge cap, canonical profile and
 content failure matrix, concurrency lock, cap bound, fault-injected store
 recovery, resolved v2 registration, impersonation/binding, caching, projection
 and visibility persistence, registration-time visibility default/public/
 invalid/latest-wins and listing filter, S4b same-version and prior-version
 opt-out with idempotent repeats and unchanged §9.1/§9.3 invariants, no-token
-HTTP path, and `profile_ref` registration/parity/both-sources rejection on both
-inline and resolved paths),
+HTTP path, `profile_ref` registration/parity/both-sources rejection on both
+inline and resolved paths, and the verified-participant quota matrix: post-proof
+charging, forged/victim non-charge, v1 exclusion, idempotency/nonce interaction,
+concurrency, key isolation and reset),
 `tests/identityPublication.test.ts` (publication strict parsing, binding rule,
 `profile_ref`/legacy URN profile-reference extraction and Projection v1/v2
 hash selection),
