@@ -48,6 +48,12 @@ import {
   verifyChain,
 } from "./audit.js";
 import {
+  MARKDOWN_CONTENT_TYPE,
+  RepresentationError,
+  selectApiRepresentation,
+  selectPageRepresentation,
+} from "./contentNegotiation.js";
+import {
   LIVE_DISCOVERY_FLAG,
   LIVE_LIMITATIONS,
   liveCandidates,
@@ -58,6 +64,7 @@ import { type DelegationDecision, type DelegationRequest, evaluateDelegation } f
 import {
   ParticipantDeclarationResolver,
   parseParticipantDeclarationsQuery,
+  renderParticipantDeclarationsText,
 } from "./participantDeclarations.js";
 import {
   buildParticipantDirectoryPage,
@@ -65,8 +72,8 @@ import {
   PARTICIPANT_DIRECTORY_CACHE_CONTROL,
   ParticipantDirectoryError,
   parseParticipantDirectoryQuery,
-  type SerializedParticipantDirectory,
   serializeParticipantDirectoryPage,
+  serializeParticipantDirectoryText,
 } from "./participantDirectory.js";
 import { GATEWAY_DOMAIN, listTargetRefs, listTaskRefs } from "./registry.js";
 import { deploymentEnvironment, type SnapshotAuthorityKey } from "./trustRoots.js";
@@ -412,7 +419,6 @@ const STATIC_FILES: Readonly<
   "/app.js": { file: "app.js", headers: JS_HEADERS },
   "/styles.css": { file: "styles.css", headers: CSS_HEADERS },
   "/favicon.svg": { file: "favicon.svg", headers: SVG_HEADERS },
-  "/members": { file: "members.html", headers: HTML_HEADERS },
   "/members.js": { file: "members.js", headers: JS_HEADERS },
 };
 
@@ -1033,6 +1039,58 @@ export function createHandler(
   const toResponse = (result: HttpResult): Response =>
     new Response(result.body, { status: result.status, headers: result.headers });
 
+  /** Shared failure shape of the member surfaces (Issues #135/#136). */
+  function memberSurfaceFailure(error: unknown): Response | null {
+    if (error instanceof RepresentationError) {
+      return toResponse(failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }));
+    }
+    if (error instanceof ParticipantDirectoryError) {
+      if (error.code === "directory_unavailable") {
+        return toResponse(
+          failure(
+            503,
+            "directory_unavailable",
+            "The participant directory is unavailable.",
+            {},
+            {
+              "cache-control": "no-store",
+            },
+          ),
+        );
+      }
+      return toResponse(failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }));
+    }
+    return null;
+  }
+
+  interface NegotiatedResponse {
+    readonly method: string;
+    readonly ifNoneMatch: string | null;
+    readonly body: string | Uint8Array;
+    readonly etag?: string;
+    readonly contentType: string;
+    readonly cacheControl: string;
+  }
+
+  /**
+   * One serialization path for negotiated member responses: same headers, one
+   * 304 check, HEAD without a body. The ETag, when present, is the one of this
+   * representation — never another representation's.
+   */
+  function negotiatedResponse(options: NegotiatedResponse): Response {
+    const headers: Record<string, string> = {
+      ...JSON_HEADERS,
+      "content-type": options.contentType,
+      "cache-control": options.cacheControl,
+      vary: "accept",
+      ...(options.etag === undefined ? {} : { etag: options.etag }),
+    };
+    if (options.etag !== undefined && etagMatches(options.ifNoneMatch, options.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(options.method === "HEAD" ? null : options.body, { status: 200, headers });
+  }
+
   /** Machine-readable admission refusal: static message, never exception text. */
   function admissionRefusalResponse(outcome: AdmissionRefusal): Response {
     const reasons = outcome.reasons.filter((reason): reason is (typeof ADMISSION_REFUSAL_REASONS)[number] =>
@@ -1354,6 +1412,45 @@ export function createHandler(
     }
 
     try {
+      // Issue #135: the human page negotiates too — HTML by default (browsers
+      // send text/html), markdown on request, and the directory JSON for
+      // ?format=json so an agent holding only this URL can act.
+      if (route === "/members") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET and HEAD only."));
+        }
+        try {
+          const representation = selectPageRepresentation(url.searchParams, request.headers.get("accept"));
+          if (representation === "html") {
+            return new Response(method === "HEAD" ? null : Bun.file(path.join(PUBLIC_DIR, "members.html")), {
+              headers: {
+                ...HTML_HEADERS,
+                vary: "accept",
+                link: '</federation/participants>; rel="alternate"; type="application/json", </federation/participants?format=text>; rel="alternate"; type="text/markdown"',
+              },
+            });
+          }
+          const query = parseParticipantDirectoryQuery(url.searchParams);
+          const page = buildParticipantDirectoryPage(admissionStore, query, GATEWAY_DOMAIN);
+          const payload =
+            representation === "json"
+              ? serializeParticipantDirectoryPage(page)
+              : serializeParticipantDirectoryText(page);
+          return negotiatedResponse({
+            method,
+            ifNoneMatch: request.headers.get("if-none-match"),
+            body: payload.body,
+            etag: payload.etag,
+            contentType:
+              representation === "json" ? "application/json; charset=utf-8" : MARKDOWN_CONTENT_TYPE,
+            cacheControl: PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+          });
+        } catch (error) {
+          const handled = memberSurfaceFailure(error);
+          if (handled !== null) return handled;
+          throw error;
+        }
+      }
       const staticFile = STATIC_FILES[route];
       if (staticFile !== undefined) {
         if (method !== "GET" && method !== "HEAD") {
@@ -1473,81 +1570,55 @@ export function createHandler(
       // nothing is ranked, and an unreadable store is a 503 rather than an empty
       // list. Design: docs/MEMBER-DISCOVERY.md.
       if (route === "/federation/participants") {
-        if (method !== "GET") {
-          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET and HEAD only."));
         }
-        let serialized: SerializedParticipantDirectory;
         try {
+          const representation = selectApiRepresentation(url.searchParams, request.headers.get("accept"));
           const query = parseParticipantDirectoryQuery(url.searchParams);
           const page = buildParticipantDirectoryPage(admissionStore, query, GATEWAY_DOMAIN);
-          serialized = serializeParticipantDirectoryPage(page);
+          const payload =
+            representation === "markdown"
+              ? serializeParticipantDirectoryText(page)
+              : serializeParticipantDirectoryPage(page);
+          return negotiatedResponse({
+            method,
+            ifNoneMatch: request.headers.get("if-none-match"),
+            body: payload.body,
+            etag: payload.etag,
+            contentType:
+              representation === "markdown" ? MARKDOWN_CONTENT_TYPE : "application/json; charset=utf-8",
+            cacheControl: PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+          });
         } catch (error) {
-          if (error instanceof ParticipantDirectoryError) {
-            if (error.code === "directory_unavailable") {
-              return toResponse(
-                failure(
-                  503,
-                  "directory_unavailable",
-                  "The participant directory is unavailable.",
-                  {},
-                  {
-                    "cache-control": "no-store",
-                  },
-                ),
-              );
-            }
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
+          const handled = memberSurfaceFailure(error);
+          if (handled !== null) return handled;
           throw error;
         }
-        if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
-          return new Response(null, {
-            status: 304,
-            headers: { etag: serialized.etag, "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL },
-          });
-        }
-        return new Response(serialized.body, {
-          status: 200,
-          headers: {
-            ...JSON_HEADERS,
-            "content-type": "application/json; charset=utf-8",
-            etag: serialized.etag,
-            "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
-          },
-        });
       }
       // Issue #122: a separate declarations representation over the same
       // admitted rows. Filtering by capability or role narrows one page of
       // acceptances; it never becomes a second membership rule.
       if (route === "/federation/participants/declarations") {
-        if (method !== "GET") {
-          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET and HEAD only."));
         }
         try {
+          const representation = selectApiRepresentation(url.searchParams, request.headers.get("accept"));
           const query = parseParticipantDeclarationsQuery(url.searchParams);
           const page = await declarationResolver.page(query);
-          return toResponse(json(200, page));
+          return negotiatedResponse({
+            method,
+            ifNoneMatch: request.headers.get("if-none-match"),
+            body:
+              representation === "markdown" ? renderParticipantDeclarationsText(page) : JSON.stringify(page),
+            contentType:
+              representation === "markdown" ? MARKDOWN_CONTENT_TYPE : "application/json; charset=utf-8",
+            cacheControl: "no-store",
+          });
         } catch (error) {
-          if (error instanceof ParticipantDirectoryError) {
-            if (error.code === "directory_unavailable") {
-              return toResponse(
-                failure(
-                  503,
-                  "directory_unavailable",
-                  "The participant directory is unavailable.",
-                  {},
-                  {
-                    "cache-control": "no-store",
-                  },
-                ),
-              );
-            }
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
+          const handled = memberSurfaceFailure(error);
+          if (handled !== null) return handled;
           throw error;
         }
       }
