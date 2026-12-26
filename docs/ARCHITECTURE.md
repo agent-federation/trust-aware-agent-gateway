@@ -33,15 +33,19 @@ discover_agents (MCP, src/mcpServer.ts) — Issue #15, read-only discovery
 human review loop (src/reviews.ts) — Issue #18: operator verdicts recorded as
   local acceptance records consulted as explicit evidence by later evaluations
 
-participant admission registry (src/admission.ts) — Issues #87/#90/#92, separate
-  from evaluate_delegation: GET /federation/challenge, POST /federation/register
-  (v1 inline token-gated self_asserted + v2 resolved zero-step without the
-  operator token), UIA §9.1 records + §9.3 lifecycle events in an append-only
-  local store, discover_agents bounded read-only acceptance projection with
-  identity_basis resolved/self_asserted; profile and identity-publication fetch
-  via src/federationFetch.ts (HTTPS-only, pinned, bounded, no redirects),
-  strict v0 profile parsing/canonical URN via src/participantProfile.ts and
-  identity publication parsing/binding via src/identityPublication.ts
+participant admission registry (src/admission.ts) — Issues #87/#90/#92/#161,
+  separate from evaluate_delegation: GET /federation/challenge,
+  POST /federation/register (v1 inline token-gated self_asserted + v2 resolved
+  zero-step without the operator token), UIA §9.1 records + §9.3 lifecycle
+  events in an append-only local store, discover_agents bounded read-only
+  acceptance projection with identity_basis resolved/self_asserted; profile and
+  identity-publication fetch via src/federationFetch.ts (HTTPS-only, pinned,
+  bounded, no redirects), strict v0 profile parsing/canonical URN via
+  src/participantProfile.ts and identity publication parsing/binding via
+  src/identityPublication.ts; in-process `/federation/*` per-source request
+  budget and post-proof verified-participant quota via src/admissionQuota.ts
+  over the bounded limiter in src/joinRateLimit.ts (separate instance from
+  `/join/*`)
 
 discovery surfaces (Issue #96, served by src/demoServer.ts) — read-only
   /.well-known/agent-federation.json (control-plane manifest v0.1.0 core plus the
@@ -303,8 +307,17 @@ unless opted out. Nonces (120 s,
 single-use, atomic, bounded), idempotency and identity caches are in-process;
 lifecycle revoke/supersede append events and never mutate the record;
 `discover_agents` exposes a bounded latest-N projection with total count; the
-operator list/revoke path is `scripts/admission.ts`. See
-[docs/FEDERATION-ADMISSION.md](FEDERATION-ADMISSION.md).
+operator list/revoke path is `scripts/admission.ts`. Issue #161 adds in-process
+resource guards (no authority or record fields): a shared `/federation/*`
+per-source fixed-window budget (default 30 requests/60 s, separate from the
+`/join/*` limiter; `429 too_many_requests` before body/nonce work) and a
+verified-`participant_id` quota for the v2 resolved path (default 10 verified
+attempts/3600 s, charged only after proof of possession and before profile
+resolution/fetch/commit; `429 admission_quota_exceeded`, reserved nonce
+consumed, nothing written; v1 operator path excluded). Strict JSON config
+(fail-closed on malformed, defaults `30/60 s` and `10/3600 s`) via server/registry
+options or the `GATEWAY_ADMISSION_QUOTA_CONFIG` file; buckets reset on restart.
+See [docs/FEDERATION-ADMISSION.md](FEDERATION-ADMISSION.md).
 
 ## Determinism and reproducibility
 

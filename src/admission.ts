@@ -40,6 +40,11 @@ import {
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { UiaModule } from "./adapters/uiaAdapter.js";
+import {
+  createAdmissionParticipantQuotaLimiter,
+  DEFAULT_ADMISSION_QUOTA_CONFIG,
+  parseAdmissionQuotaConfig,
+} from "./admissionQuota.js";
 import { canonicalizeToBytes, canonicalizeToString } from "./canonical.js";
 import {
   fetchIdentityPublication,
@@ -54,6 +59,7 @@ import {
   homeDomainFromPublicationUrl,
   parseIdentityPublication,
 } from "./identityPublication.js";
+import type { JoinRateLimiter } from "./joinRateLimit.js";
 import { canonicalProfileFromBytes, isProfileHashRef } from "./participantProfile.js";
 import { GATEWAY_DOMAIN } from "./registry.js";
 
@@ -92,6 +98,7 @@ export const ADMISSION_REFUSAL_REASONS = [
   "nonce_expired",
   "nonce_replayed",
   "challenge_capacity_exhausted",
+  "admission_quota_exceeded",
   "registration_disabled",
   "registration_unauthorized",
   "idempotency_conflict",
@@ -140,6 +147,8 @@ const REFUSAL_MESSAGES: Record<AdmissionRefusalReason, string> = {
   nonce_replayed: "The challenge nonce was already used.",
   challenge_capacity_exhausted:
     "The gateway has reached its outstanding challenge capacity; retry after a challenge completes or expires.",
+  admission_quota_exceeded:
+    "The verified participant has reached its admission quota; retry after the quota window resets.",
   registration_disabled: "Registration is disabled because no operator token is configured on this gateway.",
   registration_unauthorized: "A valid operator bearer token is required for registration.",
   idempotency_conflict: "The idempotencyKey was already used with a different request.",
@@ -193,6 +202,7 @@ export function admissionRefusalMessage(reason: AdmissionRefusalReason): string 
 export function admissionRefusalHttpStatus(reason: AdmissionRefusalReason): number {
   if (reason === "internal_error") return 500;
   if (reason === "challenge_capacity_exhausted" || reason === "admission_store_full") return 503;
+  if (reason === "admission_quota_exceeded") return 429;
   if (reason === "acceptance_not_found") return 404;
   if (reason === "registration_unauthorized") return 401;
   if (reason === "registration_disabled") return 503;
@@ -948,6 +958,8 @@ export interface AdmissionRefusal {
   readonly ok: false;
   readonly reasons: readonly AdmissionRefusalReason[];
   readonly problems?: readonly string[];
+  /** Set only for quota/budget refusals to drive the `Retry-After` header. */
+  readonly retryAfterSeconds?: number;
 }
 
 export interface RegistrationAccepted {
@@ -967,11 +979,16 @@ export interface RevokeAccepted {
 
 export type RevokeOutcome = RevokeAccepted | AdmissionRefusal;
 
-function refusal(reasons: readonly AdmissionRefusalReason[], problems?: readonly string[]): AdmissionRefusal {
+function refusal(
+  reasons: readonly AdmissionRefusalReason[],
+  problems?: readonly string[],
+  retryAfterSeconds?: number,
+): AdmissionRefusal {
   return {
     ok: false,
     reasons: [...reasons],
     ...(problems === undefined ? {} : { problems: [...problems] }),
+    ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
   };
 }
 
@@ -1436,6 +1453,11 @@ export interface AdmissionRegistryOptions {
   readonly operatorToken?: string;
   /** Maximum stored acceptance records before new registrations are refused. */
   readonly maxAcceptanceRecords?: number;
+  /**
+   * Validated admission quota configuration (Issue #161). Omitted uses the
+   * documented defaults; malformed values fail closed at construction.
+   */
+  readonly admissionQuotaConfig?: unknown;
 }
 
 interface NonceState {
@@ -1471,6 +1493,7 @@ export class AdmissionRegistry {
   private readonly maxIdentityPositiveCacheEntries: number;
   private readonly maxIdentityNegativeCacheEntries: number;
   private readonly operatorToken: string | undefined;
+  private readonly participantQuota: JoinRateLimiter;
   private readonly nonces = new Map<string, NonceState>();
   private readonly idempotency = new Map<string, IdempotencyEntry>();
   private readonly identityPositiveByKey = new Map<string, PositiveIdentityCacheEntry>();
@@ -1511,6 +1534,15 @@ export class AdmissionRegistry {
       options.operatorToken !== undefined && options.operatorToken.trim().length > 0
         ? options.operatorToken
         : undefined;
+    const parsedQuotaConfig = parseAdmissionQuotaConfig(
+      options.admissionQuotaConfig ?? DEFAULT_ADMISSION_QUOTA_CONFIG,
+    );
+    if (!parsedQuotaConfig.ok) {
+      throw new Error(`Admission quota configuration is invalid: ${parsedQuotaConfig.problems.join(" ")}`);
+    }
+    this.participantQuota = createAdmissionParticipantQuotaLimiter(parsedQuotaConfig.config, {
+      now: this.now,
+    });
   }
 
   /** Gate for the public registration surface; returns null when authorized. */
@@ -1854,10 +1886,11 @@ export class AdmissionRegistry {
     const finishRefusal = (
       reason: AdmissionRefusalReason,
       problems?: readonly string[],
+      retryAfterSeconds?: number,
     ): AdmissionRefusal => {
       completed = true;
       nonceState.status = "consumed";
-      return refusal([reason], problems);
+      return refusal([reason], problems, retryAfterSeconds);
     };
     try {
       const uia = await this.uiaModule();
@@ -1885,6 +1918,15 @@ export class AdmissionRegistry {
       }
       if (signatureOutcome === "signature_invalid") {
         return finishRefusal("signature_invalid");
+      }
+
+      // Issue #161: charge only after proof of possession (identity binding and
+      // signature verified), before profile-reference resolution/fetch and
+      // before any commit. `take` is synchronous and atomic, so concurrent
+      // requests cannot exceed the quota and a denied request does not increment.
+      const quota = this.participantQuota.take(request.participant_id);
+      if (!quota.allowed) {
+        return finishRefusal("admission_quota_exceeded", undefined, quota.retryAfterSeconds);
       }
 
       const profileRefResult = extractIdentityProfileRef(resolved.descriptor);

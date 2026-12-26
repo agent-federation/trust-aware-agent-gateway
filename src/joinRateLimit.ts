@@ -27,6 +27,8 @@ export interface JoinRateLimiterOptions {
   readonly windowMs?: number;
   /** Maximum retained source buckets (default 1,024). */
   readonly maxSources?: number;
+  /** Maximum retained key length before truncation (default 128). */
+  readonly maxKeyLength?: number;
   /** Clock injection for deterministic tests. */
   readonly now?: () => number;
 }
@@ -54,8 +56,8 @@ function positiveInteger(value: number | undefined, fallback: number): number {
   return Math.floor(value);
 }
 
-function normalizeSource(source: string): string {
-  const trimmed = source.trim().slice(0, JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
+function normalizeSource(source: string, maxLength: number = JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH): string {
+  const trimmed = source.trim().slice(0, maxLength);
   return trimmed.length > 0 ? trimmed : JOIN_RATE_LIMIT_UNKNOWN_SOURCE;
 }
 
@@ -94,6 +96,7 @@ export class JoinRateLimiter {
   private readonly capacity: number;
   private readonly windowMs: number;
   private readonly maxSources: number;
+  private readonly maxKeyLength: number;
   private readonly now: () => number;
   private readonly buckets = new Map<string, Bucket>();
 
@@ -101,6 +104,7 @@ export class JoinRateLimiter {
     this.capacity = positiveInteger(options.capacity, JOIN_RATE_LIMIT_CAPACITY);
     this.windowMs = positiveInteger(options.windowMs, JOIN_RATE_LIMIT_WINDOW_MS);
     this.maxSources = positiveInteger(options.maxSources, JOIN_RATE_LIMIT_MAX_SOURCES);
+    this.maxKeyLength = positiveInteger(options.maxKeyLength, JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
     this.now = options.now ?? Date.now;
   }
 
@@ -112,7 +116,7 @@ export class JoinRateLimiter {
   /** Takes one request slot for `source` inside the current window. */
   take(source: string): JoinRateLimitDecision {
     const now = this.now();
-    const key = normalizeSource(source);
+    const key = normalizeSource(source, this.maxKeyLength);
     let bucket = this.buckets.get(key);
     if (bucket !== undefined && now - bucket.windowStart >= this.windowMs) {
       this.buckets.delete(key);

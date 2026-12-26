@@ -177,6 +177,20 @@ Two things that cost an hour the first time and are worth knowing:
 
 ## Resource limits and the ledger contract
 
+- **Edge per-IP limit and gateway admission budgets (Issue #161).** The gateway
+  enforces its own in-process admission budgets: a shared `/federation/*`
+  per-source budget (default 30 requests/60 s per source) and a post-proof
+  verified-participant quota (default 10 verified attempts/3600 s per
+  `participant_id`), separate from the `/join/*` limiter; both reset on restart.
+  Override them by pointing `GATEWAY_ADMISSION_QUOTA_CONFIG` at a strict JSON
+  config (malformed config fails startup) — the defaults need no deployment
+  change. The **edge per-IP limit (~120 requests/min via Caddy)** is a separate
+  operator/staging action: stock Caddy has no built-in rate-limit directive, so
+  it requires a plugin/custom build or another front edge and staging
+  verification, and is deliberately not implemented or tested in this
+  repository. The gateway budget/quota is a resource guard, not a substitute
+  for that edge limit and never identity or authority.
+
 - **Concurrency:** at most `MAX_CONCURRENT_EVALUATIONS` (4) evaluations run at
   once. The slot covers the whole evaluation including cleanup, so the limit
   caps real child processes and temp workspaces, not a counter. Over the limit

@@ -368,7 +368,10 @@ transport/shape failures stay `400` / `413` / `415` / `429`):
   from Bun's `requestIP`, and shares one `unknown` bucket when neither is
   available. Exceeding the budget is `429` with a `Retry-After` header and
   static JSON, before body work. The same limiter instance is shared with
-  `POST /join/init` (implemented in #148).
+  `POST /join/init` (implemented in #148). The `/federation/*` admission
+  per-source budget and verified-participant quota (Issue #161) use separate
+  limiter instances, so exhausting one family's budget never affects the
+  other; see `docs/FEDERATION-ADMISSION.md`.
 - Trust boundary for the limiter: it is a resource guard, not identity or
   authority. Preferring `X-Forwarded-For` assumes a trusted reverse proxy sets
   or overwrites that header; a direct-exposure deployment must not trust

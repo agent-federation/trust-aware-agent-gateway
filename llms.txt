@@ -27,6 +27,19 @@ gateway. It needs no operator token and issues no authority, token or credential
   `https://<home_domain>/.well-known/agent-federation/profile.json`, verifies the
   ed25519 proof of possession and the profile hash, and returns a UIA
   `LocalAcceptanceRecord`.
+- Budget/quota (resource guards only, not identity or authority):
+  `/federation/challenge` and `/federation/register` share a per-source budget of
+  30 requests per 60 s per source (`429` + `Retry-After`, `too_many_requests`,
+  before body parse/nonce reservation; separate from the `/join/*` limiter).
+  The v2 resolved registration path also charges a per-`participant_id` quota of
+  10 verified attempts per 3600 s: charged only after identity binding and
+  signature proof (so invalid signatures/bindings and forged names are not
+  charged; the v1 operator path is excluded), before profile resolution/fetch;
+  exceeding it returns `429` + `Retry-After` with static
+  `admission_quota_exceeded`, consumes the reserved nonce and writes nothing.
+  Buckets are in-process and reset on restart; configuration is strict JSON
+  (`GATEWAY_ADMISSION_QUOTA_CONFIG` file or server option) and malformed config
+  fails closed.
 - Validate (read-only dry-run): POST https://gateway.zae.life/join/validate
   Body: `{ mode: "lint" | "registration", domain, identity_json, profile_json,
   public_key?, statement? }`. `lint` checks the exact `identity.json`/`profile.json`

@@ -101,6 +101,8 @@ describe("invariant: the gateway never holds a signing key", () => {
     // private signing key, including on the resolved identity path.
     const admissionModules = [
       "src/admission.ts",
+      "src/admissionQuota.ts",
+      "src/joinRateLimit.ts",
       "src/identityPublication.ts",
       "src/federationFetch.ts",
       "scripts/admission.ts",
