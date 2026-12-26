@@ -59,7 +59,10 @@ export function acceptsMarkdown(accept: string | null): boolean {
 
 function formatParam(params: URLSearchParams): string | null {
   const raw = params.get("format");
-  if (raw === null || raw === "") return null;
+  // An explicitly present but empty `format` is still an explicit client
+  // request: it is unknown, and an unknown format is a refusal, not a silent
+  // fallback to the default representation.
+  if (raw === null) return null;
   return raw.toLowerCase();
 }
 

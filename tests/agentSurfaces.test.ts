@@ -156,7 +156,7 @@ describe("negotiation", () => {
         bad === "format=JSONP"
           ? () => selectPageRepresentation(new URLSearchParams(bad), null)
           : () => selectApiRepresentation(new URLSearchParams(bad), null);
-      if (bad !== "format=") expect(fn).toThrow(RepresentationError);
+      expect(fn).toThrow(RepresentationError);
     }
   });
 });
