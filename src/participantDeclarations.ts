@@ -22,8 +22,10 @@
  * is unavailable.
  */
 
+import { createHash } from "node:crypto";
 import type { UiaModule } from "./adapters/uiaAdapter.js";
 import type { AdmissionIdentityPublicationFetcher, AdmissionProfileFetcher } from "./admission.js";
+import { canonicalizeToBytes } from "./canonical.js";
 import { fetchIdentityPublication, fetchParticipantProfile } from "./federationFetch.js";
 import { extractIdentityProfileRef, parseIdentityPublication } from "./identityPublication.js";
 import {
@@ -45,13 +47,44 @@ export const PARTICIPANT_DECLARATIONS_CONCURRENCY = 4;
 export const PARTICIPANT_DECLARATIONS_BUDGET_MS = 15_000;
 export const PARTICIPANT_DECLARATIONS_CACHE_TTL_MS = 300_000;
 
-export const PARTICIPANT_DECLARATIONS_LIMITATIONS: readonly string[] = [
-  "A declaration is resolved from the participant's own publications at request time and bound to the accepted identity version; it is a claim, not a guarantee.",
-  "declarationUnavailable means this gateway could not establish the declaration; it never means the capability is absent.",
-  "A superseded identity version cannot be re-bound from the domain's current publication, so its declaration is unavailable while the acceptance row stays listed.",
-  "Filters apply after resolution within one page; totalAcceptances counts acceptance rows examined, not the size of the federation.",
-  "One gateway's local view. Ordering is recency only; there is no ranking, score or trust verdict here.",
-];
+/**
+ * Stable ids aligned 1:1 with the prose `limitations[]` on every response, so
+ * an agent can match the closed vocabulary while the wording stays free to
+ * change.
+ */
+const DECLARATION_LIMITATIONS = [
+  {
+    id: "declaration_is_claim_not_guarantee",
+    text: "A declaration is resolved from the participant's own publications at request time and bound to the accepted identity version; it is a claim, not a guarantee.",
+  },
+  {
+    id: "unavailable_is_not_absence",
+    text: "declarationUnavailable means this gateway could not establish the declaration; it never means the capability is absent.",
+  },
+  {
+    id: "superseded_version_not_rebindable",
+    text: "A superseded identity version cannot be re-bound from the domain's current publication, so its declaration is unavailable while the acceptance row stays listed.",
+  },
+  {
+    id: "filters_page_scoped_after_resolution",
+    text: "Filters apply after resolution within one page; totalAcceptances counts acceptance rows examined, not the size of the federation.",
+  },
+  {
+    id: "one_gateway_local_view",
+    text: "One gateway's local view.",
+  },
+  {
+    id: "recency_order_no_ranking",
+    text: "Ordering is recency only; there is no ranking, score or trust verdict here.",
+  },
+] as const satisfies readonly { readonly id: string; readonly text: string }[];
+
+export type ParticipantDeclarationsLimitationId = (typeof DECLARATION_LIMITATIONS)[number]["id"];
+export const PARTICIPANT_DECLARATIONS_LIMITATIONS: readonly string[] = DECLARATION_LIMITATIONS.map(
+  (entry) => entry.text,
+);
+export const PARTICIPANT_DECLARATIONS_LIMITATION_IDS: readonly ParticipantDeclarationsLimitationId[] =
+  DECLARATION_LIMITATIONS.map((entry) => entry.id);
 
 export type DeclarationUnavailableReason =
   | "identity_publication_digest_missing"
@@ -85,6 +118,11 @@ export interface ParticipantDeclaration {
   readonly capabilities?: readonly string[];
   readonly interfaces?: readonly DeclaredInterface[];
   readonly profileDigest?: string;
+  /**
+   * Unix milliseconds when this declaration was resolved from the participant's
+   * profile, not when this request was served. Cached with the resolved profile
+   * and reused for every response serving that entry; absent when unavailable.
+   */
   readonly resolvedAt?: number;
   readonly declarationUnavailable: DeclarationUnavailableReason | null;
 }
@@ -97,6 +135,15 @@ export interface ParticipantDeclarationsPage {
   readonly declarations: readonly ParticipantDeclaration[];
   readonly nextCursor: string | null;
   readonly limitations: readonly string[];
+  /** Stable ids aligned 1:1 with `limitations[]`, in the same order. */
+  readonly limitationIds: readonly ParticipantDeclarationsLimitationId[];
+}
+
+export interface SerializedParticipantDeclarations {
+  /** RFC 8785 canonical bytes, exactly what is served. */
+  readonly body: Uint8Array;
+  /** Strong entity tag: the SHA-256 of those exact bytes, quoted. */
+  readonly etag: string;
 }
 
 export interface ParticipantDeclarationsQuery {
@@ -131,6 +178,8 @@ interface ResolvedProfile {
   readonly role: string;
   readonly capabilities: readonly string[];
   readonly interfaces: readonly DeclaredInterface[];
+  /** Unix milliseconds when this profile was fetched and validated. */
+  readonly resolvedAt: number;
 }
 
 type CacheEntry<T> = { readonly expiresAt: number; readonly value: T };
@@ -309,6 +358,7 @@ export class ParticipantDeclarationResolver {
       declarations: applyFilters(declarations, query),
       nextCursor: directoryPage.nextCursor,
       limitations: [...PARTICIPANT_DECLARATIONS_LIMITATIONS],
+      limitationIds: [...PARTICIPANT_DECLARATIONS_LIMITATION_IDS],
     };
   }
 
@@ -361,7 +411,7 @@ export class ParticipantDeclarationResolver {
       capabilities: profile.value.capabilities,
       interfaces: profile.value.interfaces,
       profileDigest: profile.value.urn,
-      resolvedAt: this.now(),
+      resolvedAt: profile.value.resolvedAt,
       declarationUnavailable: null,
     };
   }
@@ -438,8 +488,15 @@ export class ParticipantDeclarationResolver {
           };
         })
       : [];
-    const value: ResolvedProfile = { urn: canonical.urn, role, capabilities, interfaces };
-    this.writeCache(this.profileCache, key, value);
+    const resolvedAt = this.now();
+    const value: ResolvedProfile = {
+      urn: canonical.urn,
+      role,
+      capabilities,
+      interfaces,
+      resolvedAt,
+    };
+    this.writeCache(this.profileCache, key, value, resolvedAt);
     return { ok: true, value };
   }
 
@@ -453,9 +510,22 @@ export class ParticipantDeclarationResolver {
     return entry.value;
   }
 
-  private writeCache<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
-    cache.set(key, { expiresAt: this.now() + this.cacheTtlMs, value });
+  private writeCache<T>(
+    cache: Map<string, CacheEntry<T>>,
+    key: string,
+    value: T,
+    at: number = this.now(),
+  ): void {
+    cache.set(key, { expiresAt: at + this.cacheTtlMs, value });
   }
+}
+
+export function serializeParticipantDeclarationsPage(
+  page: ParticipantDeclarationsPage,
+): SerializedParticipantDeclarations {
+  const body = canonicalizeToBytes(page);
+  const etag = `"${createHash("sha256").update(body).digest("hex")}"`;
+  return { body, etag };
 }
 
 function applyFilters(

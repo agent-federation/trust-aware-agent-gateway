@@ -22,6 +22,7 @@ import {
   encodeCursor,
   etagMatches,
   PARTICIPANT_DIRECTORY_DEFAULT_LIMIT,
+  PARTICIPANT_DIRECTORY_LIMITATION_IDS,
   PARTICIPANT_DIRECTORY_MAX_LIMIT,
   PARTICIPANT_DIRECTORY_SCHEMA_VERSION,
   ParticipantDirectoryError,
@@ -328,6 +329,28 @@ describe("participant directory: route", () => {
       expect(body.error.code).toBe("invalid_request");
       expect(body.error.message).not.toContain("http");
     }
+  });
+
+  test("limitationIds align 1:1 with limitations and use the closed vocabulary", async () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, { id: "acceptance:admission:one", host: "agent.example.com" });
+    const page = buildParticipantDirectoryPage(store, pageQuery(), ACCEPTING_DOMAIN);
+    expect(page.limitationIds).toEqual([...PARTICIPANT_DIRECTORY_LIMITATION_IDS]);
+    expect(page.limitationIds).toHaveLength(page.limitations.length);
+
+    const response = await handlerWith(store)(request("/federation/participants"));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { limitations: string[]; limitationIds: string[] };
+    expect(body.limitationIds).toEqual([...page.limitationIds]);
+    expect(body.limitationIds).toHaveLength(body.limitations.length);
+    expect(body.limitationIds).toEqual(
+      expect.arrayContaining([
+        "one_gateway_local_view",
+        "row_is_acceptance_not_person",
+        "recency_order_no_ranking",
+        "visibility_basis_derived_not_consented",
+      ]),
+    );
   });
 
   test("an unreadable store is 503 with the static error shape", async () => {
