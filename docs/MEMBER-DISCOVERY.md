@@ -224,10 +224,10 @@ the smallest honest act.
   Records admitted before the field existed keep the basis-derived visibility that S1 documents;
   they are not silently grandfathered into a promise nobody made. S1 states this in `limitations[]`
   and the page states it in the footer.
-- With S4a implemented and S4b pending, every response carries the limitations that
-  post-field visibility is local registration metadata (not signed and not third-party
-  verifiable; unlisted omitted), and that records admitted before the field keep the S1
-  basis-derived visibility; the human page says the same.
+- With S4a and S4b implemented, every response carries the limitations that post-field
+  visibility is local registration metadata (not signed and not third-party verifiable;
+  unlisted omitted), and that records admitted before the field keep the S1 basis-derived
+  visibility unless the participant opted out; the human page says the same.
 
 ## Human page (S2)
 

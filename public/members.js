@@ -19,10 +19,10 @@ export const COPY = Object.freeze({
   stale: "identity publication last resolved at",
   revoked: "no longer listed by this gateway",
   notListed:
-    "This view lists domain-resolved acceptances that are public, or were admitted before visibility existed. A self-asserted or unlisted record is not listed here; that is not a verdict on it.",
+    "This view lists domain-resolved acceptances that are public, or were admitted before visibility existed unless the participant opted out. A self-asserted or unlisted record is not listed here; that is not a verdict on it.",
   disclaimer: "Declared by the participant, not verified by the gateway.",
   footer:
-    "One gateway's local view. context_scope probation only. Visibility is local gateway metadata from the registration request, not signed and not verifiable by third parties; records admitted before the field existed keep basis-derived visibility until a participant opt-out exists.",
+    "One gateway's local view. context_scope probation only. Visibility is local gateway metadata from the registration request, not signed and not verifiable by third parties; records admitted before the field existed keep basis-derived visibility unless the participant opts out.",
 });
 
 export const JOIN_URL =

@@ -307,6 +307,13 @@ export interface AdmissionChange {
   readonly events?: readonly AdmissionLifecycleEvent[];
   readonly projection?: AcceptanceProjection;
   readonly visibility?: AcceptanceVisibility;
+  /**
+   * Additional visibility metadata entries committed atomically with the
+   * change (for example a participant-level hide covering several previously
+   * acknowledged acceptances). The single `visibility` field remains the
+   * common one-entry form.
+   */
+  readonly visibilities?: readonly AcceptanceVisibility[];
 }
 
 export interface AdmissionStore {
@@ -428,6 +435,27 @@ export function visibilityByParticipant(
     else list.push(entry);
   }
   return grouped;
+}
+
+/**
+ * Resolves the participant id of an acknowledged acceptance for the S4b
+ * participant-level hide. Visibility metadata carries it directly; records
+ * admitted before visibility existed derive it from the bound identity
+ * publication host (the same derivation the directory uses). Returns undefined
+ * for records with no participant identity to match (for example v1
+ * self-asserted records, which the directory never lists).
+ */
+export function participantIdOfAcceptance(
+  record: AdmissionAcceptanceRecord,
+  projection: AcceptanceProjection | undefined,
+  latestVisibility: ReadonlyMap<string, AcceptanceVisibility>,
+): string | undefined {
+  const recorded = latestVisibility.get(record.acceptance_id);
+  if (recorded !== undefined) return recorded.participant_id;
+  if (projection === undefined || projection.identity_basis !== ADMISSION_RESOLVED_BASIS) return undefined;
+  if (projection.identity_publication_url === undefined) return undefined;
+  const derived = homeDomainFromPublicationUrl(projection.identity_publication_url);
+  return derived.ok ? `participant:${derived.homeDomain}` : undefined;
 }
 
 function projectionFromRaw(raw: unknown): AcceptanceProjection {
@@ -655,8 +683,18 @@ export class FileAdmissionStore implements AdmissionStore {
           throw new Error("admission store contains a conflicting identity projection");
         }
       }
+      const transactionVisibility: unknown[] = [];
       if (line.visibility !== undefined && line.visibility !== null) {
-        const entry = visibilityFromRaw(line.visibility);
+        transactionVisibility.push(line.visibility);
+      }
+      if (line.visibilities !== undefined && line.visibilities !== null) {
+        if (!Array.isArray(line.visibilities)) {
+          throw new Error("admission store contains a malformed visibility record");
+        }
+        transactionVisibility.push(...line.visibilities);
+      }
+      for (const rawVisibility of transactionVisibility) {
+        const entry = visibilityFromRaw(rawVisibility);
         const serialized = JSON.stringify(entry);
         const existing = visibilityIds.get(entry.visibility_id);
         if (existing === undefined) {
@@ -685,8 +723,16 @@ export class FileAdmissionStore implements AdmissionStore {
     const events = (change.events ?? []).map(copyEvent);
     const record = change.record === undefined ? undefined : copyRecord(change.record);
     const projection = change.projection === undefined ? undefined : copyProjection(change.projection);
-    const visibility = change.visibility === undefined ? undefined : copyVisibility(change.visibility);
-    if (events.length === 0 && record === undefined && projection === undefined && visibility === undefined) {
+    const visibilityEntries = [
+      ...(change.visibility === undefined ? [] : [copyVisibility(change.visibility)]),
+      ...(change.visibilities ?? []).map(copyVisibility),
+    ];
+    if (
+      events.length === 0 &&
+      record === undefined &&
+      projection === undefined &&
+      visibilityEntries.length === 0
+    ) {
       return;
     }
     const transaction: Record<string, unknown> = {
@@ -695,7 +741,8 @@ export class FileAdmissionStore implements AdmissionStore {
     };
     if (record !== undefined) transaction.record = record;
     if (projection !== undefined) transaction.projection = projection;
-    if (visibility !== undefined) transaction.visibility = visibility;
+    if (visibilityEntries.length === 1) transaction.visibility = visibilityEntries[0];
+    if (visibilityEntries.length > 1) transaction.visibilities = visibilityEntries;
     try {
       this.appendGuarded(this.transactionsPath, transaction, "transaction");
       for (const event of events) {
@@ -707,13 +754,13 @@ export class FileAdmissionStore implements AdmissionStore {
       if (projection !== undefined) {
         this.appendGuarded(this.projectionsPath, projection, "projection");
       }
-      if (visibility !== undefined) {
+      for (const visibility of visibilityEntries) {
         this.appendGuarded(this.visibilityPath, visibility, "visibility");
       }
       for (const event of events) this.eventsCache?.push(event);
       if (record !== undefined) this.recordsCache?.push(record);
       if (projection !== undefined) this.projectionsCache?.push(projection);
-      if (visibility !== undefined) this.visibilityCache?.push(visibility);
+      for (const visibility of visibilityEntries) this.visibilityCache?.push(visibility);
     } catch (error) {
       // The intent log may already be durable. The next operation replays it.
       this.recovered = false;
@@ -757,11 +804,14 @@ export class MemoryAdmissionStore implements AdmissionStore {
     const events = (change.events ?? []).map(copyEvent);
     const record = change.record === undefined ? undefined : copyRecord(change.record);
     const projection = change.projection === undefined ? undefined : copyProjection(change.projection);
-    const visibility = change.visibility === undefined ? undefined : copyVisibility(change.visibility);
+    const visibilityEntries = [
+      ...(change.visibility === undefined ? [] : [copyVisibility(change.visibility)]),
+      ...(change.visibilities ?? []).map(copyVisibility),
+    ];
     for (const event of events) this.events.push(event);
     if (record !== undefined) this.records.push(record);
     if (projection !== undefined) this.projections.push(projection);
-    if (visibility !== undefined) this.visibility.push(visibility);
+    for (const visibility of visibilityEntries) this.visibility.push(visibility);
   }
 
   listRecords(): readonly AdmissionAcceptanceRecord[] {
@@ -1838,13 +1888,13 @@ export class AdmissionRegistry {
       };
 
       const committed = await this.asCommitLock(() =>
-        this.commitRegistration(uia, request.identity_version_id, record, decidedAt, projection, visibility),
+        this.commitResolvedRegistration(uia, request, record, decidedAt, projection, visibility),
       );
       if (!committed.ok) return finishRefusal(committed.reason);
 
       completed = true;
       nonceState.status = "consumed";
-      return { ok: true, record };
+      return { ok: true, record: committed.record };
     } catch (error) {
       if (!completed) {
         if (nonceState.expiresAt > this.now()) nonceState.status = "issued";
@@ -1989,6 +2039,87 @@ export class AdmissionRegistry {
     }
   }
 
+  /**
+   * S4b opt-out for the v2 resolved path. Re-registering with
+   * `visibility: "unlisted"` while an ACTIVE acceptance for the same
+   * `subject_version_id` exists appends `visibility: unlisted` metadata for it
+   * (and for every other acknowledged record whose participant_id matches)
+   * instead of creating a replacement record or emitting a §9.3 lifecycle
+   * event. The same hide covers records admitted under older identity
+   * versions, which `commitRegistration` would not supersede. Repeating the
+   * opt-out once every matching record is effectively unlisted appends
+   * nothing.
+   */
+  private commitResolvedRegistration(
+    uia: UiaModule,
+    request: ResolvedRegistrationRequest,
+    record: AdmissionAcceptanceRecord,
+    decidedAt: number,
+    projection: AcceptanceProjection,
+    visibility: AcceptanceVisibility,
+  ):
+    | { readonly ok: true; readonly record: AdmissionAcceptanceRecord }
+    | { readonly ok: false; readonly reason: AdmissionRefusalReason } {
+    const requestedVisibility = request.visibility ?? ADMISSION_DEFAULT_VISIBILITY;
+    const existingRecords = this.store.listRecords();
+    const existingEvents = this.store.listEvents();
+    const projections = projectionMapOf(this.store);
+    const visibilityEntries = this.store.listVisibility?.() ?? [];
+    const latest = latestVisibilityByAcceptance(visibilityEntries);
+    const participantRecords = existingRecords.filter(
+      (candidate) =>
+        participantIdOfAcceptance(candidate, projections.get(candidate.acceptance_id), latest) ===
+        request.participant_id,
+    );
+    const activeSameVersion = participantRecords.filter(
+      (candidate) =>
+        candidate.subject_version_id === request.identity_version_id &&
+        !isTerminalLifecycleState(lifecycleStateOf(candidate.acceptance_id, existingEvents)),
+    );
+
+    const hideEntriesForParticipant = (): AcceptanceVisibility[] => {
+      const entries: AcceptanceVisibility[] = [];
+      for (const candidate of participantRecords) {
+        const current = latest.get(candidate.acceptance_id);
+        if (current?.visibility === "unlisted") continue;
+        entries.push({
+          visibility_id: `visibility:admission:${randomUUID()}`,
+          acceptance_id: candidate.acceptance_id,
+          participant_id: request.participant_id,
+          visibility: "unlisted",
+        });
+      }
+      return entries;
+    };
+
+    if (requestedVisibility === "unlisted" && activeSameVersion.length > 0) {
+      const hideEntries = hideEntriesForParticipant();
+      if (hideEntries.length > 0) {
+        this.store.commit({ visibilities: hideEntries });
+      }
+      return {
+        ok: true,
+        record: activeSameVersion[activeSameVersion.length - 1] as AdmissionAcceptanceRecord,
+      };
+    }
+
+    if (existingRecords.length >= this.maxAcceptanceRecords) {
+      return { ok: false, reason: "admission_store_full" };
+    }
+    const extraVisibilities = requestedVisibility === "unlisted" ? hideEntriesForParticipant() : [];
+    const committed = this.commitRegistration(
+      uia,
+      request.identity_version_id,
+      record,
+      decidedAt,
+      projection,
+      visibility,
+      extraVisibilities,
+    );
+    if (!committed.ok) return committed;
+    return { ok: true, record };
+  }
+
   private commitRegistration(
     uia: UiaModule,
     identityVersionId: string,
@@ -1996,6 +2127,7 @@ export class AdmissionRegistry {
     decidedAt: number,
     projection?: AcceptanceProjection,
     visibility?: AcceptanceVisibility,
+    extraVisibilities: readonly AcceptanceVisibility[] = [],
   ): { readonly ok: true } | { readonly ok: false; readonly reason: AdmissionRefusalReason } {
     const acceptanceId = record.acceptance_id;
     const existingRecords = this.store.listRecords();
@@ -2025,6 +2157,7 @@ export class AdmissionRegistry {
       record,
       ...(projection === undefined ? {} : { projection }),
       ...(visibility === undefined ? {} : { visibility }),
+      ...(extraVisibilities.length === 0 ? {} : { visibilities: extraVisibilities }),
     });
     return { ok: true };
   }

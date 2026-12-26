@@ -292,11 +292,14 @@ supersession/revocation, an in-process commit lock and a single-writer
 store-directory constraint; gateway-local discovery projection metadata
 (`identity_basis`, publication URL/digest, resolution time) lives in a separate
 append-only sidecar and never adds fields to the §9.1 record; registration-time
-visibility metadata (`public | unlisted`, default `unlisted`, Issue #123 S4a) is
-append-only local metadata in `visibility.jsonl`, never in the signed v2
-statement and never on the §9.1 record, and the member directory lists only
-`public` post-field records while pre-field records keep the basis-derived
-rule. Nonces (120 s,
+visibility metadata (`public | unlisted`, default `unlisted`, Issues #123 S4a
+and #124 S4b) is append-only local metadata in `visibility.jsonl`, never in the
+signed v2 statement and never on the §9.1 record; an unlisted re-registration
+opts an existing acceptance out (appending `unlisted` for the same
+`subject_version_id` and a participant-level hide for older identity versions)
+without a new record or §9.3 event, and the member directory lists only
+`public` post-field records while pre-field records keep the basis-derived rule
+unless opted out. Nonces (120 s,
 single-use, atomic, bounded), idempotency and identity caches are in-process;
 lifecycle revoke/supersede append events and never mutate the record;
 `discover_agents` exposes a bounded latest-N projection with total count; the
