@@ -15,10 +15,12 @@
 import { createHash } from "node:crypto";
 import {
   type AcceptanceView,
+  type AcceptanceVisibility,
   type AdmissionLifecycleState,
   type AdmissionStore,
   acceptanceViews,
   isTerminalLifecycleState,
+  latestVisibilityByAcceptance,
 } from "./admission.js";
 import { canonicalizeToBytes } from "./canonical.js";
 
@@ -36,7 +38,8 @@ export const PARTICIPANT_DIRECTORY_LIMITATIONS: readonly string[] = [
   "One gateway's local view: these are local acceptance records, not a federation-wide registry.",
   "A listed participant was accepted under context_scope probation; another gateway may disagree, and its disagreement is not an error.",
   "A row is an acceptance, not a person: a participant with two active identity versions appears twice and no version is marked current.",
-  "Visibility is derived from identity_basis, not consented; self_asserted records are not listed.",
+  "Visibility is local gateway metadata from the registration request, not signed and not verifiable by third parties; unlisted records are omitted.",
+  "Records admitted before the visibility field existed keep basis-derived visibility: resolved records are listed and self_asserted records are not.",
   "Ordering is recency only. There is no ranking, score or trust verdict here.",
 ];
 
@@ -143,9 +146,17 @@ export function decodeCursor(value: string): ParticipantDirectoryCursor {
   return { decidedAt: Number(decidedAtRaw), acceptanceId };
 }
 
-function readViews(store: AdmissionStore): readonly AcceptanceView[] {
+interface DirectoryStoreView {
+  readonly views: readonly AcceptanceView[];
+  readonly visibility: ReadonlyMap<string, AcceptanceVisibility>;
+}
+
+function readStore(store: AdmissionStore): DirectoryStoreView {
   try {
-    return acceptanceViews(store);
+    return {
+      views: acceptanceViews(store),
+      visibility: latestVisibilityByAcceptance(store.listVisibility?.() ?? []),
+    };
   } catch {
     // An unreadable store must never read as "nobody is here": a directory that
     // cannot be read and a directory that is empty are different answers, and
@@ -203,9 +214,17 @@ export function buildParticipantDirectoryPage(
   query: ParticipantDirectoryQuery,
   acceptingDomain: string,
 ): ParticipantDirectoryPage {
-  const views = readViews(store);
+  const { views, visibility } = readStore(store);
   const rows = views
-    .filter((view) => view.identity_basis === "resolved" && !isTerminalLifecycleState(view.lifecycle_state))
+    .filter((view) => {
+      if (view.identity_basis !== "resolved" || isTerminalLifecycleState(view.lifecycle_state)) {
+        return false;
+      }
+      const recorded = visibility.get(view.acceptance_id);
+      // Pre-field records (no visibility metadata) keep the S1 basis-derived
+      // rule; once the field exists only `public` is listed.
+      return recorded === undefined || recorded.visibility === "public";
+    })
     .map(toRow)
     .filter((row): row is ParticipantDirectoryRow => row !== null)
     .sort(compareRowsDescending);

@@ -291,7 +291,12 @@ append-only JSONL with a commit-intent log for crash-consistent
 supersession/revocation, an in-process commit lock and a single-writer
 store-directory constraint; gateway-local discovery projection metadata
 (`identity_basis`, publication URL/digest, resolution time) lives in a separate
-append-only sidecar and never adds fields to the §9.1 record. Nonces (120 s,
+append-only sidecar and never adds fields to the §9.1 record; registration-time
+visibility metadata (`public | unlisted`, default `unlisted`, Issue #123 S4a) is
+append-only local metadata in `visibility.jsonl`, never in the signed v2
+statement and never on the §9.1 record, and the member directory lists only
+`public` post-field records while pre-field records keep the basis-derived
+rule. Nonces (120 s,
 single-use, atomic, bounded), idempotency and identity caches are in-process;
 lifecycle revoke/supersede append events and never mutate the record;
 `discover_agents` exposes a bounded latest-N projection with total count; the

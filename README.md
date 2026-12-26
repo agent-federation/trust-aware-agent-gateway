@@ -489,7 +489,11 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
     single legacy profile URN in `declared_protocols`, removed in the next major
     revision of UIA-CORE-001), fetches and
     canonical-hashes the Participant Profile v0, and returns the exact UIA §9.1
-    record. Bounded positive resolution cache 300 s, bounded
+    record. An optional registration `visibility` (`public | unlisted`, default
+    `unlisted`) is recorded as append-only local metadata in `visibility.jsonl`
+    beside the acceptance store — never on the §9.1 record and never in the
+    signed v2 statement, so a third party cannot verify it. Bounded positive
+    resolution cache 300 s, bounded
     negative cache 60 s; all publication fetch/classification failures and
     unreachable/unknown domains surface to callers as `identity_fetch_failed`
     (precise reason logged server-side only);
@@ -519,7 +523,9 @@ events (§9.3), stores them append-only under `data/admission/`, and exposes:
   become a second membership rule.
 - a read-only participant directory over this store, designed in
   [docs/MEMBER-DISCOVERY.md](docs/MEMBER-DISCOVERY.md) (#99): the JSON page, the
-  human view, the capability query and the visibility rule.
+  human view, the capability query and the visibility rule. Post-field
+  registrations are listed only with `visibility: public`; records admitted
+  before the field keep the S1 basis-derived rule.
 
 `probation` is the only scope; `did:web`, portable attestations,
 `member`/`trusted`, multi-gateway convergence and rate-limit enforcement are out
