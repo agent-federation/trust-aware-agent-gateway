@@ -1039,6 +1039,58 @@ export function createHandler(
   const toResponse = (result: HttpResult): Response =>
     new Response(result.body, { status: result.status, headers: result.headers });
 
+  /** Shared failure shape of the member surfaces (Issues #135/#136). */
+  function memberSurfaceFailure(error: unknown): Response | null {
+    if (error instanceof RepresentationError) {
+      return toResponse(failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }));
+    }
+    if (error instanceof ParticipantDirectoryError) {
+      if (error.code === "directory_unavailable") {
+        return toResponse(
+          failure(
+            503,
+            "directory_unavailable",
+            "The participant directory is unavailable.",
+            {},
+            {
+              "cache-control": "no-store",
+            },
+          ),
+        );
+      }
+      return toResponse(failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }));
+    }
+    return null;
+  }
+
+  interface NegotiatedResponse {
+    readonly method: string;
+    readonly ifNoneMatch: string | null;
+    readonly body: string | Uint8Array;
+    readonly etag?: string;
+    readonly contentType: string;
+    readonly cacheControl: string;
+  }
+
+  /**
+   * One serialization path for negotiated member responses: same headers, one
+   * 304 check, HEAD without a body. The ETag, when present, is the one of this
+   * representation — never another representation's.
+   */
+  function negotiatedResponse(options: NegotiatedResponse): Response {
+    const headers: Record<string, string> = {
+      ...JSON_HEADERS,
+      "content-type": options.contentType,
+      "cache-control": options.cacheControl,
+      vary: "accept",
+      ...(options.etag === undefined ? {} : { etag: options.etag }),
+    };
+    if (options.etag !== undefined && etagMatches(options.ifNoneMatch, options.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(options.method === "HEAD" ? null : options.body, { status: 200, headers });
+  }
+
   /** Machine-readable admission refusal: static message, never exception text. */
   function admissionRefusalResponse(outcome: AdmissionRefusal): Response {
     const reasons = outcome.reasons.filter((reason): reason is (typeof ADMISSION_REFUSAL_REASONS)[number] =>
@@ -1384,42 +1436,18 @@ export function createHandler(
             representation === "json"
               ? serializeParticipantDirectoryPage(page)
               : serializeParticipantDirectoryText(page);
-          const headers: Record<string, string> = {
-            ...JSON_HEADERS,
-            "content-type":
-              representation === "json" ? "application/json; charset=utf-8" : MARKDOWN_CONTENT_TYPE,
+          return negotiatedResponse({
+            method,
+            ifNoneMatch: request.headers.get("if-none-match"),
+            body: payload.body,
             etag: payload.etag,
-            "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
-            vary: "accept",
-          };
-          if (etagMatches(request.headers.get("if-none-match"), payload.etag)) {
-            return new Response(null, { status: 304, headers });
-          }
-          return new Response(method === "HEAD" ? null : payload.body, { status: 200, headers });
+            contentType:
+              representation === "json" ? "application/json; charset=utf-8" : MARKDOWN_CONTENT_TYPE,
+            cacheControl: PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+          });
         } catch (error) {
-          if (error instanceof RepresentationError) {
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
-          if (error instanceof ParticipantDirectoryError) {
-            if (error.code === "directory_unavailable") {
-              return toResponse(
-                failure(
-                  503,
-                  "directory_unavailable",
-                  "The participant directory is unavailable.",
-                  {},
-                  {
-                    "cache-control": "no-store",
-                  },
-                ),
-              );
-            }
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
+          const handled = memberSurfaceFailure(error);
+          if (handled !== null) return handled;
           throw error;
         }
       }
@@ -1546,8 +1574,6 @@ export function createHandler(
           return toResponse(failure(405, "method_not_allowed", "GET and HEAD only."));
         }
         try {
-          // Issue #135: the text rendering is the same page model serialized for
-          // reading. JSON stays canonical; both carry their own ETag.
           const representation = selectApiRepresentation(url.searchParams, request.headers.get("accept"));
           const query = parseParticipantDirectoryQuery(url.searchParams);
           const page = buildParticipantDirectoryPage(admissionStore, query, GATEWAY_DOMAIN);
@@ -1555,42 +1581,18 @@ export function createHandler(
             representation === "markdown"
               ? serializeParticipantDirectoryText(page)
               : serializeParticipantDirectoryPage(page);
-          const headers: Record<string, string> = {
-            ...JSON_HEADERS,
-            "content-type":
-              representation === "markdown" ? MARKDOWN_CONTENT_TYPE : "application/json; charset=utf-8",
+          return negotiatedResponse({
+            method,
+            ifNoneMatch: request.headers.get("if-none-match"),
+            body: payload.body,
             etag: payload.etag,
-            "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
-            vary: "accept",
-          };
-          if (etagMatches(request.headers.get("if-none-match"), payload.etag)) {
-            return new Response(null, { status: 304, headers });
-          }
-          return new Response(method === "HEAD" ? null : payload.body, { status: 200, headers });
+            contentType:
+              representation === "markdown" ? MARKDOWN_CONTENT_TYPE : "application/json; charset=utf-8",
+            cacheControl: PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+          });
         } catch (error) {
-          if (error instanceof RepresentationError) {
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
-          if (error instanceof ParticipantDirectoryError) {
-            if (error.code === "directory_unavailable") {
-              return toResponse(
-                failure(
-                  503,
-                  "directory_unavailable",
-                  "The participant directory is unavailable.",
-                  {},
-                  {
-                    "cache-control": "no-store",
-                  },
-                ),
-              );
-            }
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
+          const handled = memberSurfaceFailure(error);
+          if (handled !== null) return handled;
           throw error;
         }
       }
@@ -1605,42 +1607,18 @@ export function createHandler(
           const representation = selectApiRepresentation(url.searchParams, request.headers.get("accept"));
           const query = parseParticipantDeclarationsQuery(url.searchParams);
           const page = await declarationResolver.page(query);
-          const body =
-            representation === "markdown" ? renderParticipantDeclarationsText(page) : JSON.stringify(page);
-          return new Response(method === "HEAD" ? null : body, {
-            status: 200,
-            headers: {
-              ...JSON_HEADERS,
-              "content-type":
-                representation === "markdown" ? MARKDOWN_CONTENT_TYPE : "application/json; charset=utf-8",
-              "cache-control": "no-store",
-              vary: "accept",
-            },
+          return negotiatedResponse({
+            method,
+            ifNoneMatch: request.headers.get("if-none-match"),
+            body:
+              representation === "markdown" ? renderParticipantDeclarationsText(page) : JSON.stringify(page),
+            contentType:
+              representation === "markdown" ? MARKDOWN_CONTENT_TYPE : "application/json; charset=utf-8",
+            cacheControl: "no-store",
           });
         } catch (error) {
-          if (error instanceof RepresentationError) {
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
-          if (error instanceof ParticipantDirectoryError) {
-            if (error.code === "directory_unavailable") {
-              return toResponse(
-                failure(
-                  503,
-                  "directory_unavailable",
-                  "The participant directory is unavailable.",
-                  {},
-                  {
-                    "cache-control": "no-store",
-                  },
-                ),
-              );
-            }
-            return toResponse(
-              failure(400, "invalid_request", error.message, {}, { "cache-control": "no-store" }),
-            );
-          }
+          const handled = memberSurfaceFailure(error);
+          if (handled !== null) return handled;
           throw error;
         }
       }
