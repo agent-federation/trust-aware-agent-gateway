@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.5.0...v0.6.0) (2026-12-26)
+
+
+### Features
+
+* **discovery:** Issue 156 — tagged agent lines for /join/validate and /api/audit ([#157](https://github.com/agent-federation/trust-aware-agent-gateway/issues/157)) ([37e01c8](https://github.com/agent-federation/trust-aware-agent-gateway/commit/37e01c8bf7eb224e037c0831e5ee2f7e8013d969))
+
 ## [0.5.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.4.0...v0.5.0) (2026-12-26)
 
 
