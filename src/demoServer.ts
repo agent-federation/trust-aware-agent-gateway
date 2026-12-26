@@ -40,6 +40,7 @@ import {
   DEFAULT_ADMISSION_STORE_DIR,
   FileAdmissionStore,
 } from "./admission.js";
+import { renderAgentLine } from "./agentLine.js";
 import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from "./assessors.js";
 import {
   FileAuditLedger,
@@ -64,6 +65,7 @@ import {
 import {
   JOIN_VALIDATE_MAX_BODY_BYTES,
   parseJoinValidateBody,
+  renderJoinValidateLines,
   validateJoinDocuments,
 } from "./joinValidate.js";
 import {
@@ -610,6 +612,41 @@ export interface AuditView {
   readonly records_shown: readonly unknown[];
 }
 
+/**
+ * Tagged text rendering of the audit tail (Issue #156): a chain summary line,
+ * then one line per shown record. Projected from the same ledger view the JSON
+ * response uses; no free text and no second parse.
+ */
+export function renderAuditLines(view: AuditView): string {
+  const lines = [
+    renderAgentLine(
+      ["AUDIT", "chain"],
+      [
+        ["verified", view.verified ? "true" : "false"],
+        ["records", view.records],
+        ["shown", view.records_shown.length],
+      ],
+    ),
+  ];
+  for (const entry of view.records_shown) {
+    const record = entry as Record<string, unknown>;
+    lines.push(
+      renderAgentLine(
+        ["AUDIT", "decision", String(record.decision ?? "unknown")],
+        [
+          ["seq", Number(record.seq ?? 0)],
+          ["decision_id", String(record.decisionId ?? "")],
+          ["task", String(record.taskRef ?? "")],
+          ["target", String(record.targetRef ?? "")],
+          ["policy", String(record.policyProfile ?? "")],
+          ["at", String(record.recordedAt ?? "")],
+        ],
+      ),
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 /** The ledger as the page shows it: verdict first, then the most recent records. */
 export function readAuditView(ledgerPath: string, tail: number): AuditView {
   const ledger = new FileAuditLedger(ledgerPath);
@@ -807,6 +844,29 @@ function parseTail(url: URL): number | null {
   const value = Number(raw);
   if (value < 1 || value > MAX_AUDIT_TAIL) return null;
   return value;
+}
+
+/**
+ * `?format=` for the tagged agent lines (Issue #156): `text`/`lines` select the
+ * text/plain projection; `json` or absence keep the canonical JSON.
+ */
+function joinFormat(url: URL): "json" | "text" | "lines" | "invalid" {
+  const value = url.searchParams.get("format");
+  if (value === null || value === "" || value === "json") return "json";
+  if (value === "text" || value === "lines") return value;
+  return "invalid";
+}
+
+function invalidJoinFormat(): HttpResult {
+  return failure(
+    400,
+    "invalid_request",
+    '"format" must be one of: json, text, lines.',
+    {},
+    {
+      "cache-control": "no-store",
+    },
+  );
 }
 
 /** Reads the raw body bytes with a hard cap; never buffers more than the cap allows. */
@@ -1824,7 +1884,20 @@ export function createHandler(
             ),
           );
         }
-        return toResponse(json(200, { ...ledgerView(auditView(ledgerPath, tail)), in_flight: inFlight }));
+        const audit = auditView(ledgerPath, tail);
+        const format = joinFormat(url);
+        if (format === "invalid") return toResponse(invalidJoinFormat());
+        if (format !== "json") {
+          return new Response(renderAuditLines(audit), {
+            status: 200,
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        return toResponse(json(200, { ...ledgerView(audit), in_flight: inFlight }));
       }
       if (route === "/.well-known/agent-card.json") {
         if (method !== "GET") {
@@ -1896,6 +1969,18 @@ export function createHandler(
         try {
           const uia = await loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot });
           const result = validateJoinDocuments(parsed.value, uia, { now: validationNow() });
+          const format = joinFormat(url);
+          if (format === "invalid") return toResponse(invalidJoinFormat());
+          if (format !== "json") {
+            return new Response(renderJoinValidateLines(result), {
+              status: 200,
+              headers: {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              },
+            });
+          }
           return toResponse(json(200, result));
         } catch (error) {
           safeLog(logger, {
