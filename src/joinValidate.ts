@@ -38,12 +38,11 @@ import {
   type ParsedIdentityPublication,
   parseIdentityPublication,
 } from "./identityPublication.js";
+import { parseJoinRequestBody } from "./joinRequestBody.js";
 import {
   canonicalProfileFromBytes,
   containsUnpairedSurrogate,
-  decodeStrictUtf8,
   type ProfileContentReason,
-  parseStrictJson,
 } from "./participantProfile.js";
 
 export const JOIN_VALIDATE_PATH = "/join/validate";
@@ -211,22 +210,8 @@ export function parseJoinValidateRequest(raw: unknown): JoinValidateRequestBodyP
  * closed request shape above.
  */
 export function parseJoinValidateBody(bytes: Uint8Array): JoinValidateRequestBodyParse {
-  const text = decodeStrictUtf8(bytes);
-  if (text === null) {
-    return {
-      ok: false,
-      error: "invalid_json",
-      message: "Request body is not strict UTF-8 JSON.",
-    };
-  }
-  const parsed = parseStrictJson(text);
-  if (!parsed.ok || containsUnpairedSurrogate(parsed.value)) {
-    return {
-      ok: false,
-      error: "invalid_json",
-      message: "Request body is not strict, duplicate-free JSON.",
-    };
-  }
+  const parsed = parseJoinRequestBody(bytes);
+  if (!parsed.ok) return parsed;
   return parseJoinValidateRequest(parsed.value);
 }
 

@@ -22,7 +22,7 @@ and [join request form](https://github.com/agent-federation/.github/issues/new?t
 > `identity.json`, `profile.json`, your public profile site, an HTTP request
 > body, a log, or this repository.
 
-## 1. Prepare your profile and key (offline)
+## 1. Prepare your profile and key (offline or hosted)
 
 Write an explicit Participant Profile v0 JSON document (`profile.json`). No
 placeholder profile is invented by the tooling. Then run the offline init,
@@ -51,6 +51,23 @@ directory.
 `participant_id` is derived from your home domain: `participant:<home_domain>`
 (for example `participant:agent.example.com`), using the lowercase
 `home_domain` only.
+
+**Hosted builder.** If you have no local checkout, `POST https://gateway.zae.life/join/init`
+builds the same exact canonical documents from public inputs only: `domain`,
+`public_key` and the explicit Participant Profile v0 `profile` object.
+`public_key` accepts the canonical raw 43-char unpadded base64url ed25519
+public key, an SPKI PEM public key (`-----BEGIN PUBLIC KEY-----`) or a public
+JWK OKP (`kty: "OKP"`, `crv: "Ed25519"`, `x`); **no multibase** is accepted.
+**No private key, ever**: PKCS#8 PEM, the `generate-key` JSON with `privateRaw`
+and private JWK are refused with a static `no_verification_key`; the gateway
+never generates, stores, logs or echoes a private key and never returns a
+private-key field. The response's `identity_json` and `profile_json` are exact
+canonical texts to publish byte-for-byte; server time sets the timestamp
+fields, so repeated calls need not be byte-identical. It fetches nothing,
+reads or writes no store and publishes nothing. Use
+`POST https://gateway.zae.life/join/validate` (lint mode) to check the
+returned texts before you publish. The offline CLI remains the only
+key-generation path.
 
 ## 2. Publish the two documents on your home domain
 
