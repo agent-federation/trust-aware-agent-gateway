@@ -15,6 +15,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { defaultUiaRoot, loadUia, type UiaModule } from "../src/adapters/uiaAdapter.js";
 import {
   type AcceptanceView,
+  type AcceptanceVisibility,
   ADMISSION_CONTEXT_SCOPE,
   ADMISSION_POLICY_RULE_REF,
   ADMISSION_RESOLVED_BASIS,
@@ -32,6 +33,7 @@ import {
   IDENTITY_POSITIVE_CACHE_TTL_MS,
   type IdentityResolutionFailure,
   isTerminalLifecycleState,
+  latestVisibilityByAcceptance,
   lifecycleStateOf,
   MemoryAdmissionStore,
   NONCE_TTL_MS,
@@ -43,6 +45,7 @@ import {
   type ResolvedRegistrationRequest,
   registrationSigningPayload,
   resolvedRegistrationSigningPayload,
+  visibilityByParticipant,
 } from "../src/admission.js";
 import { canonicalizeToBytes } from "../src/canonical.js";
 import { createHandler } from "../src/demoServer.js";
@@ -207,6 +210,7 @@ interface ResolvedRequestOptions {
   readonly descriptor?: Record<string, unknown>;
   readonly participant?: Record<string, unknown>;
   readonly skipSign?: boolean;
+  readonly visibility?: "public" | "unlisted";
 }
 
 function makeResolvedRequest(options: ResolvedRequestOptions): ResolvedRegistrationRequest {
@@ -216,6 +220,7 @@ function makeResolvedRequest(options: ResolvedRequestOptions): ResolvedRegistrat
     identity_version_id: options.identity_version_id ?? RESOLVED_VERSION_ID,
     nonce: options.nonce,
     idempotencyKey: options.idempotencyKey ?? `resolved-${options.nonce}`,
+    ...(options.visibility === undefined ? {} : { visibility: options.visibility }),
   };
   let signature = options.signature;
   if (signature === undefined) {
@@ -458,11 +463,60 @@ describe("admission parsing and challenge", () => {
       idempotencyKey: "resolved-n2",
       signature: "signed",
     };
-    expect(parseResolvedRegistrationRequest(valid).ok).toBe(true);
+    const parsed = parseResolvedRegistrationRequest(valid);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.request.visibility).toBe("unlisted");
     expect(parseResolvedRegistrationRequest({ ...valid, extra: true }).ok).toBe(false);
     expect(parseResolvedRegistrationRequest({ ...valid, participant_record: {} }).ok).toBe(false);
     expect(parseResolvedRegistrationRequest({ ...valid, participant_id: "" }).ok).toBe(false);
     expect(parseResolvedRegistrationRequest(null).ok).toBe(false);
+  });
+
+  test("resolved v2 visibility parsing defaults to unlisted, accepts public/unlisted, and refuses unknown values", () => {
+    const valid = {
+      participant_id: RESOLVED_PARTICIPANT_ID,
+      identity_version_id: RESOLVED_VERSION_ID,
+      nonce: "n3",
+      idempotencyKey: "resolved-n3",
+      signature: "signed",
+    };
+    for (const visibility of ["public", "unlisted"] as const) {
+      const parsed = parseResolvedRegistrationRequest({ ...valid, visibility });
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) expect(parsed.request.visibility).toBe(visibility);
+    }
+    for (const bad of ["private", "", null, 1, true, {}, ["public"]]) {
+      const parsed = parseResolvedRegistrationRequest({ ...valid, visibility: bad });
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.problems.some((line) => line.includes("visibility"))).toBe(true);
+      }
+    }
+    // Visibility remains v2-only: the inline v1 body still rejects it as an unknown field.
+    const v1 = makeRequest({ nonce: "v1-visibility" });
+    expect(parseRegistrationRequest({ ...v1, visibility: "public" }).ok).toBe(false);
+  });
+
+  test("visibility is not part of the v2 signed statement", () => {
+    const descriptor = resolvedDescriptor();
+    const hash = requireUia().descriptorHash(descriptor);
+    const base = {
+      participant_id: RESOLVED_PARTICIPANT_ID,
+      identity_version_id: RESOLVED_VERSION_ID,
+      nonce: "signed-visibility",
+      idempotencyKey: "signed-visibility-key",
+      signature: "signed",
+    };
+    const withoutVisibility = resolvedRegistrationSigningPayload(base, hash);
+    const publicPayload = resolvedRegistrationSigningPayload({ ...base, visibility: "public" }, hash);
+    const unlistedPayload = resolvedRegistrationSigningPayload({ ...base, visibility: "unlisted" }, hash);
+    expect(Buffer.from(publicPayload).equals(Buffer.from(withoutVisibility))).toBe(true);
+    expect(Buffer.from(unlistedPayload).equals(Buffer.from(withoutVisibility))).toBe(true);
+    const parsed = JSON.parse(new TextDecoder().decode(publicPayload)) as Record<string, unknown>;
+    expect("visibility" in parsed).toBe(false);
+    expect(Object.keys(parsed).sort()).toEqual(
+      ["type", "participant_id", "identity_version_id", "nonce", "idempotencyKey", "descriptor_hash"].sort(),
+    );
   });
 
   test("revoke parsing is strict", () => {
@@ -1830,6 +1884,66 @@ describe("admission HTTP endpoints", () => {
     }
   });
 
+  uiaTest(
+    "HTTP registration refuses invalid visibility with the static refusal shape and writes nothing",
+    async () => {
+      const harness = httpHarness({
+        operatorToken: null,
+        identityPublicationFetch: identityFetchFor(),
+      });
+      try {
+        const challengeResponse = await harness.handler(
+          new Request("http://localhost:8080/federation/challenge"),
+        );
+        const challenge = (await challengeResponse.json()) as { nonce: string };
+        const base = makeResolvedRequest({
+          nonce: challenge.nonce,
+          idempotencyKey: "http-visibility-invalid",
+        });
+        for (const bad of ["private", "", null, 1, true, {}, ["public"]]) {
+          const response = await harness.handler(
+            new Request("http://localhost:8080/federation/register", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ...base, visibility: bad }),
+            }),
+          );
+          expect(response.status).toBe(400);
+          const body = (await response.json()) as {
+            error: { code: string; message: string; reasons: string[]; problems?: string[] };
+          };
+          expect(body.error.code).toBe("invalid_request");
+          expect(body.error.reasons).toEqual(["invalid_request"]);
+          expect(body.error.message).toBe("The request does not match the admission API shape.");
+          expect(body.error.problems?.some((line) => line.includes("visibility"))).toBe(true);
+        }
+        expect(acceptanceViews(new FileAdmissionStore(harness.storeDir))).toHaveLength(0);
+
+        // A refused parse consumes no nonce: the same challenge still registers.
+        const accepted = await harness.handler(
+          new Request("http://localhost:8080/federation/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...base, visibility: "public" }),
+          }),
+        );
+        expect(accepted.status).toBe(200);
+        const record = (await accepted.json()) as Record<string, unknown>;
+        expect(Object.keys(record).sort()).toEqual(ACCEPTANCE_FIELDS);
+        const stored = new FileAdmissionStore(harness.storeDir);
+        const entries = stored.listVisibility?.() ?? [];
+        expect(entries).toHaveLength(1);
+        expect(entries[0]).toMatchObject({
+          acceptance_id: record.acceptance_id,
+          participant_id: RESOLVED_PARTICIPANT_ID,
+          visibility: "public",
+        });
+      } finally {
+        harness.cleanup();
+      }
+    },
+  );
+
   uiaTest("private-address and NXDOMAIN publication failures are indistinguishable to callers", async () => {
     const attempt = async (
       reason: "profile_private_address" | "identity_fetch_failed",
@@ -2546,6 +2660,245 @@ describe("resolved identity registration (Slice 2)", () => {
     expect(harness.store.listEvents()).toHaveLength(1);
     expect(harness.store.listEvents()[0]?.new_state).toBe("REVOKED");
     expect(harness.store.listProjections?.() ?? []).toHaveLength(2);
+  });
+});
+
+describe("registration-time visibility (S4a, Issue #123)", () => {
+  test("visibility metadata is keyed by acceptance_id, latest wins, and indexes by participant_id", () => {
+    const entries: AcceptanceVisibility[] = [
+      {
+        visibility_id: "visibility:test:1",
+        acceptance_id: "acceptance:admission:a1",
+        participant_id: "participant:one.example",
+        visibility: "public",
+      },
+      {
+        visibility_id: "visibility:test:2",
+        acceptance_id: "acceptance:admission:a1",
+        participant_id: "participant:one.example",
+        visibility: "unlisted",
+      },
+      {
+        visibility_id: "visibility:test:3",
+        acceptance_id: "acceptance:admission:a2",
+        participant_id: "participant:two.example",
+        visibility: "public",
+      },
+    ];
+    const latest = latestVisibilityByAcceptance(entries);
+    expect([...latest.keys()].sort()).toEqual(["acceptance:admission:a1", "acceptance:admission:a2"]);
+    expect(latest.get("acceptance:admission:a1")?.visibility).toBe("unlisted");
+    expect(latest.get("acceptance:admission:a2")?.visibility).toBe("public");
+    const index = visibilityByParticipant(entries);
+    expect([...index.keys()].sort()).toEqual(["participant:one.example", "participant:two.example"]);
+    expect(index.get("participant:one.example")?.map((entry) => entry.visibility)).toEqual(["unlisted"]);
+    expect(index.get("participant:two.example")?.map((entry) => entry.visibility)).toEqual(["public"]);
+  });
+
+  uiaTest("missing visibility defaults to unlisted and leaves the §9.1 record shape unchanged", async () => {
+    const harness = makeHarness();
+    const { outcome } = await registerResolved(harness, { idempotencyKey: "visibility-default" });
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(Object.keys(outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
+    expect(harness.store.listRecords()).toHaveLength(1);
+    expect(Object.keys(harness.store.listRecords()[0] ?? {}).sort()).toEqual(ACCEPTANCE_FIELDS);
+    const entries = harness.store.listVisibility?.() ?? [];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      acceptance_id: outcome.record.acceptance_id,
+      participant_id: RESOLVED_PARTICIPANT_ID,
+      visibility: "unlisted",
+    });
+    expect(Object.keys(entries[0] ?? {}).sort()).toEqual(
+      ["visibility_id", "acceptance_id", "participant_id", "visibility"].sort(),
+    );
+    const view = harness.registry.listAcceptances()[0] as AcceptanceView;
+    expect(Object.keys(view).sort()).toEqual(
+      [
+        ...ACCEPTANCE_FIELDS,
+        "lifecycle_state",
+        "identity_basis",
+        "identity_publication_url",
+        "identity_publication_digest",
+        "identity_resolved_at",
+      ].sort(),
+    );
+  });
+
+  uiaTest("explicit public and unlisted values are stored as local metadata", async () => {
+    for (const visibility of ["public", "unlisted"] as const) {
+      const harness = makeHarness();
+      const { outcome } = await registerResolved(harness, {
+        idempotencyKey: `visibility-${visibility}`,
+        visibility,
+      });
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) continue;
+      expect(Object.keys(outcome.record).sort()).toEqual(ACCEPTANCE_FIELDS);
+      const entries = harness.store.listVisibility?.() ?? [];
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({
+        acceptance_id: outcome.record.acceptance_id,
+        participant_id: RESOLVED_PARTICIPANT_ID,
+        visibility,
+      });
+    }
+  });
+
+  uiaTest(
+    "invalid visibility is refused with the existing static refusal shape and consumes no nonce",
+    async () => {
+      const harness = makeHarness();
+      const challenge = issueChallenge(harness.registry);
+      const base = makeResolvedRequest({
+        nonce: challenge.nonce,
+        idempotencyKey: "visibility-invalid",
+      });
+      for (const bad of ["private", "", null, 1, true, {}, ["public"]]) {
+        const outcome = await harness.registry.register({ ...base, visibility: bad }, null);
+        expect(outcome).toMatchObject({ ok: false, reasons: ["invalid_request"] });
+        if (!outcome.ok) {
+          expect(outcome.problems?.some((line) => line.includes("visibility"))).toBe(true);
+        }
+        expect(harness.store.listRecords()).toHaveLength(0);
+        expect(harness.store.listVisibility?.() ?? []).toHaveLength(0);
+      }
+      const accepted = await harness.registry.register({ ...base, visibility: "public" }, null);
+      expect(accepted.ok).toBe(true);
+      if (accepted.ok) {
+        expect(harness.store.listVisibility?.()[0]?.visibility).toBe("public");
+      }
+    },
+  );
+
+  uiaTest(
+    "two registrations append two visibility metadata lines persisted beside the §9.1 records",
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tagw-visibility-store-"));
+      try {
+        const store = new FileAdmissionStore(dir);
+        const harness = makeHarness({ store });
+        const first = await registerResolved(harness, {
+          idempotencyKey: "visibility-file-1",
+          visibility: "public",
+        });
+        const second = await registerResolved(harness, {
+          idempotencyKey: "visibility-file-2",
+          visibility: "unlisted",
+        });
+        expect(first.outcome.ok).toBe(true);
+        expect(second.outcome.ok).toBe(true);
+        if (!first.outcome.ok || !second.outcome.ok) return;
+        const lines = readFileSync(store.visibilityPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as AcceptanceVisibility);
+        expect(lines).toHaveLength(2);
+        expect(lines[0]).toMatchObject({
+          acceptance_id: first.outcome.record.acceptance_id,
+          participant_id: RESOLVED_PARTICIPANT_ID,
+          visibility: "public",
+        });
+        expect(lines[1]).toMatchObject({
+          acceptance_id: second.outcome.record.acceptance_id,
+          participant_id: RESOLVED_PARTICIPANT_ID,
+          visibility: "unlisted",
+        });
+        const records = readFileSync(store.recordsPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(records).toHaveLength(2);
+        for (const record of records) expect(Object.keys(record).sort()).toEqual(ACCEPTANCE_FIELDS);
+
+        const reloaded = new FileAdmissionStore(dir);
+        expect(reloaded.listVisibility?.()).toEqual(lines);
+        expect(acceptanceViews(reloaded)).toHaveLength(2);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  uiaTest("idempotency distinguishes visibility without extending the signed statement", async () => {
+    const harness = makeHarness();
+    const challenge = issueChallenge(harness.registry);
+    const request = makeResolvedRequest({
+      nonce: challenge.nonce,
+      idempotencyKey: "visibility-idempotent",
+      visibility: "unlisted",
+    });
+    const first = await harness.registry.register(request, null);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    const replay = await harness.registry.register(request, null);
+    expect(replay.ok).toBe(true);
+    if (replay.ok) expect(replay.record.acceptance_id).toBe(first.record.acceptance_id);
+    expect(harness.store.listVisibility?.()).toHaveLength(1);
+
+    const differentVisibility = { ...request, visibility: "public" as const };
+    const conflict = await harness.registry.register(differentVisibility, null);
+    expect(conflict).toMatchObject({ ok: false, reasons: ["idempotency_conflict"] });
+    expect(harness.store.listRecords()).toHaveLength(1);
+    expect(harness.store.listVisibility?.()).toHaveLength(1);
+  });
+
+  uiaTest("a visibility metadata append fault recovers atomically with the §9.1 record", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-visibility-fault-"));
+    try {
+      let failVisibility = true;
+      const store = new FileAdmissionStore(dir, {
+        onBeforeAppend: (boundary) => {
+          if (boundary === "visibility" && failVisibility) {
+            failVisibility = false;
+            throw new Error("injected fault at visibility");
+          }
+        },
+      });
+      const harness = makeHarness({ store });
+      const first = await registerResolved(harness, {
+        idempotencyKey: "visibility-fault",
+        visibility: "public",
+      });
+      expect(first.outcome).toMatchObject({ ok: false, reasons: ["internal_error"] });
+
+      const recoveredStore = new FileAdmissionStore(dir);
+      const recoveredViews = acceptanceViews(recoveredStore);
+      expect(recoveredViews).toHaveLength(1);
+      expect(Object.keys(recoveredStore.listRecords()[0] ?? {}).sort()).toEqual(ACCEPTANCE_FIELDS);
+      const entries = recoveredStore.listVisibility?.() ?? [];
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({
+        acceptance_id: recoveredViews[0]?.acceptance_id,
+        participant_id: RESOLVED_PARTICIPANT_ID,
+        visibility: "public",
+      });
+      expect(new FileAdmissionStore(dir).listVisibility?.()).toEqual(entries);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  uiaTest("a torn trailing visibility line is repaired before replay", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tagw-visibility-torn-"));
+    try {
+      const store = new FileAdmissionStore(dir);
+      const harness = makeHarness({ store });
+      const first = await registerResolved(harness, {
+        idempotencyKey: "visibility-torn",
+        visibility: "public",
+      });
+      expect(first.outcome.ok).toBe(true);
+      appendFileSync(store.visibilityPath, '{"visibility_id":"torn-partial"');
+      const reloaded = new FileAdmissionStore(dir);
+      const entries = reloaded.listVisibility?.() ?? [];
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.visibility).toBe("public");
+      expect(acceptanceViews(reloaded)).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
