@@ -68,7 +68,13 @@ function projection(acceptanceId: string, host: string, decidedAt = DECIDED_AT):
 
 function seedResolved(
   store: MemoryAdmissionStore,
-  options: { id: string; host: string; version?: string; decidedAt?: number },
+  options: {
+    id: string;
+    host: string;
+    version?: string;
+    decidedAt?: number;
+    visibility?: "public" | "unlisted";
+  },
 ): void {
   const decidedAt = options.decidedAt ?? DECIDED_AT;
   store.commit({
@@ -78,6 +84,16 @@ function seedResolved(
       decided_at: decidedAt,
     }),
     projection: projection(options.id, options.host, decidedAt),
+    ...(options.visibility === undefined
+      ? {}
+      : {
+          visibility: {
+            visibility_id: `visibility:test:${options.id}:${options.visibility}`,
+            acceptance_id: options.id,
+            participant_id: `participant:${options.host}`,
+            visibility: options.visibility,
+          },
+        }),
   });
 }
 
@@ -166,6 +182,123 @@ describe("participant directory: page building", () => {
     const page = buildParticipantDirectoryPage(store, pageQuery(), ACCEPTING_DOMAIN);
     expect(page.totalAcceptances).toBe(0);
     expect(page.participants).toEqual([]);
+  });
+
+  test("visibility metadata filters post-field records while pre-field records keep basis-derived visibility", () => {
+    const store = new MemoryAdmissionStore();
+    // Pre-field resolved record (no visibility metadata): S1 basis-derived rule lists it.
+    seedResolved(store, { id: "acceptance:admission:pre", host: "pre.example.com" });
+    seedResolved(store, {
+      id: "acceptance:admission:public",
+      host: "public.example.com",
+      visibility: "public",
+    });
+    seedResolved(store, {
+      id: "acceptance:admission:unlisted",
+      host: "unlisted.example.com",
+      visibility: "unlisted",
+    });
+    store.commit({
+      record: record({
+        acceptance_id: "acceptance:admission:self",
+        subject_version_id: "idv:self.example.com@1",
+      }),
+    });
+    const page = buildParticipantDirectoryPage(store, pageQuery(), ACCEPTING_DOMAIN);
+    expect(page.totalAcceptances).toBe(2);
+    expect(page.totalParticipants).toBe(2);
+    expect(page.participants.map((row) => row.acceptanceId)).toEqual([
+      "acceptance:admission:public",
+      "acceptance:admission:pre",
+    ]);
+    expect(page.snapshot).toEqual({
+      acceptances: 2,
+      participants: 2,
+      latestDecidedAt: DECIDED_AT,
+    });
+  });
+
+  test("visibility metadata is append-only and latest wins per acceptance_id", () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, {
+      id: "acceptance:admission:one",
+      host: "one.example.com",
+      visibility: "unlisted",
+    });
+    expect(buildParticipantDirectoryPage(store, pageQuery(), ACCEPTING_DOMAIN).totalAcceptances).toBe(0);
+
+    store.commit({
+      visibility: {
+        visibility_id: "visibility:test:one:public",
+        acceptance_id: "acceptance:admission:one",
+        participant_id: "participant:one.example.com",
+        visibility: "public",
+      },
+    });
+    expect(
+      buildParticipantDirectoryPage(store, pageQuery(), ACCEPTING_DOMAIN).participants.map(
+        (row) => row.acceptanceId,
+      ),
+    ).toEqual(["acceptance:admission:one"]);
+
+    store.commit({
+      visibility: {
+        visibility_id: "visibility:test:one:unlisted-again",
+        acceptance_id: "acceptance:admission:one",
+        participant_id: "participant:one.example.com",
+        visibility: "unlisted",
+      },
+    });
+    const finalPage = buildParticipantDirectoryPage(store, pageQuery(), ACCEPTING_DOMAIN);
+    expect(finalPage.totalAcceptances).toBe(0);
+    expect(finalPage.participants).toEqual([]);
+    expect(finalPage.snapshot).toEqual({ acceptances: 0, participants: 0, latestDecidedAt: null });
+  });
+
+  test("a terminal acceptance is not listed even when its visibility is public", () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, {
+      id: "acceptance:admission:revoked-public",
+      host: "revoked.example.com",
+      visibility: "public",
+    });
+    store.commit({
+      events: [
+        {
+          event_id: "event:admission:revoke-public",
+          acceptance_id: "acceptance:admission:revoked-public",
+          new_state: "REVOKED",
+          transition_reason: "operator withdrew the acceptance",
+          evidence_refs: [],
+          effective_at: DECIDED_AT + 1,
+        },
+      ],
+    });
+    const page = buildParticipantDirectoryPage(store, pageQuery(), ACCEPTING_DOMAIN);
+    expect(page.totalAcceptances).toBe(0);
+    expect(page.participants).toEqual([]);
+  });
+
+  test("an unreadable visibility sidecar is directory_unavailable, never an empty page", () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, { id: "acceptance:admission:pre", host: "pre.example.com" });
+    const broken: AdmissionStore = {
+      commit: () => undefined,
+      listRecords: () => store.listRecords(),
+      listEvents: () => store.listEvents(),
+      listProjections: () => store.listProjections?.() ?? [],
+      listVisibility: () => {
+        throw new Error("visibility-read-detail-that-must-not-escape");
+      },
+    };
+    try {
+      buildParticipantDirectoryPage(broken, pageQuery(), ACCEPTING_DOMAIN);
+      throw new Error("expected a refusal");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ParticipantDirectoryError);
+      expect((error as ParticipantDirectoryError).code).toBe("directory_unavailable");
+      expect((error as Error).message).not.toContain("visibility-read-detail");
+    }
   });
 
   test("ordering is recency, then acceptance id, both descending", () => {
@@ -348,9 +481,41 @@ describe("participant directory: route", () => {
         "one_gateway_local_view",
         "row_is_acceptance_not_person",
         "recency_order_no_ranking",
-        "visibility_basis_derived_not_consented",
+        "visibility_local_metadata_not_signed",
+        "pre_field_visibility_basis_derived",
       ]),
     );
+  });
+
+  test("the route omits unlisted records, lists public records, and keeps pre-field records", async () => {
+    const store = new MemoryAdmissionStore();
+    seedResolved(store, {
+      id: "acceptance:admission:hidden",
+      host: "hidden.example.com",
+      visibility: "unlisted",
+    });
+    seedResolved(store, {
+      id: "acceptance:admission:shown",
+      host: "shown.example.com",
+      visibility: "public",
+    });
+    seedResolved(store, { id: "acceptance:admission:pre", host: "pre.example.com" });
+    const response = await handlerWith(store)(request("/federation/participants"));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      totalAcceptances: number;
+      totalParticipants: number;
+      participants: { acceptanceId: string }[];
+      limitations: string[];
+    };
+    expect(body.totalAcceptances).toBe(2);
+    expect(body.totalParticipants).toBe(2);
+    expect(body.participants.map((row) => row.acceptanceId).sort()).toEqual([
+      "acceptance:admission:pre",
+      "acceptance:admission:shown",
+    ]);
+    expect(body.limitations.some((line) => line.includes("not verifiable by third parties"))).toBe(true);
+    expect(body.limitations.some((line) => line.includes("before the visibility field"))).toBe(true);
   });
 
   test("an unreadable store is 503 with the static error shape", async () => {

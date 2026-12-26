@@ -1,10 +1,11 @@
-# Participant admission registry (Slices 1-3, verifier-only)
+# Participant admission registry (Slices 1-4a, verifier-only)
 
-Implementation of Issues #87 (Slice 1), #90 (Slice 2) and #92 (Slice 3),
-following the design decision recorded in Issue #89 and the admission registry
-design in Issue #86. Slice 3 adopts UIA-CORE-001 Rev 0.4.0 `profile_ref` and
-Projection v2 while keeping the legacy profile URN alias for its deprecation
-window. The alias end condition is the next major revision of UIA-CORE-001
+Implementation of Issues #87 (Slice 1), #90 (Slice 2), #92 (Slice 3) and #123
+(Slice 4a, registration-time visibility), following the design decision
+recorded in Issue #89 and the admission registry design in Issue #86. Slice 3
+adopts UIA-CORE-001 Rev 0.4.0 `profile_ref` and Projection v2 while keeping
+the legacy profile URN alias for its deprecation window. Slice 4a adds local
+registration-time visibility metadata without extending the signed statement. The alias end condition is the next major revision of UIA-CORE-001
 after Rev 0.4.0 (the window recorded by UIA-CORE-001 and
 `agent-federation/.github` `specs/participant-profile.md` §1.1); no calendar
 expiry date is fixed.
@@ -139,9 +140,20 @@ value does not override it.
   "identity_version_id": "idv:...",
   "nonce": "<from GET /federation/challenge>",
   "idempotencyKey": "<client retry key>",
-  "signature": "<base64url Ed25519 signature over the v2 canonical statement>"
+  "signature": "<base64url Ed25519 signature over the v2 canonical statement>",
+  "visibility": "public | unlisted"
 }
 ```
+
+`visibility` is optional and defaults to `unlisted` when absent. It is
+gateway-local metadata about the request, recorded in `visibility.jsonl`
+beside the acceptance store (keyed by `acceptance_id`, latest wins, with a
+`participant_id` field for the S4b index). It is **not** part of the signed v2
+statement: `resolvedRegistrationSigningPayload` covers only `type`,
+`participant_id`, `identity_version_id`, `nonce`, `idempotencyKey` and
+`descriptor_hash`. A third party therefore cannot verify a visibility claim,
+and neither the API nor these docs imply otherwise. Unknown visibility values
+are refused with the existing static `invalid_request` refusal shape.
 
 The gateway derives `home_domain` from `participant_id`, resolves the identity
 publication from that domain, validates both UIA records and the binding rule,
@@ -149,7 +161,8 @@ computes the UIA §7.1/§7.3 descriptor hash, verifies the signature against a
 valid `public_credentials` ed25519 key, uses the descriptor's `profile_ref` when
 present (otherwise the single legacy profile URN from `declared_protocols`),
 fetches and canonicalises the profile, and only then writes the exact §9.1
-`LocalAcceptanceRecord`.
+`LocalAcceptanceRecord`. The response is still the exact nine-field §9.1
+record; visibility is never added to it.
 
 On acceptance from either path the response is the exact nine-field UIA §9.1
 record (the basis, URL, digest and resolution time are NOT fields of the
@@ -283,8 +296,10 @@ v2 resolved path:
    (`profile_hash_mismatch` on disagreement);
 7. under the same commit lock, commit the exact §9.1 record plus a gateway-local
    projection entry (`identity_basis: "resolved"`, publication URL, publication
-   digest, resolution time) and supersede any non-terminal previous acceptance
-   for the same `subject_version_id` with exactly one `REVOKED` event.
+   digest, resolution time), the append-only visibility metadata line
+   (`visibility` defaults to `unlisted`), and supersede any non-terminal
+   previous acceptance for the same `subject_version_id` with exactly one
+   `REVOKED` event.
 
 `idempotencyKey` binds the completed outcome to the exact request: a retry
 with the same key and same bytes returns the same record or refusal without
@@ -494,22 +509,30 @@ JSONL files:
   keyed by `acceptance_id` (`identity_basis`, and for resolved acceptances
   `identity_publication_url`, `identity_publication_digest`,
   `identity_resolved_at`). It is not a UIA record type and never adds fields to
-  the §9.1 record.
+  the §9.1 record;
+- `visibility.jsonl` — append-only registration-time visibility metadata
+  (`visibility_id`, `acceptance_id`, `participant_id`, `visibility`) keyed by
+  `acceptance_id` (latest wins), with `participant_id` carried for the S4b
+  participant index. It is local gateway metadata supplied in the registration
+  request, not a UIA record type, never a field on the §9.1 record and never in
+  the signed v2 statement; a third party cannot verify it.
 
 **Commit protocol and recovery.** A logical change (for example a supersession
 that revokes prior acceptances and records the replacement, or an operator
 revocation) first appends one transaction-intent line containing every event
-and record of the change. Only then are the events appended to
-`lifecycle-events.jsonl` and the record to `acceptances.jsonl`. On load — and
-before the next operation after a failed commit — the store replays any
-incomplete intent idempotently by record/event id: missing entries are appended
-and conflicting duplicates fail closed. A torn trailing line from a crash
-mid-write is discarded and rewritten before replay. Therefore a failure before
-the intent leaves the prior acceptance intact and active, while a failure
+and record of the change, plus any projection or visibility metadata. Only then
+are the events appended to `lifecycle-events.jsonl`, the record to
+`acceptances.jsonl`, the projection to `identity-projections.jsonl` and the
+visibility metadata to `visibility.jsonl`. On load — and before the next
+operation after a failed commit — the store replays any incomplete intent
+idempotently by record/event/projection/visibility id: missing entries are
+appended and conflicting duplicates fail closed. A torn trailing line from a
+crash mid-write is discarded and rewritten before replay. Therefore a failure
+before the intent leaves the prior acceptance intact and active, while a failure
 after the intent completes the supersession on recovery rather than leaving a
 prior acceptance revoked without a replacement. Tests inject faults at the
-transaction, event and record append boundaries (including a partial
-multi-event supersession) and verify recovery.
+transaction, event, record, projection and visibility append boundaries
+(including a partial multi-event supersession) and verify recovery.
 
 Records are never rewritten or mutated. A record starts effectively `ACTIVE`;
 the current state is derived by applying its lifecycle events in write order.
@@ -528,8 +551,8 @@ successful load the file-backed store serves reads from its parsed in-memory
 cache rather than re-parsing the full file per request. Lifecycle events are
 one per superseded/revoked acceptance; `transactions.jsonl` grows by one
 commit-intent line per committed change and may be archived when the store is
-rotated offline. Projection metadata is committed under the same intent log so
-recovery stays atomic with the record and lifecycle events.
+rotated offline. Projection and visibility metadata are committed under the
+same intent log so recovery stays atomic with the record and lifecycle events.
 
 An operator's local list/revoke path is the CLI, not an unauthenticated HTTP
 route:
@@ -564,6 +587,18 @@ bun scripts/admission.ts revoke --id <acceptanceId> --reason "operator withdrew 
 
 ## Visibility
 
+Registration-time visibility (Issue #123, S4a): the v2 resolved path accepts an
+optional `visibility: "public" | "unlisted"` field (default `unlisted`). It is
+stored as append-only local metadata in `visibility.jsonl` and is **not** part
+of the signed v2 statement, so it is not verifiable by third parties. The
+membership endpoints (`GET /federation/participants` and the declarations view
+derived from it) list only `visibility: public` records once visibility
+metadata exists; records admitted before the field existed keep the
+basis-derived visibility S1 documents (`resolved` and non-terminal listed,
+`self_asserted` not listed) until S4b gives them an opt-out. A limitation on
+every directory response states both facts. `unlisted` is local consent
+metadata, not a deletion: the record remains in the acceptance store.
+
 `discover_agents` adds a top-level `local_acceptances` object (read-only,
 bounded projection) with:
 
@@ -591,9 +626,11 @@ reporting an empty list.
   scopes, interaction receipts, and multi-gateway convergence;
 - any authority grant, signed token, portable credential, gateway signing key,
   or target-agent invocation;
-- durable nonce/idempotency/cache state across restarts (records, events and
-  projection metadata are durable; challenge, idempotency and identity caches
-  are in-process);
+- durable nonce/idempotency/cache state across restarts (records, events,
+  projection and visibility metadata are durable; challenge, idempotency and
+  identity caches are in-process);
+- S4b participant-initiated opt-out for pre-field records, signed visibility
+  (a protocol change), and revocation/deletion through visibility metadata;
 - rate limiting/quota enforcement (split per Issue #86: edge per-IP limit and
   future per-participant gateway quota).
 
@@ -603,8 +640,9 @@ reporting an empty list.
 `tests/admission.test.ts` (operator gate, challenge cap, canonical profile and
 content failure matrix, concurrency lock, cap bound, fault-injected store
 recovery, resolved v2 registration, impersonation/binding, caching, projection
-persistence, no-token HTTP path, and `profile_ref` registration/parity/both-
-sources rejection on both inline and resolved paths),
+and visibility persistence, registration-time visibility default/public/
+invalid/latest-wins and listing filter, no-token HTTP path, and `profile_ref`
+registration/parity/both-sources rejection on both inline and resolved paths),
 `tests/identityPublication.test.ts` (publication strict parsing, binding rule,
 `profile_ref`/legacy URN profile-reference extraction and Projection v1/v2
 hash selection),

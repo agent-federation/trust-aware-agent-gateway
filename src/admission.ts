@@ -78,6 +78,10 @@ export const ADMISSION_RECORDS_FILENAME = "acceptances.jsonl";
 export const ADMISSION_EVENTS_FILENAME = "lifecycle-events.jsonl";
 export const ADMISSION_TRANSACTIONS_FILENAME = "transactions.jsonl";
 export const ADMISSION_PROJECTIONS_FILENAME = "identity-projections.jsonl";
+export const ADMISSION_VISIBILITY_FILENAME = "visibility.jsonl";
+export const ADMISSION_VISIBILITY_VALUES = ["public", "unlisted"] as const;
+export type AdmissionVisibility = (typeof ADMISSION_VISIBILITY_VALUES)[number];
+export const ADMISSION_DEFAULT_VISIBILITY: AdmissionVisibility = "unlisted";
 export const DEFAULT_ADMISSION_STORE_DIR = path.resolve(import.meta.dir, "..", "data", "admission");
 export const REGISTRATION_SIGNATURE_TYPE = "agent-federation:registration:v1";
 export const REGISTRATION_V2_SIGNATURE_TYPE = "agent-federation:registration:v2";
@@ -261,6 +265,21 @@ export interface AcceptanceProjection {
   readonly identity_resolved_at?: number;
 }
 
+/**
+ * Gateway-local consent metadata from a registration request, persisted in
+ * `visibility.jsonl` beside the acceptance store. It is never a field on the
+ * frozen §9.1 record and is never part of the signed v2 statement: a third
+ * party cannot verify a visibility claim. Lines are append-only and keyed by
+ * `acceptance_id` (latest wins); `participant_id` indexes them for the
+ * participant-level opt-out path (S4b).
+ */
+export interface AcceptanceVisibility {
+  readonly visibility_id: string;
+  readonly acceptance_id: string;
+  readonly participant_id: string;
+  readonly visibility: AdmissionVisibility;
+}
+
 export interface AcceptanceView extends AdmissionAcceptanceRecord {
   readonly lifecycle_state: AdmissionLifecycleState;
   readonly identity_basis: AdmissionIdentityBasis;
@@ -287,6 +306,7 @@ export interface AdmissionChange {
   readonly record?: AdmissionAcceptanceRecord;
   readonly events?: readonly AdmissionLifecycleEvent[];
   readonly projection?: AcceptanceProjection;
+  readonly visibility?: AcceptanceVisibility;
 }
 
 export interface AdmissionStore {
@@ -299,9 +319,10 @@ export interface AdmissionStore {
   readonly listRecords: () => readonly AdmissionAcceptanceRecord[];
   readonly listEvents: () => readonly AdmissionLifecycleEvent[];
   readonly listProjections?: () => readonly AcceptanceProjection[];
+  readonly listVisibility?: () => readonly AcceptanceVisibility[];
 }
 
-export type FileAdmissionAppendBoundary = "transaction" | "event" | "record" | "projection";
+export type FileAdmissionAppendBoundary = "transaction" | "event" | "record" | "projection" | "visibility";
 
 export interface FileAdmissionStoreOptions {
   /**
@@ -351,6 +372,62 @@ function copyProjection(projection: AcceptanceProjection): AcceptanceProjection 
       ? {}
       : { identity_resolved_at: projection.identity_resolved_at }),
   });
+}
+
+function copyVisibility(entry: AcceptanceVisibility): AcceptanceVisibility {
+  return Object.freeze({
+    visibility_id: entry.visibility_id,
+    acceptance_id: entry.acceptance_id,
+    participant_id: entry.participant_id,
+    visibility: entry.visibility,
+  });
+}
+
+function visibilityFromRaw(raw: unknown): AcceptanceVisibility {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("admission store contains a malformed visibility record");
+  }
+  const value = raw as Record<string, unknown>;
+  if (
+    typeof value.visibility_id !== "string" ||
+    typeof value.acceptance_id !== "string" ||
+    typeof value.participant_id !== "string" ||
+    (value.visibility !== ADMISSION_VISIBILITY_VALUES[0] &&
+      value.visibility !== ADMISSION_VISIBILITY_VALUES[1])
+  ) {
+    throw new Error("admission store contains a malformed visibility record");
+  }
+  return copyVisibility(value as unknown as AcceptanceVisibility);
+}
+
+/**
+ * Latest visibility metadata per `acceptance_id` (append order, latest wins).
+ * Pre-field acceptances have no entry and keep the S1 basis-derived rule.
+ */
+export function latestVisibilityByAcceptance(
+  entries: readonly AcceptanceVisibility[],
+): ReadonlyMap<string, AcceptanceVisibility> {
+  const latest = new Map<string, AcceptanceVisibility>();
+  for (const entry of entries) latest.set(entry.acceptance_id, entry);
+  return latest;
+}
+
+/**
+ * Visibility index by `participant_id` (latest entry per acceptance), kept for
+ * the S4b participant-level opt-out path; S4a only writes one entry per newly
+ * admitted acceptance.
+ */
+export function visibilityByParticipant(
+  entries: readonly AcceptanceVisibility[],
+): ReadonlyMap<string, readonly AcceptanceVisibility[]> {
+  const byAcceptance = latestVisibilityByAcceptance(entries);
+  const grouped = new Map<string, AcceptanceVisibility[]>();
+  for (const entry of byAcceptance.values()) {
+    const list = grouped.get(entry.participant_id);
+    if (list === undefined) grouped.set(entry.participant_id, [entry]);
+    else list.push(entry);
+  }
+  return grouped;
 }
 
 function projectionFromRaw(raw: unknown): AcceptanceProjection {
@@ -453,11 +530,13 @@ export class FileAdmissionStore implements AdmissionStore {
   readonly eventsPath: string;
   readonly transactionsPath: string;
   readonly projectionsPath: string;
+  readonly visibilityPath: string;
   private readonly onBeforeAppend: ((boundary: FileAdmissionAppendBoundary) => void) | undefined;
   private recovered = false;
   private recordsCache: AdmissionAcceptanceRecord[] | null = null;
   private eventsCache: AdmissionLifecycleEvent[] | null = null;
   private projectionsCache: AcceptanceProjection[] | null = null;
+  private visibilityCache: AcceptanceVisibility[] | null = null;
 
   constructor(directory: string, options: FileAdmissionStoreOptions = {}) {
     this.directory = directory;
@@ -465,6 +544,7 @@ export class FileAdmissionStore implements AdmissionStore {
     this.eventsPath = path.join(directory, ADMISSION_EVENTS_FILENAME);
     this.transactionsPath = path.join(directory, ADMISSION_TRANSACTIONS_FILENAME);
     this.projectionsPath = path.join(directory, ADMISSION_PROJECTIONS_FILENAME);
+    this.visibilityPath = path.join(directory, ADMISSION_VISIBILITY_FILENAME);
     this.onBeforeAppend = options.onBeforeAppend;
   }
 
@@ -496,12 +576,14 @@ export class FileAdmissionStore implements AdmissionStore {
     const records = parseJsonLinesForRecovery(this.recordsPath);
     const events = parseJsonLinesForRecovery(this.eventsPath);
     const projections = parseJsonLinesForRecovery(this.projectionsPath);
+    const visibility = parseJsonLinesForRecovery(this.visibilityPath);
     if (transactions.needsRewrite) {
       this.rewriteLines(this.transactionsPath, transactions.values);
     }
     if (records.needsRewrite) this.rewriteLines(this.recordsPath, records.values);
     if (events.needsRewrite) this.rewriteLines(this.eventsPath, events.values);
     if (projections.needsRewrite) this.rewriteLines(this.projectionsPath, projections.values);
+    if (visibility.needsRewrite) this.rewriteLines(this.visibilityPath, visibility.values);
 
     const recordIds = new Map<string, string>();
     const recordList: AdmissionAcceptanceRecord[] = [];
@@ -523,6 +605,13 @@ export class FileAdmissionStore implements AdmissionStore {
       const projection = projectionFromRaw(raw);
       projectionIds.set(projection.acceptance_id, JSON.stringify(projection));
       projectionList.push(projection);
+    }
+    const visibilityIds = new Map<string, string>();
+    const visibilityList: AcceptanceVisibility[] = [];
+    for (const raw of visibility.values) {
+      const entry = visibilityFromRaw(raw);
+      visibilityIds.set(entry.visibility_id, JSON.stringify(entry));
+      visibilityList.push(entry);
     }
 
     for (const line of transactions.values) {
@@ -566,10 +655,23 @@ export class FileAdmissionStore implements AdmissionStore {
           throw new Error("admission store contains a conflicting identity projection");
         }
       }
+      if (line.visibility !== undefined && line.visibility !== null) {
+        const entry = visibilityFromRaw(line.visibility);
+        const serialized = JSON.stringify(entry);
+        const existing = visibilityIds.get(entry.visibility_id);
+        if (existing === undefined) {
+          this.appendRaw(this.visibilityPath, entry);
+          visibilityIds.set(entry.visibility_id, serialized);
+          visibilityList.push(entry);
+        } else if (existing !== serialized) {
+          throw new Error("admission store contains a conflicting visibility record");
+        }
+      }
     }
     this.recordsCache = recordList;
     this.eventsCache = eventList;
     this.projectionsCache = projectionList;
+    this.visibilityCache = visibilityList;
   }
 
   private ensureRecovered(): void {
@@ -583,13 +685,17 @@ export class FileAdmissionStore implements AdmissionStore {
     const events = (change.events ?? []).map(copyEvent);
     const record = change.record === undefined ? undefined : copyRecord(change.record);
     const projection = change.projection === undefined ? undefined : copyProjection(change.projection);
-    if (events.length === 0 && record === undefined && projection === undefined) return;
+    const visibility = change.visibility === undefined ? undefined : copyVisibility(change.visibility);
+    if (events.length === 0 && record === undefined && projection === undefined && visibility === undefined) {
+      return;
+    }
     const transaction: Record<string, unknown> = {
       transaction_id: `transaction:${randomUUID()}`,
       events: [...events],
     };
     if (record !== undefined) transaction.record = record;
     if (projection !== undefined) transaction.projection = projection;
+    if (visibility !== undefined) transaction.visibility = visibility;
     try {
       this.appendGuarded(this.transactionsPath, transaction, "transaction");
       for (const event of events) {
@@ -601,15 +707,20 @@ export class FileAdmissionStore implements AdmissionStore {
       if (projection !== undefined) {
         this.appendGuarded(this.projectionsPath, projection, "projection");
       }
+      if (visibility !== undefined) {
+        this.appendGuarded(this.visibilityPath, visibility, "visibility");
+      }
       for (const event of events) this.eventsCache?.push(event);
       if (record !== undefined) this.recordsCache?.push(record);
       if (projection !== undefined) this.projectionsCache?.push(projection);
+      if (visibility !== undefined) this.visibilityCache?.push(visibility);
     } catch (error) {
       // The intent log may already be durable. The next operation replays it.
       this.recovered = false;
       this.recordsCache = null;
       this.eventsCache = null;
       this.projectionsCache = null;
+      this.visibilityCache = null;
       throw error;
     }
   }
@@ -628,6 +739,11 @@ export class FileAdmissionStore implements AdmissionStore {
     this.ensureRecovered();
     return (this.projectionsCache ?? []).map(copyProjection);
   }
+
+  listVisibility(): readonly AcceptanceVisibility[] {
+    this.ensureRecovered();
+    return (this.visibilityCache ?? []).map(copyVisibility);
+  }
 }
 
 /** In-memory store for tests and embedding. */
@@ -635,14 +751,17 @@ export class MemoryAdmissionStore implements AdmissionStore {
   private readonly records: AdmissionAcceptanceRecord[] = [];
   private readonly events: AdmissionLifecycleEvent[] = [];
   private readonly projections: AcceptanceProjection[] = [];
+  private readonly visibility: AcceptanceVisibility[] = [];
 
   commit(change: AdmissionChange): void {
     const events = (change.events ?? []).map(copyEvent);
     const record = change.record === undefined ? undefined : copyRecord(change.record);
     const projection = change.projection === undefined ? undefined : copyProjection(change.projection);
+    const visibility = change.visibility === undefined ? undefined : copyVisibility(change.visibility);
     for (const event of events) this.events.push(event);
     if (record !== undefined) this.records.push(record);
     if (projection !== undefined) this.projections.push(projection);
+    if (visibility !== undefined) this.visibility.push(visibility);
   }
 
   listRecords(): readonly AdmissionAcceptanceRecord[] {
@@ -655,6 +774,10 @@ export class MemoryAdmissionStore implements AdmissionStore {
 
   listProjections(): readonly AcceptanceProjection[] {
     return this.projections.map(copyProjection);
+  }
+
+  listVisibility(): readonly AcceptanceVisibility[] {
+    return this.visibility.map(copyVisibility);
   }
 }
 
@@ -757,6 +880,12 @@ export interface ResolvedRegistrationRequest {
   readonly nonce: string;
   readonly idempotencyKey: string;
   readonly signature: string;
+  /**
+   * Optional request metadata, default `unlisted`. Gateway-local: never a
+   * field of the §9.1 record and never in the signed v2 statement, so a third
+   * party cannot verify it.
+   */
+  readonly visibility?: AdmissionVisibility;
 }
 
 export interface RevokeRequest {
@@ -904,6 +1033,7 @@ const RESOLVED_REGISTRATION_FIELDS = new Set([
   "nonce",
   "idempotencyKey",
   "signature",
+  "visibility",
 ]);
 
 export function parseResolvedRegistrationRequest(
@@ -921,6 +1051,17 @@ export function parseResolvedRegistrationRequest(
   const nonce = readRequiredString(raw, "nonce", 128, problems);
   const idempotencyKey = readRequiredString(raw, "idempotencyKey", 128, problems);
   const signature = readRequiredString(raw, "signature", 256, problems);
+  let visibility: AdmissionVisibility = ADMISSION_DEFAULT_VISIBILITY;
+  if (raw.visibility !== undefined) {
+    if (
+      raw.visibility === ADMISSION_VISIBILITY_VALUES[0] ||
+      raw.visibility === ADMISSION_VISIBILITY_VALUES[1]
+    ) {
+      visibility = raw.visibility;
+    } else {
+      problems.push('"visibility" must be "public" or "unlisted".');
+    }
+  }
   if (
     problems.length > 0 ||
     participantId === null ||
@@ -939,6 +1080,7 @@ export function parseResolvedRegistrationRequest(
       nonce,
       idempotencyKey,
       signature,
+      visibility,
     },
   };
 }
@@ -1044,6 +1186,9 @@ function resolvedRegistrationFingerprint(request: ResolvedRegistrationRequest): 
     nonce: request.nonce,
     idempotencyKey: request.idempotencyKey,
     signature: request.signature,
+    // Local idempotency binds the request's effective visibility too; this is
+    // a request fingerprint, NOT the signed v2 statement.
+    visibility: request.visibility ?? ADMISSION_DEFAULT_VISIBILITY,
   });
   return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
 }
@@ -1685,9 +1830,15 @@ export class AdmissionRegistry {
         identity_publication_digest: resolved.publication_digest,
         identity_resolved_at: resolvedAt,
       };
+      const visibility: AcceptanceVisibility = {
+        visibility_id: `visibility:admission:${randomUUID()}`,
+        acceptance_id: acceptanceId,
+        participant_id: request.participant_id,
+        visibility: request.visibility ?? ADMISSION_DEFAULT_VISIBILITY,
+      };
 
       const committed = await this.asCommitLock(() =>
-        this.commitRegistration(uia, request.identity_version_id, record, decidedAt, projection),
+        this.commitRegistration(uia, request.identity_version_id, record, decidedAt, projection, visibility),
       );
       if (!committed.ok) return finishRefusal(committed.reason);
 
@@ -1844,6 +1995,7 @@ export class AdmissionRegistry {
     record: AdmissionAcceptanceRecord,
     decidedAt: number,
     projection?: AcceptanceProjection,
+    visibility?: AcceptanceVisibility,
   ): { readonly ok: true } | { readonly ok: false; readonly reason: AdmissionRefusalReason } {
     const acceptanceId = record.acceptance_id;
     const existingRecords = this.store.listRecords();
@@ -1872,6 +2024,7 @@ export class AdmissionRegistry {
       events: supersedeEvents,
       record,
       ...(projection === undefined ? {} : { projection }),
+      ...(visibility === undefined ? {} : { visibility }),
     });
     return { ok: true };
   }
