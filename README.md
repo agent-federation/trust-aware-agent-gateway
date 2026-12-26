@@ -206,6 +206,7 @@ says `error` instead of a startup that says why.
 | `GET /.well-known/agent-card.json` | the agent card, including the `registration` block naming the admission endpoints (`GET /federation/challenge`, `POST /federation/register`), the admission contract and the identity/profile publication paths |
 | `GET /llms.txt` | machine-readable discovery index: live surfaces, admission endpoints, join path, calling rules and the demo caveat (Issue #96) |
 | `GET /join` | the participant join recipe, served as one `text/markdown; charset=utf-8` document for every `Accept` (including a bare wildcard; no negotiation). Strong `ETag` over the document bytes with `If-None-Match` → `304`, `Cache-Control: public, max-age=300`, `HEAD` with the same headers and no body; other methods are `405`. The single checked-in source is [`docs/join-recipe.md`](docs/join-recipe.md), whose stable markers are synced with the `llms.txt` join section by test (Issue #146). |
+| `POST /join/validate` | read-only dry-run of an assembled participant document set (Issue #147). `mode: "lint"` checks exact `identity_json`/`profile_json` texts plus optional `public_key` (signature check reported as `skipped`); `mode: "registration"` also checks the five-field signed v2 `statement`. Reuses the admission parsers/verifier and pinned UIA validators/descriptor hash, applies the same binding/`profile_ref`/legacy-URN rules as resolved registration, and recomputes `descriptor_hash` server-side. Returns `200` with `{mode, valid, findings:[{check, code, path, message}], skipped:[...]}` for valid or invalid outcomes (closed `check`/`code` vocabularies, static messages, fixed check order, all checks run); transport failures are `400`/`413`/`415`/`429`. Fetches no participant URL, reads no store, writes nothing, issues no challenge and consumes no nonce; 64 KiB body cap, `Cache-Control: no-store`, request bodies not logged, no private key accepted; bounded per-source limiter 30 requests/60 s (1,024 source buckets), `429` + `Retry-After` static JSON. Design: [`docs/JOIN-ENTRYPOINT.md`](docs/JOIN-ENTRYPOINT.md). |
 | `GET /.well-known/agent-federation.json` | agent-federation manifest v0.1.0 core fields plus the participant profile URL, admission endpoints, join path and demo caveat (Issue #96; additive extension of the control-plane schema, see below) |
 | `GET /.well-known/agent-federation/profile.json` | the gateway's own Participant Profile v0 declaration (`role: gateway`; claims, not grants) |
 | `GET /federation/participants` | read-only member directory over the local acceptance store (Issue #118). A row is an **acceptance**, not a person: a participant with two active identity versions appears twice and no version is marked current. Lists `identity_basis: resolved` + non-terminal records only; keyset pagination over `(decided_at, acceptance_id)`, canonical JCS body with a strong `ETag` and weak `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`, and `limitationIds[]` aligned 1:1 with the prose `limitations[]`. An unreadable store is `503 directory_unavailable`, never an empty list. Also serves the same page as markdown (`?format=text` / `Accept: text/markdown`, own `ETag`) and answers `HEAD`, with `Vary: Accept`. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
@@ -835,6 +836,8 @@ trust token.
 | `src/participantProfile.ts` | #87/#78: strict Participant Profile v0 parsing, schema validation and canonical JCS URN |
 | `src/joinInit.ts` | #103: offline `join init` — UIA `identity.json` and RFC 8785 JCS `profile.json` from domain, explicit profile and ed25519 key |
 | `src/joinRegister.ts` | #108: online `join register` — challenge, v2 statement signature, resolved registration and static refusals |
+| `src/joinValidate.ts` | #147: read-only `POST /join/validate` dry-run — lint/registration modes, closed findings vocabulary, shared admission parsers/verifier |
+| `src/joinRateLimit.ts` | #147: bounded per-source fixed-window limiter for `POST /join/*` (`429` + `Retry-After`) |
 | `src/assessors.ts` | assessor registry: who may vouch, and with which key |
 | `fixtures/contracts/demo-analysis` | self-contained CB task-contract project |
 | `fixtures/targets/*.json` | UIA evidence fixtures per scenario |
@@ -870,6 +873,7 @@ trust token.
 | `tests/demoServer.test.ts` | hosted demo: routes, bounds, fail-closed paths, end-to-end |
 | `tests/discoverySurfaces.test.ts` | Issue #96: `/llms.txt`, federation manifest, participant profile and agent-card cold start |
 | `tests/joinRecipe.test.ts` | Issue #146: `GET`/`HEAD` `/join`, strong `ETag`/`304`, `405`, wildcard `Accept`, recipe/`llms.txt` sync |
+| `tests/joinValidate.test.ts` | Issue #147: `POST /join/validate` lint/registration checks, closed vocabularies, read-only/no-network bound, rate limit, `no-store` and log hygiene |
 
 ## License
 
