@@ -3,36 +3,15 @@
 // documents served by the hosted demo; the agent-card side of the same issue is
 // covered in tests/agentCard.test.ts.
 
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { createHandler } from "../src/demoServer.js";
 import { canonicalProfileFromBytes, validateProfileDocument } from "../src/participantProfile.js";
+import { createTestDemoServer } from "./support/demoServer.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
-const temporaryDirs: string[] = [];
-
-afterEach(() => {
-  while (temporaryDirs.length > 0) {
-    const dir = temporaryDirs.pop();
-    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-function handler(): (request: Request) => Promise<Response> {
-  const dir = mkdtempSync(path.join(tmpdir(), "tagw-discovery-surfaces-"));
-  temporaryDirs.push(dir);
-  return createHandler(
-    {
-      cbRepoRoot: "/pins/contract-builder",
-      uiaRoot: "/pins/uia",
-      auditLedgerPath: path.join(dir, "audit.jsonl"),
-      admissionStoreDir: path.join(dir, "admission"),
-    },
-    { logger: () => undefined },
-  );
-}
+const { handler, cleanUp } = createTestDemoServer();
+afterAll(cleanUp);
 
 function get(pathname: string): Request {
   return new Request(`http://localhost:8080${pathname}`);
@@ -44,7 +23,7 @@ function post(pathname: string): Request {
 
 describe("discovery: GET /llms.txt", () => {
   test("serves the checked-in machine-readable index with admission endpoints and join path", async () => {
-    const response = await handler()(get("/llms.txt"));
+    const response = await handler(get("/llms.txt"));
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     const text = await response.text();
@@ -60,14 +39,14 @@ describe("discovery: GET /llms.txt", () => {
   });
 
   test("rejects non-GET methods", async () => {
-    const response = await handler()(post("/llms.txt"));
+    const response = await handler(post("/llms.txt"));
     expect(response.status).toBe(405);
   });
 });
 
 describe("discovery: GET /.well-known/agent-federation.json", () => {
   test("serves the checked-in manifest with profile URL, admission endpoints and demo caveat", async () => {
-    const response = await handler()(get("/.well-known/agent-federation.json"));
+    const response = await handler(get("/.well-known/agent-federation.json"));
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/json");
     const text = await response.text();
@@ -144,7 +123,7 @@ describe("discovery: GET /.well-known/agent-federation.json", () => {
     const manifest = JSON.parse(
       readFileSync(path.join(REPO_ROOT, ".well-known", "agent-federation.json"), "utf8"),
     ) as { participantProfile: string };
-    const response = await handler()(get(new URL(manifest.participantProfile).pathname));
+    const response = await handler(get(new URL(manifest.participantProfile).pathname));
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/json");
     const text = await response.text();
@@ -155,9 +134,8 @@ describe("discovery: GET /.well-known/agent-federation.json", () => {
   });
 
   test("rejects non-GET methods for the manifest and profile", async () => {
-    const h = handler();
-    expect((await h(post("/.well-known/agent-federation.json"))).status).toBe(405);
-    expect((await h(post("/.well-known/agent-federation/profile.json"))).status).toBe(405);
+    expect((await handler(post("/.well-known/agent-federation.json"))).status).toBe(405);
+    expect((await handler(post("/.well-known/agent-federation/profile.json"))).status).toBe(405);
   });
 });
 
@@ -166,7 +144,7 @@ describe("discovery: cold start from the agent card reaches the challenge call",
     const card = JSON.parse(readFileSync(path.join(REPO_ROOT, ".well-known", "agent-card.json"), "utf8")) as {
       registration: { challenge: string; register: string };
     };
-    const challenge = await handler()(get(new URL(card.registration.challenge).pathname));
+    const challenge = await handler(get(new URL(card.registration.challenge).pathname));
     expect(challenge.status).toBe(200);
     const body = (await challenge.json()) as { nonce: string; expiresAt: number };
     expect(typeof body.nonce).toBe("string");

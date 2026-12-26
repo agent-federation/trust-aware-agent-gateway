@@ -205,6 +205,7 @@ says `error` instead of a startup that says why.
 | `GET /api/scenarios` | the three button definitions and the local registry IDs |
 | `GET /.well-known/agent-card.json` | the agent card, including the `registration` block naming the admission endpoints (`GET /federation/challenge`, `POST /federation/register`), the admission contract and the identity/profile publication paths |
 | `GET /llms.txt` | machine-readable discovery index: live surfaces, admission endpoints, join path, calling rules and the demo caveat (Issue #96) |
+| `GET /join` | the participant join recipe, served as one `text/markdown; charset=utf-8` document for every `Accept` (including a bare wildcard; no negotiation). Strong `ETag` over the document bytes with `If-None-Match` → `304`, `Cache-Control: public, max-age=300`, `HEAD` with the same headers and no body; other methods are `405`. The single checked-in source is [`docs/join-recipe.md`](docs/join-recipe.md), whose stable markers are synced with the `llms.txt` join section by test (Issue #146). |
 | `GET /.well-known/agent-federation.json` | agent-federation manifest v0.1.0 core fields plus the participant profile URL, admission endpoints, join path and demo caveat (Issue #96; additive extension of the control-plane schema, see below) |
 | `GET /.well-known/agent-federation/profile.json` | the gateway's own Participant Profile v0 declaration (`role: gateway`; claims, not grants) |
 | `GET /federation/participants` | read-only member directory over the local acceptance store (Issue #118). A row is an **acceptance**, not a person: a participant with two active identity versions appears twice and no version is marked current. Lists `identity_basis: resolved` + non-terminal records only; keyset pagination over `(decided_at, acceptance_id)`, canonical JCS body with a strong `ETag` and weak `If-None-Match` comparison, `totalAcceptances` / `totalParticipants`, and `limitationIds[]` aligned 1:1 with the prose `limitations[]`. An unreadable store is `503 directory_unavailable`, never an empty list. Also serves the same page as markdown (`?format=text` / `Accept: text/markdown`, own `ETag`) and answers `HEAD`, with `Vary: Accept`. Design: [`docs/MEMBER-DISCOVERY.md`](docs/MEMBER-DISCOVERY.md) |
@@ -848,6 +849,7 @@ trust token.
 | `docs/LIVE-DISCOVERY.md` | live Wellknown: an index, not evaluation evidence |
 | `docs/FEDERATION-ADMISSION.md` | #87/#90/#92: admission endpoints, identity publication/binding, `profile_ref`/URN alias, fetch safety, local acceptance store and limitations |
 | `docs/JOIN-ENTRYPOINT.md` | #98: gateway join generator design, CLI/API slices and security boundary |
+| `docs/join-recipe.md` | #146: checked-in participant join recipe served at `GET /join`; one source of truth with the `llms.txt` join section |
 | `docs/MEMBER-DISCOVERY.md` | #99: member discovery design — local directory API, human page, capability resolution, visibility boundary |
 | `docs/POLICY-AS-CONTRACT.md` | the gateway checks its own policy declaration |
 | `docs/ADVERSARIAL-REVIEW.md` | an attempt to break the guarantees from the outside, and what held |
@@ -867,6 +869,7 @@ trust token.
 | `Dockerfile`, `docker/` | hosted demo image, build/run scripts with pins from `docs/pins.json` |
 | `tests/demoServer.test.ts` | hosted demo: routes, bounds, fail-closed paths, end-to-end |
 | `tests/discoverySurfaces.test.ts` | Issue #96: `/llms.txt`, federation manifest, participant profile and agent-card cold start |
+| `tests/joinRecipe.test.ts` | Issue #146: `GET`/`HEAD` `/join`, strong `ETag`/`304`, `405`, wildcard `Accept`, recipe/`llms.txt` sync |
 
 ## License
 

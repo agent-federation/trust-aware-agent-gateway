@@ -19,6 +19,7 @@
 // /.well-known/agent-federation.json, /.well-known/agent-federation/profile.json) are
 // read-only views.
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 // MCP over HTTP: the same tools the stdio server exposes, reachable from the
@@ -201,6 +202,19 @@ const AGENT_CARD_PATH = path.join(REPO_ROOT, ".well-known", "agent-card.json");
 const FEDERATION_MANIFEST_PATH = path.join(REPO_ROOT, ".well-known", "agent-federation.json");
 const PARTICIPANT_PROFILE_PATH = path.join(REPO_ROOT, ".well-known", "agent-federation", "profile.json");
 const LLMS_TXT_PATH = path.join(REPO_ROOT, "llms.txt");
+const JOIN_RECIPE_PATH = path.join(REPO_ROOT, "docs", "join-recipe.md");
+
+/**
+ * Issue #146: the join recipe has exactly one checked-in source and exactly one
+ * representation. `GET /join` serves these bytes as text/markdown for every
+ * `Accept` (no negotiation, unlike `/members`); the strong ETag is the SHA-256
+ * of the same bytes, and the `llms.txt` join section shares its stable markers
+ * with this document (pinned by tests/joinRecipe.test.ts).
+ */
+export const JOIN_RECIPE_CACHE_CONTROL = "public, max-age=300";
+const JOIN_RECIPE_MARKDOWN = readFileSync(JOIN_RECIPE_PATH, "utf8");
+const JOIN_RECIPE_CONTENT_LENGTH = String(Buffer.byteLength(JOIN_RECIPE_MARKDOWN, "utf8"));
+export const JOIN_RECIPE_ETAG = `"${createHash("sha256").update(JOIN_RECIPE_MARKDOWN, "utf8").digest("hex")}"`;
 
 /**
  * The three scenarios the submission must demonstrate. The page renders one
@@ -1740,6 +1754,34 @@ export function createHandler(
         }
         return new Response(readFileSync(AGENT_CARD_PATH, "utf8"), {
           headers: { ...JSON_HEADERS, "content-type": "application/json" },
+        });
+      }
+      // Issue #146: the join recipe. Unlike the member surfaces there is nothing
+      // to negotiate: every Accept (including curl's `*/*`) receives the same
+      // markdown representation. The strong ETag is over the served bytes;
+      // `If-None-Match` gets a 304, and HEAD returns the same headers with no
+      // body. No computation, validation, key handling or POST lives here.
+      if (route === "/join") {
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET and HEAD only."));
+        }
+        const headers: Record<string, string> = {
+          "content-type": MARKDOWN_CONTENT_TYPE,
+          "cache-control": JOIN_RECIPE_CACHE_CONTROL,
+          "content-length": JOIN_RECIPE_CONTENT_LENGTH,
+          etag: JOIN_RECIPE_ETAG,
+        };
+        if (etagMatches(request.headers.get("if-none-match"), JOIN_RECIPE_ETAG)) {
+          const notModifiedHeaders: Record<string, string> = {
+            "content-type": MARKDOWN_CONTENT_TYPE,
+            "cache-control": JOIN_RECIPE_CACHE_CONTROL,
+            etag: JOIN_RECIPE_ETAG,
+          };
+          return new Response(null, { status: 304, headers: notModifiedHeaders });
+        }
+        return new Response(method === "HEAD" ? null : JOIN_RECIPE_MARKDOWN, {
+          status: 200,
+          headers,
         });
       }
       // Issue #96: gateway discovery surfaces. Read-only checked-in documents
