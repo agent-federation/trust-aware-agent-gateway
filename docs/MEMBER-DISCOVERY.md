@@ -140,7 +140,8 @@ Response `200`, `application/json; charset=utf-8`, with `ETag`:
     }
   ],
   "nextCursor": null,
-  "limitations": ["..."]
+  "limitations": ["..."],
+  "limitationIds": ["..."]
 }
 ```
 
@@ -165,6 +166,10 @@ Response `200`, `application/json; charset=utf-8`, with `ETag`:
   as RFC 9110 §13.1.2 requires, even though this server only emits strong tags: a client or proxy
   may send `W/"…"`. A match returns `304` with the same `ETag` and no body. `Cache-Control: public,
   max-age=60, must-revalidate` on `200`; `Cache-Control: no-store` on errors.
+- `limitationIds[]` has one stable id per entry of `limitations[]`, same length and order. The
+  prose may be reworded without breaking an agent that matches the closed vocabulary
+  (`one_gateway_local_view`, `local_probation_acceptance`, `row_is_acceptance_not_person`,
+  `visibility_basis_derived_not_consented`, `recency_order_no_ranking`).
 - An unreadable store returns `503` with the same static error shape as every other gateway
   failure, no internal detail:
 
@@ -273,7 +278,8 @@ a second membership rule:
     }
   ],
   "nextCursor": null,
-  "limitations": []
+  "limitations": [],
+  "limitationIds": []
 }
 ```
 
@@ -320,6 +326,23 @@ re-deriving the prefix.
 - The positive cache is keyed by **profile URL and the resolved profile reference** (not by a
   digest of the fetched body, which does not exist before the fetch), TTL 300 s. A failure is not
   cached as "absent".
+- `resolvedAt` is recorded **when the declaration's profile was resolved**, not when the request
+  was served: it is stored with the cached profile and reused for every response that serves that
+  entry. A new resolution (after the cache expires or the reference changes) produces a new
+  `resolvedAt`; an unavailable row carries no `resolvedAt`.
+- The response is served as **RFC 8785 canonical bytes** (`canonicalizeToBytes`) with a strong
+  `ETag` (the SHA-256 of those bytes, quoted) and `Cache-Control: public, max-age=60,
+  must-revalidate`. `If-None-Match` is compared weakly as RFC 9110 §13.1.2 requires; a match
+  returns `304` with the same `ETag` and no body. Errors keep `Cache-Control: no-store`.
+- `HEAD` returns the same status and headers as `GET` (including `ETag`) with an empty body;
+  other methods return `405`. **`HEAD` still resolves the page** under the same bounds as `GET`
+  (at most 20 rows, 4 resolutions in flight, 15 s whole-request budget): it is a freshness check
+  with a stable `ETag`, not a cheap liveness probe.
+- `limitationIds[]` is aligned 1:1 with `limitations[]` (same length and order) and uses a closed
+  vocabulary: `declaration_is_claim_not_guarantee`, `unavailable_is_not_absence`,
+  `superseded_version_not_rebindable`, `filters_page_scoped_after_resolution`,
+  `one_gateway_local_view`, `recency_order_no_ranking`. The prose can change without breaking
+  agents.
 - `?capability=<token>&role=<role>` filters **within this representation**; the membership endpoint
   never grows those parameters. `totalAcceptances` counts candidates examined, not the federation,
   and the response says so.
@@ -358,7 +381,7 @@ re-deriving the prefix.
 |---|---|---|---|
 | **S1** | `GET /federation/participants` over the store: resolved + non-terminal only, keyset pagination, canonical bytes + ETag/304, `503 directory_unavailable` with the static error shape | route and page tests over a temporary store: empty, single, one participant with two active versions (`totalAcceptances: 2`, `totalParticipants: 1`), revoked, unreadable, cursor walk without duplicates, ETag round trip, `snapshot` stability across identical requests | no semantic write |
 | **S2** | `GET /members` page over S1, the six states above | route test for the page; the S1 contract stays the only data source | no |
-| **S3** | `GET /federation/participants/declarations` with identity re-resolution, `profile_ref` binding, bounded fan-out and cache; optional MCP wrapper | envelope reuse, digest-mismatch → `declarationUnavailable`, cache keyed by reference, fan-out cap | no |
+| **S3** | `GET /federation/participants/declarations` with identity re-resolution, `profile_ref` binding, bounded fan-out and cache; cached `resolvedAt`, canonical bytes + ETag/304, `HEAD`; optional MCP wrapper | envelope reuse, digest-mismatch → `declarationUnavailable`, cache keyed by reference, fan-out cap, byte stability across requests | no |
 | **S4a** | `visibility: public \| unlisted` on registration, default `unlisted`, persisted as append-only local metadata in `visibility.jsonl` (never on the §9.1 record, never in the v2 signature) | admission tests: default unlisted, explicit public, record shape unchanged | yes — first write path |
 | **S4b** | participant opt-out: re-registration with `visibility: unlisted` hides the same `subject_version_id`, plus a participant-level hide for records admitted under other identity versions | admission tests: opt-out hides, participant-level hide covers a prior version, re-registration keeps one record | yes |
 

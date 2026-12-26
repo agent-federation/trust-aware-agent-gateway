@@ -58,6 +58,8 @@ import { type DelegationDecision, type DelegationRequest, evaluateDelegation } f
 import {
   ParticipantDeclarationResolver,
   parseParticipantDeclarationsQuery,
+  type SerializedParticipantDeclarations,
+  serializeParticipantDeclarationsPage,
 } from "./participantDeclarations.js";
 import {
   buildParticipantDirectoryPage,
@@ -1522,13 +1524,16 @@ export function createHandler(
       // admitted rows. Filtering by capability or role narrows one page of
       // acceptances; it never becomes a second membership rule.
       if (route === "/federation/participants/declarations") {
-        if (method !== "GET") {
-          return toResponse(failure(405, "method_not_allowed", "GET only."));
+        if (method !== "GET" && method !== "HEAD") {
+          return toResponse(failure(405, "method_not_allowed", "GET or HEAD only."));
         }
+        let serialized: SerializedParticipantDeclarations;
         try {
           const query = parseParticipantDeclarationsQuery(url.searchParams);
           const page = await declarationResolver.page(query);
-          return toResponse(json(200, page));
+          // HEAD still resolves the page (same bounded fan-out and cache as
+          // GET). It is a freshness check with a stable ETag, not a cheap one.
+          serialized = serializeParticipantDeclarationsPage(page);
         } catch (error) {
           if (error instanceof ParticipantDirectoryError) {
             if (error.code === "directory_unavailable") {
@@ -1550,6 +1555,19 @@ export function createHandler(
           }
           throw error;
         }
+        if (etagMatches(request.headers.get("if-none-match"), serialized.etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: { etag: serialized.etag, "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL },
+          });
+        }
+        const headers = {
+          ...JSON_HEADERS,
+          "content-type": "application/json; charset=utf-8",
+          etag: serialized.etag,
+          "cache-control": PARTICIPANT_DIRECTORY_CACHE_CONTROL,
+        };
+        return new Response(method === "HEAD" ? null : serialized.body, { status: 200, headers });
       }
       // Streamable-HTTP MCP surface (same tools as the stdio server).
       //
