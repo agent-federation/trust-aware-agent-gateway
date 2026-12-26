@@ -1,12 +1,13 @@
-// Bounded per-source rate limiter for the hosted join routes (Issue #147).
+// Bounded fixed-window rate limiter shared by the hosted join routes (Issue
+// #147) and the admission request budget (Issue #161).
 //
-// A small fixed-window bucket per source keeps the unauthenticated POST
-// /join/* surfaces from being an unbounded CPU or request amplifier. The table
-// is bounded (`maxSources`) and evicts expired/least-recently-used buckets, so
-// a caller rotating source addresses cannot grow memory without bound and an
-// active/limited source is not evicted ahead of an inactive one. Slice 3
-// (`POST /join/init`) reuses the same limiter instance in the server handler;
-// the bucket is conservative and never grants anything.
+// A small fixed-window bucket per key keeps unauthenticated surfaces from being
+// an unbounded CPU or request amplifier. The table is bounded (`maxSources`)
+// and evicts expired/least-recently-used buckets, so a caller rotating keys
+// cannot grow memory without bound and an active/limited key is not evicted
+// ahead of an inactive one. `/join/*` and `/federation/*` use separate
+// instances with their own configuration; the bucket is conservative and never
+// grants anything.
 //
 // Trust boundary: the X-Forwarded-For preference assumes a trusted reverse
 // proxy sets/overwrites that header (Caddy in the hosted deployment). It is a
@@ -27,6 +28,12 @@ export interface JoinRateLimiterOptions {
   readonly windowMs?: number;
   /** Maximum retained source buckets (default 1,024). */
   readonly maxSources?: number;
+  /**
+   * Maximum retained key length in characters (default 128). Admission
+   * participant quotas pass a larger bound so full participant ids are kept
+   * distinct.
+   */
+  readonly keyMaxLength?: number;
   /** Clock injection for deterministic tests. */
   readonly now?: () => number;
 }
@@ -54,8 +61,8 @@ function positiveInteger(value: number | undefined, fallback: number): number {
   return Math.floor(value);
 }
 
-function normalizeSource(source: string): string {
-  const trimmed = source.trim().slice(0, JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
+function normalizeSource(source: string, maxLength: number = JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH): string {
+  const trimmed = source.trim().slice(0, maxLength);
   return trimmed.length > 0 ? trimmed : JOIN_RATE_LIMIT_UNKNOWN_SOURCE;
 }
 
@@ -94,6 +101,7 @@ export class JoinRateLimiter {
   private readonly capacity: number;
   private readonly windowMs: number;
   private readonly maxSources: number;
+  private readonly keyMaxLength: number;
   private readonly now: () => number;
   private readonly buckets = new Map<string, Bucket>();
 
@@ -101,6 +109,7 @@ export class JoinRateLimiter {
     this.capacity = positiveInteger(options.capacity, JOIN_RATE_LIMIT_CAPACITY);
     this.windowMs = positiveInteger(options.windowMs, JOIN_RATE_LIMIT_WINDOW_MS);
     this.maxSources = positiveInteger(options.maxSources, JOIN_RATE_LIMIT_MAX_SOURCES);
+    this.keyMaxLength = positiveInteger(options.keyMaxLength, JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
     this.now = options.now ?? Date.now;
   }
 
@@ -112,7 +121,7 @@ export class JoinRateLimiter {
   /** Takes one request slot for `source` inside the current window. */
   take(source: string): JoinRateLimitDecision {
     const now = this.now();
-    const key = normalizeSource(source);
+    const key = normalizeSource(source, this.keyMaxLength);
     let bucket = this.buckets.get(key);
     if (bucket !== undefined && now - bucket.windowStart >= this.windowMs) {
       this.buckets.delete(key);
@@ -160,5 +169,10 @@ export class JoinRateLimiter {
 }
 
 export function createJoinRateLimiter(options: JoinRateLimiterOptions = {}): JoinRateLimiter {
+  return new JoinRateLimiter(options);
+}
+
+/** Generic factory for the shared bounded fixed-window limiter (Issue #161). */
+export function createFixedWindowRateLimiter(options: JoinRateLimiterOptions = {}): JoinRateLimiter {
   return new JoinRateLimiter(options);
 }

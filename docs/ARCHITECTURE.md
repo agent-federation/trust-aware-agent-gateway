@@ -303,7 +303,15 @@ unless opted out. Nonces (120 s,
 single-use, atomic, bounded), idempotency and identity caches are in-process;
 lifecycle revoke/supersede append events and never mutate the record;
 `discover_agents` exposes a bounded latest-N projection with total count; the
-operator list/revoke path is `scripts/admission.ts`. See
+operator list/revoke path is `scripts/admission.ts`. Issue #161 adds a separate
+`/federation/*` bounded per-source budget on challenge/register (default 30/60 s,
+before body/nonce work, `429` `too_many_requests` + `Retry-After`) and a
+verified-participant quota on the v2 resolved path (default 10/3,600 s keyed on
+`participant_id`, charged after proof of possession and before profile
+resolution, `429` `admission_quota_exceeded` + `Retry-After`); both are
+in-process resource guards with reset-on-restart, configured by validated
+env/options (`src/admissionBudget.ts`, fail-closed on malformed values) and
+never authority or record fields. See
 [docs/FEDERATION-ADMISSION.md](FEDERATION-ADMISSION.md).
 
 ## Determinism and reproducibility
@@ -355,6 +363,7 @@ operator list/revoke path is `scripts/admission.ts`. See
 | `tests/demoServer.test.ts` | hosted-demo API contract (routes, sanitisation, ledger-append timing, slot accounting) |
 | `tests/agentCard.test.ts` | agent-card honesty: declared capabilities match what is implemented; admission endpoints named |
 | `tests/discoverySurfaces.test.ts` | Issue #96: `/llms.txt`, federation manifest, participant profile, cold start to `/federation/challenge` |
+| `tests/admissionBudget.test.ts` | Issue #161: budget config/env/defaults, limiter separation/LRU/reset, `/federation/*` per-source 429 and no-nonce-consumption |
 | `tests/audit.test.ts` | append-only ledger: record shape, chain hash, verification verdict |
 | `tests/discovery.test.ts` | `discover_agents` evidence labelling and discovery-is-not-selection boundary |
 | `tests/reviews.test.ts` | human review loop: `needs_review` verdict → local acceptance record (Issue #18) |
