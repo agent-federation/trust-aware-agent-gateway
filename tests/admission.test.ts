@@ -421,6 +421,20 @@ async function registerResolved(
   return { request, outcome };
 }
 
+/** Registers once and replays the exact same request under the same idempotency key. */
+async function registerResolvedAndReplay(
+  registry: AdmissionRegistry,
+  request: ResolvedRegistrationRequest,
+): Promise<AdmissionAcceptanceRecord> {
+  const first = await registry.register(request, null);
+  expect(first.ok).toBe(true);
+  if (!first.ok) throw new Error("first resolved registration was refused");
+  const replay = await registry.register(request, null);
+  expect(replay.ok).toBe(true);
+  if (replay.ok) expect(replay.record.acceptance_id).toBe(first.record.acceptance_id);
+  return first.record;
+}
+
 const ACCEPTANCE_FIELDS = [
   "acceptance_id",
   "subject_version_id",
@@ -2530,12 +2544,7 @@ describe("resolved identity registration (Slice 2)", () => {
       idempotencyKey: "cache-idempotent",
       visibility: "public",
     });
-    const first = await harness.registry.register(request, null);
-    expect(first.ok).toBe(true);
-    if (!first.ok) return;
-    const replay = await harness.registry.register(request, null);
-    expect(replay.ok).toBe(true);
-    if (replay.ok) expect(replay.record.acceptance_id).toBe(first.record.acceptance_id);
+    await registerResolvedAndReplay(harness.registry, request);
     expect(harness.identityFetchCalls()).toBe(1);
     expect(harness.fetchCalls()).toBe(1);
 
@@ -2848,12 +2857,7 @@ describe("registration-time visibility (S4a, Issue #123)", () => {
       idempotencyKey: "visibility-idempotent",
       visibility: "unlisted",
     });
-    const first = await harness.registry.register(request, null);
-    expect(first.ok).toBe(true);
-    if (!first.ok) return;
-    const replay = await harness.registry.register(request, null);
-    expect(replay.ok).toBe(true);
-    if (replay.ok) expect(replay.record.acceptance_id).toBe(first.record.acceptance_id);
+    await registerResolvedAndReplay(harness.registry, request);
     expect(harness.store.listVisibility?.()).toHaveLength(1);
 
     const differentVisibility = { ...request, visibility: "public" as const };
@@ -2930,6 +2934,57 @@ describe("participant opt-out (S4b, Issue #124)", () => {
           .split("\n")
           .filter((line) => line.length > 0)
       : [];
+
+  async function registerTwoVersions(
+    prefix: string,
+    options: { readonly store?: AdmissionStore } = {},
+  ): Promise<{
+    readonly harness: Harness;
+    readonly firstRecord: AdmissionAcceptanceRecord;
+    readonly secondRecord: AdmissionAcceptanceRecord;
+    readonly secondVersion: string;
+    readonly secondDescriptor: Record<string, unknown>;
+  }> {
+    const secondVersion = "idv:resolved.example@2";
+    let publication = publicationBytes(
+      publicationEnvelope(resolvedParticipantRecord(), resolvedDescriptor()),
+    );
+    const harness = makeHarness({
+      ...(options.store === undefined ? {} : { store: options.store }),
+      fetchIdentityPublication: async (homeDomain: string): Promise<IdentityFetchResult> => {
+        if (homeDomain !== RESOLVED_DOMAIN) return { ok: false, reason: "identity_fetch_failed" };
+        return {
+          ok: true,
+          url: `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
+          bytes: publication,
+        };
+      },
+    });
+    const first = await registerResolved(harness, {
+      idempotencyKey: `${prefix}-v1`,
+      visibility: "public",
+    });
+    expect(first.outcome.ok).toBe(true);
+    if (!first.outcome.ok) throw new Error("first identity version was refused");
+    const secondDescriptor = resolvedDescriptor({ id: secondVersion });
+    harness.clock.value = BASE_TIME + IDENTITY_POSITIVE_CACHE_TTL_MS + 1_000;
+    publication = publicationBytes(publicationEnvelope(resolvedParticipantRecord(), secondDescriptor));
+    const second = await registerResolved(harness, {
+      identity_version_id: secondVersion,
+      descriptor: secondDescriptor,
+      idempotencyKey: `${prefix}-v2`,
+      visibility: "public",
+    });
+    expect(second.outcome.ok).toBe(true);
+    if (!second.outcome.ok) throw new Error("second identity version was refused");
+    return {
+      harness,
+      firstRecord: first.outcome.record,
+      secondRecord: second.outcome.record,
+      secondVersion,
+      secondDescriptor,
+    };
+  }
 
   uiaTest("same subject_version_id opt-out appends unlisted metadata without a record or event", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tagw-optout-same-"));
@@ -3010,41 +3065,10 @@ describe("participant opt-out (S4b, Issue #124)", () => {
   uiaTest(
     "participant-level hide covers prior identity versions and keeps §9.1 records and events unchanged",
     async () => {
-      const secondVersion = "idv:resolved.example@2";
-      let publication = publicationBytes(
-        publicationEnvelope(resolvedParticipantRecord(), resolvedDescriptor()),
-      );
-      const harness = makeHarness({
-        fetchIdentityPublication: async (homeDomain) => {
-          if (homeDomain !== RESOLVED_DOMAIN) return { ok: false, reason: "identity_fetch_failed" };
-          return {
-            ok: true,
-            url: `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
-            bytes: publication,
-          };
-        },
-      });
-
-      const first = await registerResolved(harness, {
-        idempotencyKey: "optout-prior-v1",
-        visibility: "public",
-      });
-      expect(first.outcome.ok).toBe(true);
-      if (!first.outcome.ok) return;
-
       // A different identity version is a new resolved acceptance; the older
       // version is NOT superseded because supersession is by subject_version_id.
-      const secondDescriptor = resolvedDescriptor({ id: secondVersion });
-      harness.clock.value = BASE_TIME + IDENTITY_POSITIVE_CACHE_TTL_MS + 1_000;
-      publication = publicationBytes(publicationEnvelope(resolvedParticipantRecord(), secondDescriptor));
-      const second = await registerResolved(harness, {
-        identity_version_id: secondVersion,
-        descriptor: secondDescriptor,
-        idempotencyKey: "optout-prior-v2",
-        visibility: "public",
-      });
-      expect(second.outcome.ok).toBe(true);
-      if (!second.outcome.ok) return;
+      const { harness, firstRecord, secondRecord, secondVersion, secondDescriptor } =
+        await registerTwoVersions("optout-prior");
 
       expect(harness.store.listRecords()).toHaveLength(2);
       expect(harness.store.listEvents()).toHaveLength(0);
@@ -3062,7 +3086,7 @@ describe("participant opt-out (S4b, Issue #124)", () => {
       });
       expect(optOut.outcome.ok).toBe(true);
       if (!optOut.outcome.ok) return;
-      expect(optOut.outcome.record).toEqual(second.outcome.record);
+      expect(optOut.outcome.record).toEqual(secondRecord);
 
       // §9.1 records, projections and §9.3 events are unchanged.
       expect(harness.store.listRecords()).toEqual(recordsBefore);
@@ -3072,8 +3096,8 @@ describe("participant opt-out (S4b, Issue #124)", () => {
       // Same version gets its own unlisted append; the prior version is covered
       // by the participant-level hide, using its participant_id index.
       const latest = latestVisibilityByAcceptance(harness.store.listVisibility?.() ?? []);
-      expect(latest.get(first.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
-      expect(latest.get(second.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
+      expect(latest.get(firstRecord.acceptance_id)?.visibility).toBe("unlisted");
+      expect(latest.get(secondRecord.acceptance_id)?.visibility).toBe("unlisted");
       const index = visibilityByParticipant(harness.store.listVisibility?.() ?? []);
       expect(index.get(RESOLVED_PARTICIPANT_ID)?.map((entry) => entry.visibility)).toEqual([
         "unlisted",
@@ -3093,7 +3117,7 @@ describe("participant opt-out (S4b, Issue #124)", () => {
         visibility: "unlisted",
       });
       expect(repeat.outcome.ok).toBe(true);
-      if (repeat.outcome.ok) expect(repeat.outcome.record).toEqual(second.outcome.record);
+      if (repeat.outcome.ok) expect(repeat.outcome.record).toEqual(secondRecord);
       expect(harness.store.listRecords()).toEqual(recordsBefore);
       expect(harness.store.listEvents()).toEqual(eventsBefore);
       expect(harness.store.listVisibility?.() ?? []).toEqual(visibilityBeforeRepeat);
@@ -3167,10 +3191,6 @@ describe("participant opt-out (S4b, Issue #124)", () => {
   });
 
   uiaTest("a fault while committing a multi-record hide recovers atomically", async () => {
-    const secondVersion = "idv:resolved.example@2";
-    let publication = publicationBytes(
-      publicationEnvelope(resolvedParticipantRecord(), resolvedDescriptor()),
-    );
     const dir = mkdtempSync(path.join(tmpdir(), "tagw-optout-fault-"));
     try {
       let failSecondVisibility = false;
@@ -3182,34 +3202,8 @@ describe("participant opt-out (S4b, Issue #124)", () => {
           }
         },
       });
-      const harness = makeHarness({
-        store,
-        fetchIdentityPublication: async (homeDomain) => {
-          if (homeDomain !== RESOLVED_DOMAIN) return { ok: false, reason: "identity_fetch_failed" };
-          return {
-            ok: true,
-            url: `https://${RESOLVED_DOMAIN}${IDENTITY_PUBLICATION_PATH}`,
-            bytes: publication,
-          };
-        },
-      });
-      const first = await registerResolved(harness, {
-        idempotencyKey: "optout-fault-v1",
-        visibility: "public",
-      });
-      expect(first.outcome.ok).toBe(true);
-      if (!first.outcome.ok) return;
-      const secondDescriptor = resolvedDescriptor({ id: secondVersion });
-      harness.clock.value = BASE_TIME + IDENTITY_POSITIVE_CACHE_TTL_MS + 1_000;
-      publication = publicationBytes(publicationEnvelope(resolvedParticipantRecord(), secondDescriptor));
-      const second = await registerResolved(harness, {
-        identity_version_id: secondVersion,
-        descriptor: secondDescriptor,
-        idempotencyKey: "optout-fault-v2",
-        visibility: "public",
-      });
-      expect(second.outcome.ok).toBe(true);
-      if (!second.outcome.ok) return;
+      const { harness, firstRecord, secondRecord, secondVersion, secondDescriptor } =
+        await registerTwoVersions("optout-fault", { store });
       const recordsBefore = store.listRecords();
 
       // Fail the second visibility append after the transaction intent landed.
@@ -3227,8 +3221,8 @@ describe("participant opt-out (S4b, Issue #124)", () => {
       expect(recovered.listRecords()).toEqual(recordsBefore);
       expect(recovered.listEvents()).toHaveLength(0);
       const latest = latestVisibilityByAcceptance(recovered.listVisibility?.() ?? []);
-      expect(latest.get(first.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
-      expect(latest.get(second.outcome.record.acceptance_id)?.visibility).toBe("unlisted");
+      expect(latest.get(firstRecord.acceptance_id)?.visibility).toBe("unlisted");
+      expect(latest.get(secondRecord.acceptance_id)?.visibility).toBe("unlisted");
       expect(listing(recovered).totalAcceptances).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
