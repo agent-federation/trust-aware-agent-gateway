@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.4.0...v0.5.0) (2026-12-26)
+
+
+### Features
+
+* **join:** Issue 146 — GET /join serves the join recipe as text/markdown ([#149](https://github.com/agent-federation/trust-aware-agent-gateway/issues/149)) ([1d5429e](https://github.com/agent-federation/trust-aware-agent-gateway/commit/1d5429ed0c35d504cf5f2f03252cff3a8a115783))
+* **join:** Issue 147 — POST /join/validate dry-run lint and registration modes ([#151](https://github.com/agent-federation/trust-aware-agent-gateway/issues/151)) ([165d887](https://github.com/agent-federation/trust-aware-agent-gateway/commit/165d887ba9b75af31bb0c6d12c8fe2a77c11dbab))
+* **join:** Issue 148 — POST /join/init builds canonical identity/profile documents from public inputs ([#155](https://github.com/agent-federation/trust-aware-agent-gateway/issues/155)) ([dceb369](https://github.com/agent-federation/trust-aware-agent-gateway/commit/dceb3696301a4ff1c77631ac14ceab74cdea594f))
+
+
+### Bug Fixes
+
+* **join:** PR [#151](https://github.com/agent-federation/trust-aware-agent-gateway/issues/151) follow-up — proxy source preference and LRU rate-limit buckets ([#153](https://github.com/agent-federation/trust-aware-agent-gateway/issues/153)) ([2a0c76d](https://github.com/agent-federation/trust-aware-agent-gateway/commit/2a0c76d61a583eb5eb8b7bf1321c0c5a48d34d04))
+
 ## [0.4.0](https://github.com/agent-federation/trust-aware-agent-gateway/compare/v0.3.0...v0.4.0) (2026-12-26)
 
 
