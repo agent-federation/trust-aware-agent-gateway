@@ -2,10 +2,17 @@
 //
 // A small fixed-window bucket per source keeps the unauthenticated POST
 // /join/* surfaces from being an unbounded CPU or request amplifier. The table
-// is bounded (`maxSources`) and evicts expired/oldest buckets, so a caller
-// rotating source addresses cannot grow memory without bound. Slice 3
+// is bounded (`maxSources`) and evicts expired/least-recently-used buckets, so
+// a caller rotating source addresses cannot grow memory without bound and an
+// active/limited source is not evicted ahead of an inactive one. Slice 3
 // (`POST /join/init`) reuses the same limiter instance in the server handler;
 // the bucket is conservative and never grants anything.
+//
+// Trust boundary: the X-Forwarded-For preference assumes a trusted reverse
+// proxy sets/overwrites that header (Caddy in the hosted deployment). It is a
+// resource-guard key, not identity or authority; a direct-exposure deployment
+// must not trust arbitrary caller-supplied XFF and should strip it or key by
+// the connecting peer address instead.
 
 export const JOIN_RATE_LIMIT_CAPACITY = 30;
 export const JOIN_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -68,16 +75,14 @@ export function forwardedJoinSourceKey(request: Request): string | null {
  * Resolves the per-source key: the proxy-supplied `X-Forwarded-For` address
  * first, else the given connecting peer address, else one shared `unknown`
  * bucket. This is a resource-guard key, not an identity or authority claim;
- * absence of both fails closed by sharing a bucket.
+ * absence of both fails closed by sharing a bucket. Only trust the header when
+ * a trusted reverse proxy sets/overwrites it; direct exposure must not trust
+ * arbitrary client-supplied XFF.
  */
 export function joinSourceKeyFrom(request: Request, peerAddress?: string): string {
   const forwarded = forwardedJoinSourceKey(request);
   if (forwarded !== null) return forwarded;
-  if (peerAddress !== undefined) {
-    const normalized = peerAddress.trim().slice(0, JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
-    if (normalized.length > 0) return normalized;
-  }
-  return JOIN_RATE_LIMIT_UNKNOWN_SOURCE;
+  return normalizeSource(peerAddress ?? "");
 }
 
 /** Default handler/test source key (proxy header only; no peer address available). */

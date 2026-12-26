@@ -17,6 +17,7 @@ import {
   forwardedJoinSourceKey,
   JOIN_RATE_LIMIT_CAPACITY,
   JOIN_RATE_LIMIT_MAX_SOURCES,
+  JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH,
   JOIN_RATE_LIMIT_WINDOW_MS,
   joinSourceKeyFrom,
 } from "../src/joinRateLimit.js";
@@ -688,6 +689,15 @@ describe("join validate: rate limiting and log hygiene", () => {
     expect(joinSourceKeyFrom(direct, "198.51.100.4")).toBe("198.51.100.4");
     expect(joinSourceKeyFrom(direct, "  ")).toBe("unknown");
     expect(defaultJoinSourceKey(direct)).toBe("unknown");
+    const blankHeader = new Request("http://localhost/", {
+      headers: { "x-forwarded-for": "   " },
+    });
+    expect(forwardedJoinSourceKey(blankHeader)).toBeNull();
+    expect(joinSourceKeyFrom(blankHeader, "198.51.100.4")).toBe("198.51.100.4");
+    const oversized = new Request("http://localhost/", {
+      headers: { "x-forwarded-for": "z".repeat(500) },
+    });
+    expect(joinSourceKeyFrom(oversized, "198.51.100.4")).toHaveLength(JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
   });
 
   test("an active rate-limited bucket is not evicted ahead of an inactive one (LRU)", () => {
@@ -816,8 +826,11 @@ describe("join validate: documentation names the endpoint", () => {
     const doc = readFileSync(path.join(REPO_ROOT, "docs", "JOIN-ENTRYPOINT.md"), "utf8");
     expect(doc).toContain("POST /join/validate");
     expect(doc).toContain("src/joinValidate.ts");
+    expect(doc).toContain("direct-exposure deployment must not trust");
+    expect(llms).toContain("direct exposure must not trust arbitrary XFF");
 
     const readme = readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
     expect(readme).toContain("| `POST /join/validate` |");
+    expect(readme).toContain("trusted proxy `X-Forwarded-For`");
   });
 });
