@@ -46,6 +46,7 @@ import {
   FileAuditLedger,
   type LedgerRecord,
   readTrustSnapshotHeadFromLedger,
+  TRUST_SNAPSHOT_LEDGER_VERSION,
   type TrustSnapshotHeadEntry,
   verifyChain,
 } from "./audit.js";
@@ -617,7 +618,7 @@ export interface AuditView {
  * then one line per shown record. Projected from the same ledger view the JSON
  * response uses; no free text and no second parse.
  */
-export function renderAuditLines(view: AuditView): string {
+export function renderAuditLines(view: AuditView, inFlight: number): string {
   const lines = [
     renderAgentLine(
       ["AUDIT", "chain"],
@@ -625,27 +626,57 @@ export function renderAuditLines(view: AuditView): string {
         ["verified", view.verified ? "true" : "false"],
         ["records", view.records],
         ["shown", view.records_shown.length],
+        ["in_flight", inFlight],
       ],
     ),
   ];
   for (const entry of view.records_shown) {
     const record = entry as Record<string, unknown>;
+    if (record.ledgerVersion === TRUST_SNAPSHOT_LEDGER_VERSION) {
+      const reason =
+        record.reason === "startup" || record.reason === "hot-reload" ? record.reason : "unknown";
+      lines.push(
+        renderAgentLine(
+          ["AUDIT", "snapshot", reason],
+          [
+            ["seq", finiteNumber(record.seq)],
+            ["epoch", finiteNumber(record.trustSnapshotEpoch)],
+            ["digest", plainText(record.trustSnapshotDigest)],
+            ["at", plainText(record.recordedAt)],
+          ],
+        ),
+      );
+      continue;
+    }
+    const decision =
+      typeof record.decision === "string" && DECISION_TAGS.has(record.decision) ? record.decision : "unknown";
     lines.push(
       renderAgentLine(
-        ["AUDIT", "decision", String(record.decision ?? "unknown")],
+        ["AUDIT", "decision", decision],
         [
-          ["seq", Number(record.seq ?? 0)],
-          ["decision_id", String(record.decisionId ?? "")],
-          ["task", String(record.taskRef ?? "")],
-          ["target", String(record.targetRef ?? "")],
-          ["policy", String(record.policyProfile ?? "")],
-          ["at", String(record.recordedAt ?? "")],
+          ["seq", finiteNumber(record.seq)],
+          ["decision_id", plainText(record.decisionId)],
+          ["task", plainText(record.taskRef)],
+          ["target", plainText(record.targetRef)],
+          ["policy", plainText(record.policyProfile)],
+          ["at", plainText(record.recordedAt)],
         ],
       ),
     );
   }
   return `${lines.join("\n")}\n`;
 }
+
+/** Ledger values are untrusted input to a line renderer: never throw on them. */
+function plainText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function finiteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+const DECISION_TAGS = new Set(["accepted", "rejected", "needs_review"]);
 
 /** The ledger as the page shows it: verdict first, then the most recent records. */
 export function readAuditView(ledgerPath: string, tail: number): AuditView {
@@ -850,23 +881,19 @@ function parseTail(url: URL): number | null {
  * `?format=` for the tagged agent lines (Issue #156): `text`/`lines` select the
  * text/plain projection; `json` or absence keep the canonical JSON.
  */
-function joinFormat(url: URL): "json" | "text" | "lines" | "invalid" {
-  const value = url.searchParams.get("format");
-  if (value === null || value === "" || value === "json") return "json";
-  if (value === "text" || value === "lines") return value;
-  return "invalid";
-}
-
-function invalidJoinFormat(): HttpResult {
-  return failure(
-    400,
-    "invalid_request",
-    '"format" must be one of: json, text, lines.',
-    {},
-    {
-      "cache-control": "no-store",
-    },
-  );
+/**
+ * `?format=` for the tagged agent lines (Issue #156). `lines` is the distinct
+ * token for the text/plain projection; `text` keeps its Issue #135 meaning
+ * (markdown) on the member surfaces and is not an alias here. Parsing follows
+ * the Issue #135 rules: case-insensitive, an explicitly empty value is unknown.
+ */
+function linesFormat(params: URLSearchParams): "json" | "lines" {
+  const raw = params.get("format");
+  if (raw === null) return "json";
+  const value = raw.toLowerCase();
+  if (value === "json") return "json";
+  if (value === "lines") return "lines";
+  throw new RepresentationError('"format" must be one of: json, lines.');
 }
 
 /** Reads the raw body bytes with a hard cap; never buffers more than the cap allows. */
@@ -1874,6 +1901,14 @@ export function createHandler(
         if (method !== "GET") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
         }
+        let format: "json" | "lines";
+        try {
+          format = linesFormat(url.searchParams);
+        } catch (error) {
+          const mapped = memberSurfaceFailure(error);
+          if (mapped !== null) return mapped;
+          throw error;
+        }
         const tail = parseTail(url);
         if (tail === null) {
           return toResponse(
@@ -1885,10 +1920,8 @@ export function createHandler(
           );
         }
         const audit = auditView(ledgerPath, tail);
-        const format = joinFormat(url);
-        if (format === "invalid") return toResponse(invalidJoinFormat());
-        if (format !== "json") {
-          return new Response(renderAuditLines(audit), {
+        if (format === "lines") {
+          return new Response(renderAuditLines(audit, inFlight), {
             status: 200,
             headers: {
               "content-type": "text/plain; charset=utf-8",
@@ -1955,6 +1988,14 @@ export function createHandler(
       // invalid outcomes. Rate limiting runs before body work and is shared
       // with slice 3's POST /join/init.
       if (route === "/join/validate") {
+        let format: "json" | "lines";
+        try {
+          format = linesFormat(url.searchParams);
+        } catch (error) {
+          const mapped = memberSurfaceFailure(error);
+          if (mapped !== null) return mapped;
+          throw error;
+        }
         const transport = await readJoinPost(
           request,
           method,
@@ -1969,9 +2010,7 @@ export function createHandler(
         try {
           const uia = await loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot });
           const result = validateJoinDocuments(parsed.value, uia, { now: validationNow() });
-          const format = joinFormat(url);
-          if (format === "invalid") return toResponse(invalidJoinFormat());
-          if (format !== "json") {
+          if (format === "lines") {
             return new Response(renderJoinValidateLines(result), {
               status: 200,
               headers: {

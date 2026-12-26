@@ -10,6 +10,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { defaultUiaRoot } from "../src/adapters/uiaAdapter.js";
 import { renderAgentLine, renderAgentValue } from "../src/agentLine.js";
+import { AUDIT_LEDGER_VERSION, TRUST_SNAPSHOT_LEDGER_VERSION } from "../src/audit.js";
 import { type AuditView, renderAuditLines } from "../src/demoServer.js";
 import { type JoinValidateResult, renderJoinValidateLines } from "../src/joinValidate.js";
 import { createTestDemoServer } from "./support/demoServer.js";
@@ -33,10 +34,11 @@ const auditView: AuditView = {
   path: "/tmp/ledger.jsonl",
   chain: "VERIFIED",
   verified: true,
-  records: 2,
-  chainDetail: "2 record(s) linked",
+  records: 3,
+  chainDetail: "3 record(s) linked",
   records_shown: [
     {
+      ledgerVersion: AUDIT_LEDGER_VERSION,
       seq: 2,
       decisionId: "decision:sha256:2222",
       decision: "accepted",
@@ -46,6 +48,7 @@ const auditView: AuditView = {
       recordedAt: "2026-12-26T12:00:00.000Z",
     },
     {
+      ledgerVersion: AUDIT_LEDGER_VERSION,
       seq: 1,
       decisionId: "decision:sha256:1111",
       decision: "needs_review",
@@ -53,6 +56,16 @@ const auditView: AuditView = {
       targetRef: "target:demo.analysis-agent",
       policyProfile: "demo.strict",
       recordedAt: "2026-12-26T11:00:00.000Z",
+    },
+    {
+      ledgerVersion: TRUST_SNAPSHOT_LEDGER_VERSION,
+      seq: 3,
+      trustSnapshotDigest: "sha256:3333",
+      trustSnapshotEpoch: 7,
+      trustSnapshotIssuedAt: "2026-12-26T11:30:00.000Z",
+      trustSnapshotExpiresAt: null,
+      reason: "startup",
+      recordedAt: "2026-12-26T11:30:00.000Z",
     },
   ],
 };
@@ -83,11 +96,13 @@ describe("agent line: shape and escaping", () => {
     expect(renderAgentValue("line\nbreak")).toBe('"line\\nbreak"');
     expect(renderAgentValue('say "hi"')).toBe('"say \\"hi\\""');
     expect(renderAgentValue("\u202E")).toBe('"\\u202e"');
+    expect(renderAgentValue("")).toBe('""');
   });
 
-  test("rejects an invalid tag, key or too few tags at the call site", () => {
+  test("rejects an invalid tag, key, scope or too few tags at the call site", () => {
     expect(() => renderAgentLine(["bad tag", "x"], [])).toThrow(/invalid tag/);
     expect(() => renderAgentLine(["AUDIT"], [])).toThrow(/at least/);
+    expect(() => renderAgentLine(["NOPE", "x"], [])).toThrow(/unknown scope/);
     expect(() => renderAgentLine(["AUDIT", "chain"], [["Bad-Key", 1]])).toThrow(/invalid key/);
     expect(() => renderAgentLine(["AUDIT", "chain"], [["n", Number.NaN]])).toThrow(/non-finite/);
   });
@@ -130,26 +145,51 @@ describe("join validate: lines are a projection of the JSON result", () => {
 });
 
 describe("audit: lines are a projection of the ledger view", () => {
-  test("summary first, then one line per shown record", () => {
-    const lines = renderAuditLines(auditView).trimEnd().split("\n");
+  test("summary first, then one line per shown record — decision and snapshot alike", () => {
+    const lines = renderAuditLines(auditView, 0).trimEnd().split("\n");
     expect(lines).toHaveLength(auditView.records_shown.length + 1);
-    expect(lines[0]).toBe("[AUDIT][chain] verified=true records=2 shown=2");
+    expect(lines[0]).toBe("[AUDIT][chain] verified=true records=3 shown=3 in_flight=0");
     expect(lines[1]).toContain("[AUDIT][decision][accepted]");
     expect(lines[1]).toContain("decision_id=decision:sha256:2222");
     expect(lines[2]).toContain("[AUDIT][decision][needs_review]");
+    expect(lines[3]).toBe(
+      "[AUDIT][snapshot][startup] seq=3 epoch=7 digest=sha256:3333 at=2026-12-26T11:30:00.000Z",
+    );
+    expect(renderAuditLines(auditView, 4).split("\n")[0]).toContain("in_flight=4");
+  });
+
+  test("tampered ledger values never throw: they degrade to unknown and zero", () => {
+    const tampered: AuditView = {
+      ...auditView,
+      records: 1,
+      records_shown: [
+        {
+          ledgerVersion: AUDIT_LEDGER_VERSION,
+          seq: Number.POSITIVE_INFINITY,
+          decision: "accepted evil",
+          decisionId: "x",
+          taskRef: "t",
+          targetRef: "g",
+          policyProfile: "p",
+          recordedAt: "2026-12-26T12:00:00.000Z",
+        },
+      ],
+    };
+    const line = renderAuditLines(tampered, 0);
+    expect(line).toContain("[AUDIT][decision][unknown] seq=0");
+    expect(line).not.toContain("accepted evil");
   });
 });
 
-describe("routes: text/plain projections", () => {
-  test("GET /api/audit?format=text returns the same view as lines", async () => {
+describe("routes: the lines projection is explicit and additive", () => {
+  test("GET /api/audit?format=lines returns the same view as lines", async () => {
     const { handler, cleanUp } = createTestDemoServer({}, { auditView: () => auditView });
     try {
-      const response = await handler(new Request("http://localhost:8080/api/audit?format=text"));
+      const response = await handler(new Request("http://localhost:8080/api/audit?format=lines"));
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
       expect(response.headers.get("cache-control")).toBe("no-store");
-      const text = await response.text();
-      expect(text).toBe(renderAuditLines(auditView));
+      expect(await response.text()).toBe(renderAuditLines(auditView, 0));
       const json = await handler(new Request("http://localhost:8080/api/audit"));
       const body = (await json.json()) as { records: number; chain: string };
       expect(body.records).toBe(auditView.records);
@@ -159,26 +199,44 @@ describe("routes: text/plain projections", () => {
     }
   });
 
-  test("an unknown format is a client error on both routes", async () => {
+  test("format follows the Issue #135 rules: case-insensitive, no text alias, empty is unknown", async () => {
     const { handler, cleanUp } = createTestDemoServer({}, { auditView: () => auditView });
     try {
-      for (const pathname of ["/api/audit?format=yaml", "/join/validate?format=yaml"]) {
-        const response = await handler(
-          new Request(`http://localhost:8080${pathname}`, {
-            method: pathname.startsWith("/join") ? "POST" : "GET",
-            headers: { "content-type": "application/json" },
-            body: pathname.startsWith("/join") ? "{}" : undefined,
-          }),
-        );
+      const upper = await handler(new Request("http://localhost:8080/api/audit?format=LINES"));
+      expect(upper.status).toBe(200);
+      for (const query of ["format=text", "format=", "format=yaml"]) {
+        const response = await handler(new Request(`http://localhost:8080/api/audit?${query}`));
         expect(response.status).toBe(400);
-        expect(((await response.json()) as { error: { code: string } }).error.code).toBe("invalid_request");
+        expect(((await response.json()) as { error: { code: string; message: string } }).error).toEqual({
+          code: "invalid_request",
+          message: '"format" must be one of: json, lines.',
+        });
       }
     } finally {
       cleanUp();
     }
   });
 
-  uiaTest("POST /join/validate?format=text matches the JSON findings", async () => {
+  test("an unknown format is rejected before the body or ledger is touched", async () => {
+    const { handler, cleanUp } = createTestDemoServer({}, { auditView: () => auditView });
+    try {
+      const response = await handler(
+        new Request("http://localhost:8080/join/validate?format=yaml", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      );
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as { error: { message: string } }).error.message).toBe(
+        '"format" must be one of: json, lines.',
+      );
+    } finally {
+      cleanUp();
+    }
+  });
+
+  uiaTest("POST /join/validate?format=lines matches the JSON findings", async () => {
     const { handler, cleanUp } = createTestDemoServer({ uiaRoot: UIA_ROOT as string });
     try {
       const payload = JSON.stringify({
@@ -187,8 +245,8 @@ describe("routes: text/plain projections", () => {
         identity_json: "{}",
         profile_json: "{}",
       });
-      const request = () =>
-        new Request("http://localhost:8080/join/validate", {
+      const request = (query = "") =>
+        new Request(`http://localhost:8080/join/validate${query}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: payload,
@@ -198,13 +256,7 @@ describe("routes: text/plain projections", () => {
       const result = (await json.json()) as JoinValidateResult;
       expect(result.findings.length).toBeGreaterThan(0);
 
-      const text = await handler(
-        new Request("http://localhost:8080/join/validate?format=text", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: payload,
-        }),
-      );
+      const text = await handler(request("?format=lines"));
       expect(text.status).toBe(200);
       expect(text.headers.get("content-type")).toBe("text/plain; charset=utf-8");
       const body = await text.text();
@@ -213,6 +265,9 @@ describe("routes: text/plain projections", () => {
       expect(
         findingLines.map((line) => line.match(/^\[JOIN-VALIDATE\]\[([a-z_]+)\]\[([a-z_]+)\]/)?.slice(1)),
       ).toEqual(result.findings.map((finding) => [finding.check, finding.code]));
+
+      const refused = await handler(request("?format=text"));
+      expect(refused.status).toBe(400);
     } finally {
       cleanUp();
     }

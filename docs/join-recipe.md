@@ -66,8 +66,8 @@ canonical texts to publish byte-for-byte; server time sets the timestamp
 fields, so repeated calls need not be byte-identical. It fetches nothing,
 reads or writes no store and publishes nothing. Use
 `POST https://gateway.zae.life/join/validate` (lint mode) to check the
-returned texts before you publish. The offline CLI remains the only
-key-generation path.
+returned texts before you publish (`?format=lines` returns the findings as
+tagged agent lines). The offline CLI remains the only key-generation path.
 
 ## 2. Publish the two documents on your home domain
 

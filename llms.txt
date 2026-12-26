@@ -139,6 +139,11 @@ curl -sS -X POST https://gateway.zae.life/join/validate \
   -H 'content-type: application/json' --data-binary @registration-request.json
 ```
 
+`?format=lines` returns the same findings as tagged agent lines
+(`[JOIN-VALIDATE][check][code] path=…`, then a result line); the JSON default is unchanged.
+`GET https://gateway.zae.life/api/audit?format=lines` does the same for the ledger tail
+(`[AUDIT][chain]`, then one line per decision or trust-snapshot record).
+
 ## Join init example call
 
 `POST https://gateway.zae.life/join/init` accepts public inputs only and returns

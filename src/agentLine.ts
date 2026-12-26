@@ -50,6 +50,7 @@ export function renderAgentValue(value: string | number): string {
     if (!Number.isFinite(value)) throw new Error("agent line: non-finite number");
     return String(value);
   }
+  if (value === "") return '""';
   const escaped = escapeControl(value);
   return /[\s"\\]/.test(escaped) ? `"${escaped}"` : escaped;
 }
@@ -65,6 +66,9 @@ export function renderAgentLine(tags: readonly string[], fields: AgentLineFields
   if (tags.length < 2) throw new Error("agent line: at least a scope and a code tag are required");
   for (const tag of tags) {
     if (!TAG_PATTERN.test(tag)) throw new Error(`agent line: invalid tag "${tag}"`);
+  }
+  if (!(AGENT_LINE_SCOPES as readonly string[]).includes(tags[0] as string)) {
+    throw new Error(`agent line: unknown scope "${tags[0]}"`);
   }
   const prefix = tags.map((tag) => `[${tag}]`).join("");
   const rendered: string[] = [];
