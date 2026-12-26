@@ -268,6 +268,8 @@ bun scripts/join.ts register \
 
 `POST /join/validate` is the read-only dry-run of an assembled document set
 implemented in `src/joinValidate.ts`, with its route in `src/demoServer.ts`.
+`?format=lines` returns the findings as tagged agent lines instead of JSON
+(`docs/AGENT-LINES.md`).
 It reuses the gateway's own parsers and verifier rather than a parallel checker:
 
 - `parseIdentityPublication` (strict envelope, pinned UIA

@@ -31,6 +31,7 @@ import {
   resolvedRegistrationSigningPayload,
   verifyRegistrationSignature,
 } from "./admission.js";
+import { renderAgentLine } from "./agentLine.js";
 import { deriveIdentityPublicationUrl, deriveProfileUrl } from "./federationFetch.js";
 import {
   checkIdentityBinding,
@@ -209,6 +210,29 @@ export function parseJoinValidateRequest(raw: unknown): JoinValidateRequestBodyP
  * surrogates, bounded by the caller to JOIN_VALIDATE_MAX_BODY_BYTES, then the
  * closed request shape above.
  */
+/**
+ * Tagged text rendering of the same result (Issue #156): one line per finding in
+ * the JSON order, then one `[JOIN-VALIDATE][result]` line. A projection for
+ * reading streams, never a second representation of the checks.
+ */
+export function renderJoinValidateLines(result: JoinValidateResult): string {
+  const lines = result.findings.map((finding) =>
+    renderAgentLine(["JOIN-VALIDATE", finding.check, finding.code], [["path", finding.path]]),
+  );
+  lines.push(
+    renderAgentLine(
+      ["JOIN-VALIDATE", "result"],
+      [
+        ["mode", result.mode],
+        ["valid", result.valid ? "true" : "false"],
+        ["findings", result.findings.length],
+        ["skipped", result.skipped.length === 0 ? "none" : result.skipped.join(",")],
+      ],
+    ),
+  );
+  return `${lines.join("\n")}\n`;
+}
+
 export function parseJoinValidateBody(bytes: Uint8Array): JoinValidateRequestBodyParse {
   const parsed = parseJoinRequestBody(bytes);
   if (!parsed.ok) return parsed;

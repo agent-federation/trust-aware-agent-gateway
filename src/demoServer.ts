@@ -40,11 +40,13 @@ import {
   DEFAULT_ADMISSION_STORE_DIR,
   FileAdmissionStore,
 } from "./admission.js";
+import { renderAgentLine } from "./agentLine.js";
 import { AssessorRegistryError, loadAssessorRegistry, trustedAssessorIds } from "./assessors.js";
 import {
   FileAuditLedger,
   type LedgerRecord,
   readTrustSnapshotHeadFromLedger,
+  TRUST_SNAPSHOT_LEDGER_VERSION,
   type TrustSnapshotHeadEntry,
   verifyChain,
 } from "./audit.js";
@@ -64,6 +66,7 @@ import {
 import {
   JOIN_VALIDATE_MAX_BODY_BYTES,
   parseJoinValidateBody,
+  renderJoinValidateLines,
   validateJoinDocuments,
 } from "./joinValidate.js";
 import {
@@ -610,6 +613,71 @@ export interface AuditView {
   readonly records_shown: readonly unknown[];
 }
 
+/**
+ * Tagged text rendering of the audit tail (Issue #156): a chain summary line,
+ * then one line per shown record. Projected from the same ledger view the JSON
+ * response uses; no free text and no second parse.
+ */
+export function renderAuditLines(view: AuditView, inFlight: number): string {
+  const lines = [
+    renderAgentLine(
+      ["AUDIT", "chain"],
+      [
+        ["verified", view.verified ? "true" : "false"],
+        ["records", view.records],
+        ["shown", view.records_shown.length],
+        ["in_flight", inFlight],
+      ],
+    ),
+  ];
+  for (const entry of view.records_shown) {
+    const record = entry as Record<string, unknown>;
+    if (record.ledgerVersion === TRUST_SNAPSHOT_LEDGER_VERSION) {
+      const reason =
+        record.reason === "startup" || record.reason === "hot-reload" ? record.reason : "unknown";
+      lines.push(
+        renderAgentLine(
+          ["AUDIT", "snapshot", reason],
+          [
+            ["seq", finiteNumber(record.seq)],
+            ["epoch", finiteNumber(record.trustSnapshotEpoch)],
+            ["digest", plainText(record.trustSnapshotDigest)],
+            ["at", plainText(record.recordedAt)],
+          ],
+        ),
+      );
+      continue;
+    }
+    const decision =
+      typeof record.decision === "string" && DECISION_TAGS.has(record.decision) ? record.decision : "unknown";
+    lines.push(
+      renderAgentLine(
+        ["AUDIT", "decision", decision],
+        [
+          ["seq", finiteNumber(record.seq)],
+          ["decision_id", plainText(record.decisionId)],
+          ["task", plainText(record.taskRef)],
+          ["target", plainText(record.targetRef)],
+          ["policy", plainText(record.policyProfile)],
+          ["at", plainText(record.recordedAt)],
+        ],
+      ),
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** Ledger values are untrusted input to a line renderer: never throw on them. */
+function plainText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function finiteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+const DECISION_TAGS = new Set(["accepted", "rejected", "needs_review"]);
+
 /** The ledger as the page shows it: verdict first, then the most recent records. */
 export function readAuditView(ledgerPath: string, tail: number): AuditView {
   const ledger = new FileAuditLedger(ledgerPath);
@@ -807,6 +875,25 @@ function parseTail(url: URL): number | null {
   const value = Number(raw);
   if (value < 1 || value > MAX_AUDIT_TAIL) return null;
   return value;
+}
+
+/**
+ * `?format=` for the tagged agent lines (Issue #156): `text`/`lines` select the
+ * text/plain projection; `json` or absence keep the canonical JSON.
+ */
+/**
+ * `?format=` for the tagged agent lines (Issue #156). `lines` is the distinct
+ * token for the text/plain projection; `text` keeps its Issue #135 meaning
+ * (markdown) on the member surfaces and is not an alias here. Parsing follows
+ * the Issue #135 rules: case-insensitive, an explicitly empty value is unknown.
+ */
+function linesFormat(params: URLSearchParams): "json" | "lines" {
+  const raw = params.get("format");
+  if (raw === null) return "json";
+  const value = raw.toLowerCase();
+  if (value === "json") return "json";
+  if (value === "lines") return "lines";
+  throw new RepresentationError('"format" must be one of: json, lines.');
 }
 
 /** Reads the raw body bytes with a hard cap; never buffers more than the cap allows. */
@@ -1814,6 +1901,14 @@ export function createHandler(
         if (method !== "GET") {
           return toResponse(failure(405, "method_not_allowed", "GET only."));
         }
+        let format: "json" | "lines";
+        try {
+          format = linesFormat(url.searchParams);
+        } catch (error) {
+          const mapped = memberSurfaceFailure(error);
+          if (mapped !== null) return mapped;
+          throw error;
+        }
         const tail = parseTail(url);
         if (tail === null) {
           return toResponse(
@@ -1824,7 +1919,18 @@ export function createHandler(
             ),
           );
         }
-        return toResponse(json(200, { ...ledgerView(auditView(ledgerPath, tail)), in_flight: inFlight }));
+        const audit = auditView(ledgerPath, tail);
+        if (format === "lines") {
+          return new Response(renderAuditLines(audit, inFlight), {
+            status: 200,
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        return toResponse(json(200, { ...ledgerView(audit), in_flight: inFlight }));
       }
       if (route === "/.well-known/agent-card.json") {
         if (method !== "GET") {
@@ -1882,6 +1988,14 @@ export function createHandler(
       // invalid outcomes. Rate limiting runs before body work and is shared
       // with slice 3's POST /join/init.
       if (route === "/join/validate") {
+        let format: "json" | "lines";
+        try {
+          format = linesFormat(url.searchParams);
+        } catch (error) {
+          const mapped = memberSurfaceFailure(error);
+          if (mapped !== null) return mapped;
+          throw error;
+        }
         const transport = await readJoinPost(
           request,
           method,
@@ -1896,6 +2010,16 @@ export function createHandler(
         try {
           const uia = await loadUia(REPO_ROOT, { uiaRoot: options.uiaRoot });
           const result = validateJoinDocuments(parsed.value, uia, { now: validationNow() });
+          if (format === "lines") {
+            return new Response(renderJoinValidateLines(result), {
+              status: 200,
+              headers: {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              },
+            });
+          }
           return toResponse(json(200, result));
         } catch (error) {
           safeLog(logger, {
