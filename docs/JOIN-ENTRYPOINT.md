@@ -1,9 +1,9 @@
 # Gateway join entry point — design
 
 Status: **design for #98** (S1 implemented in #103, S2 implemented in #108;
-hosted recipe `GET /join` in #146 and dry-run validator `POST /join/validate`
-in #147; hosted `POST /join/init` remains #148), parent decision recorded in
-#93. This document authorizes no implementation by itself; each slice lands
+hosted recipe `GET /join` in #146, dry-run validator `POST /join/validate`
+in #147, and hosted builder `POST /join/init` in #148), parent decision recorded
+in #93. This document authorizes no implementation by itself; each slice lands
 against its own reviewed PR. It does not create a new repository.
 
 ## Decision
@@ -365,12 +365,93 @@ transport/shape failures stay `400` / `413` / `415` / `429`):
   (Caddy in the hosted deployment), falls back to the connecting peer address
   from Bun's `requestIP`, and shares one `unknown` bucket when neither is
   available. Exceeding the budget is `429` with a `Retry-After` header and
-  static JSON, before body work. The same limiter instance is shared with slice
-  3's `POST /join/init`.
+  static JSON, before body work. The same limiter instance is shared with
+  `POST /join/init` (implemented in #148).
 - Trust boundary for the limiter: it is a resource guard, not identity or
   authority. Preferring `X-Forwarded-For` assumes a trusted reverse proxy sets
   or overwrites that header; a direct-exposure deployment must not trust
   arbitrary client-supplied XFF (strip it or key by the peer address instead).
+
+## Hosted init (Issue #148)
+
+`POST /join/init` builds the participant's two publication files from **public
+inputs only** through the same library the offline CLI uses. Its request/route
+logic lives in `src/joinInitEndpoint.ts`, with the shared strict POST body
+boundary in `src/joinRequestBody.ts`; the builder itself is still
+`buildJoinInit` in `src/joinInit.ts` and the pinned UIA/profile modules.
+
+Request (`application/json`, at most 64 KiB):
+
+```json
+{
+  "domain": "agent.example.com",
+  "public_key": "<43-char unpadded base64url raw ed25519 public key>",
+  "profile": { "profile_version": "0.1.0", "role": "worker", "...": "..." }
+}
+```
+
+- Exactly these three fields are accepted; unknown fields, wrong types or a
+  non-object `profile` are `400 invalid_request`. The shared body parser also
+  rejects invalid UTF-8, a BOM, duplicate JSON members, lone surrogates and
+  malformed outer JSON (`400 invalid_json`) without echoing the body. `profile`
+  is the explicit Participant Profile v0 object; no placeholder profile or
+  schema default is invented, and it is capped at 16,384 bytes.
+- `public_key` accepts the canonical raw 32-byte key as a 43-character
+  unpadded base64url string, an SPKI PEM public key
+  (`-----BEGIN PUBLIC KEY-----`) or a public JWK OKP
+  (`{"kty":"OKP","crv":"Ed25519","x":"..."}`). **No multibase** is accepted.
+  The route parses this public key strictly before touching the profile and
+  passes only the canonical public value to `buildJoinInit`; the CLI's
+  private-key-capable parser is not on the route.
+- **No private key, ever.** Private-key material — a PKCS#8 PEM private key,
+  the `scripts/generate-key.ts` JSON with `privateRaw`, or a private JWK with
+  `d` — is refused with the existing static `no_verification_key` refusal
+  (`422`, fixed text). The gateway never generates, stores, logs, echoes or
+  returns a private key, and no response field can carry `privateKeyPem` or
+  `privateRaw`; only public information is emitted.
+
+Success (`200 application/json; charset=utf-8`, `Cache-Control: no-store`):
+
+```json
+{
+  "ok": true,
+  "domain": "agent.example.com",
+  "participant_id": "participant:agent.example.com",
+  "identity_version_id": "idv:agent.example.com@1",
+  "identity_json": "<exact UTF-8 text of identityBytes>",
+  "profile_json": "<exact UTF-8 text of canonicalProfileBytes>",
+  "profile_sha256": "<64 lowercase hex>",
+  "profile_ref": {
+    "media_type": "application/json",
+    "canonicalization": "RFC8785-JCS",
+    "hash": { "algorithm": "sha256", "value": "<same hex>" }
+  },
+  "descriptor_hash": "<UIA §7.1/§7.3 descriptor hash>"
+}
+```
+
+- `identity_json` and `profile_json` are the exact canonical UTF-8 texts of the
+  generated `identityBytes` and `canonicalProfileBytes`; the route never
+  re-serializes, pretty-prints or reformats them. The client writes them
+  byte-for-byte as `identity.json` and `profile.json`. The same texts pass
+  `POST /join/validate` (`lint` mode) and the admission parsers; the descriptor
+  hash comes from the pinned UIA function, never a second implementation.
+- Server time sets `createdAt`, `registered_at`, `published_at` and
+  `not_before` (the same 60 s grace used by the CLI), so repeated calls need
+  not be byte-identical. The fixed `idv:<home_domain>@1` id still applies:
+  calling init again with a different profile or key reuses that version id —
+  do not overwrite an already-published identity version.
+- Semantic refusals use the existing static join-init vocabulary and messages
+  (`identity_url_invalid` `400`; `profile_*`, `identity_publication_invalid`
+  and `no_verification_key` `422`; `internal_error` `500`). No path, exception
+  text, request body or key material is echoed.
+- Hard boundary: no fetch of the participant's URLs, no admission-store read or
+  write, no challenge/registration, no publication and no session or mandatory
+  extra call. Every response is `no-store`; request bodies are never logged.
+  `405` (non-POST), `415` (non-JSON content type), `413` (over 64 KiB) and the
+  shared slice 2 limiter's `429` + `Retry-After` static JSON apply before body
+  work. This route reuses the same `src/joinRateLimit.ts` instance as
+  `POST /join/validate`; no new limiter exists.
 
 ## Open questions
 

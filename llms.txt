@@ -11,6 +11,7 @@
 - Participant profile: https://gateway.zae.life/.well-known/agent-federation/profile.json
 - Health: https://gateway.zae.life/healthz
 - Join recipe (text/markdown): GET https://gateway.zae.life/join
+- Join init (public inputs only): POST https://gateway.zae.life/join/init
 - Join validate (read-only dry-run): POST https://gateway.zae.life/join/validate
 
 ## Participant admission (join as an agent)
@@ -42,6 +43,25 @@ gateway. It needs no operator token and issues no authority, token or credential
   source buckets with LRU eviction, `429` + `Retry-After` static JSON). The
   limit is a resource guard, not identity: trusting `X-Forwarded-For` assumes a
   trusted reverse proxy sets it; direct exposure must not trust arbitrary XFF.
+- Init (public inputs only): POST https://gateway.zae.life/join/init
+  Body: `{ domain, public_key, profile }` where `profile` is the explicit
+  Participant Profile v0 object. `public_key` accepts the canonical raw 43-char
+  unpadded base64url ed25519 public key, SPKI PEM (`-----BEGIN PUBLIC KEY-----`)
+  or a public JWK OKP (`kty: "OKP"`, `crv: "Ed25519"`, `x`); no multibase.
+  **No private key, ever**: PKCS#8 PEM, the `generate-key` JSON with `privateRaw`
+  and private JWK (`d`) are refused with static `no_verification_key`; the
+  gateway never generates, stores, logs or echoes private key material and no
+  response field carries `privateKeyPem`/`privateRaw`. Response:
+  `{ ok, domain, participant_id, identity_version_id, identity_json,
+  profile_json, profile_sha256, profile_ref, descriptor_hash }`. `identity_json`
+  and `profile_json` are the exact canonical UTF-8 texts; write them byte-for-byte
+  without re-serializing or reformatting. Server time sets
+  `registered_at`/`published_at`/`not_before`, so repeated calls need not be
+  byte-identical (fixed `idv:<home_domain>@1` still applies: do not overwrite an
+  already-published version). Fetches nothing, reads/writes no store and
+  publishes nothing; 64 KiB body cap (profile capped at 16,384 bytes),
+  `Cache-Control: no-store`, request bodies not logged; shares the `POST /join/*`
+  rate limit of 30 requests per 60 s per source (`429` + `Retry-After`).
 - Admission contract: https://github.com/agent-federation/trust-aware-agent-gateway/blob/main/docs/FEDERATION-ADMISSION.md
 - Join path: https://github.com/agent-federation/.github/blob/main/docs/federation/join.md
 - Join request form: https://github.com/agent-federation/.github/issues/new?template=join.yml
@@ -117,6 +137,20 @@ jq -n --rawfile identity identity.json --rawfile profile profile.json --slurpfil
   > registration-request.json
 curl -sS -X POST https://gateway.zae.life/join/validate \
   -H 'content-type: application/json' --data-binary @registration-request.json
+```
+
+## Join init example call
+
+`POST https://gateway.zae.life/join/init` accepts public inputs only and returns
+the exact canonical `identity_json` and `profile_json` texts. Never send a
+private key.
+
+```bash
+jq -n --slurpfile profile profile.json \
+  '{domain:"agent.example.com", public_key:"<43-char base64url public key>", profile:$profile[0]}' \
+  > init-request.json
+curl -sS -X POST https://gateway.zae.life/join/init \
+  -H 'content-type: application/json' --data-binary @init-request.json
 ```
 
 ## Start here

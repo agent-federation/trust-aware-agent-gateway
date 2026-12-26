@@ -309,6 +309,99 @@ export function parseEd25519KeyMaterial(input: string | Uint8Array): Ed25519KeyP
   return { ok: true, value: { publicKeyCanonical } };
 }
 
+export interface ParsedEd25519PublicKey {
+  /** Raw 32-byte ed25519 public key as unpadded base64url (43 characters). */
+  readonly publicKeyCanonical: string;
+}
+
+export type Ed25519PublicKeyParseResult =
+  | { readonly ok: true; readonly value: ParsedEd25519PublicKey }
+  | JoinInitRefusal;
+
+const CANONICAL_RAW_PUBLIC_KEY = /^[A-Za-z0-9_-]{43}$/;
+const PUBLIC_KEY_PEM_BEGIN = "-----BEGIN PUBLIC KEY-----";
+const PUBLIC_KEY_PEM_END = "-----END PUBLIC KEY-----";
+const PRIVATE_KEY_FIELD = /^(?:d|seed)$|private/i;
+
+function decodeCanonicalRawPublicKey(text: string): Uint8Array | null {
+  if (!CANONICAL_RAW_PUBLIC_KEY.test(text)) return null;
+  const bytes = Buffer.from(text, "base64url");
+  if (bytes.length !== 32) return null;
+  // The final base64url character carries two unused bits; require the exact
+  // canonical encoding rather than accepting any string that decodes to 32 bytes.
+  if (bytes.toString("base64url") !== text) return null;
+  return new Uint8Array(bytes);
+}
+
+function containsPrivateKeyField(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsPrivateKeyField);
+  if (!isPlainRecord(value)) return false;
+  return Object.entries(value).some(
+    ([key, child]) => PRIVATE_KEY_FIELD.test(key) || containsPrivateKeyField(child),
+  );
+}
+
+/**
+ * Strict public-only key boundary for the hosted `POST /join/init` route.
+ *
+ * Accepted forms (Issue #148):
+ * - the canonical raw 32-byte ed25519 public key as 43-character unpadded
+ *   base64url;
+ * - an SPKI PEM public key (`-----BEGIN PUBLIC KEY-----`);
+ * - a public JWK OKP (`kty: "OKP"`, `crv: "Ed25519"`, `x`).
+ *
+ * No multibase form is accepted. Private-key material — including a PKCS#8 PEM,
+ * the `scripts/generate-key.ts` JSON (`privateRaw`) and a private JWK (`d`) — is
+ * refused with the same static `no_verification_key` refusal; no private branch
+ * is ever attempted. This is deliberately separate from the CLI's
+ * parseEd25519KeyMaterial, which accepts private inputs for local signing.
+ */
+export function parsePublicEd25519KeyMaterial(input: string): Ed25519PublicKeyParseResult {
+  const trimmed = input.trim();
+  if (trimmed.length === 0) return badKey();
+
+  if (trimmed.startsWith(PUBLIC_KEY_PEM_BEGIN)) {
+    if (!trimmed.endsWith(PUBLIC_KEY_PEM_END)) return badKey();
+    try {
+      const publicKey = createPublicKey(trimmed);
+      if (publicKey.asymmetricKeyType !== "ed25519") return badKey();
+      const publicKeyCanonical = rawPublicKeyOf(publicKey);
+      if (publicKeyCanonical === null) return badKey();
+      return { ok: true, value: { publicKeyCanonical } };
+    } catch {
+      return badKey();
+    }
+  }
+
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return badKey();
+    }
+    if (!isPlainRecord(parsed) || containsPrivateKeyField(parsed)) return badKey();
+    if (parsed.kty !== "OKP" || parsed.crv !== "Ed25519" || typeof parsed.x !== "string") {
+      return badKey();
+    }
+    const raw = decodeCanonicalRawPublicKey(parsed.x);
+    if (raw === null) return badKey();
+    const publicKey = publicKeyFromRaw(raw);
+    if (publicKey === null) return badKey();
+    const publicKeyCanonical = rawPublicKeyOf(publicKey);
+    if (publicKeyCanonical === null) return badKey();
+    return { ok: true, value: { publicKeyCanonical } };
+  }
+
+  const raw = decodeCanonicalRawPublicKey(trimmed);
+  if (raw === null) return badKey();
+  const publicKey = publicKeyFromRaw(raw);
+  if (publicKey === null) return badKey();
+  const publicKeyCanonical = rawPublicKeyOf(publicKey);
+  if (publicKeyCanonical === null) return badKey();
+  return { ok: true, value: { publicKeyCanonical } };
+}
+
 export interface JoinProfileReference {
   readonly media_type: "application/json";
   readonly canonicalization: "RFC8785-JCS";
