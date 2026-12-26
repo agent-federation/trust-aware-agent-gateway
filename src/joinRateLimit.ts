@@ -53,15 +53,36 @@ function normalizeSource(source: string): string {
 }
 
 /**
- * First `X-Forwarded-For` address (set by the deployment's reverse proxy) else
- * one shared `unknown` bucket. This is a resource-guard key, not an identity
- * or authority claim; an absent header fails closed by sharing a bucket.
+ * First `X-Forwarded-For` address when the trusted reverse proxy supplied one.
+ * Caddy in the hosted deployment sets this header for the real client; an
+ * absent or blank header returns null so the caller can fall back to the peer.
  */
-export function defaultJoinSourceKey(request: Request): string {
+export function forwardedJoinSourceKey(request: Request): string | null {
   const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded === null) return JOIN_RATE_LIMIT_UNKNOWN_SOURCE;
+  if (forwarded === null) return null;
   const first = forwarded.split(",")[0]?.trim() ?? "";
-  return normalizeSource(first);
+  return first.length > 0 ? normalizeSource(first) : null;
+}
+
+/**
+ * Resolves the per-source key: the proxy-supplied `X-Forwarded-For` address
+ * first, else the given connecting peer address, else one shared `unknown`
+ * bucket. This is a resource-guard key, not an identity or authority claim;
+ * absence of both fails closed by sharing a bucket.
+ */
+export function joinSourceKeyFrom(request: Request, peerAddress?: string): string {
+  const forwarded = forwardedJoinSourceKey(request);
+  if (forwarded !== null) return forwarded;
+  if (peerAddress !== undefined) {
+    const normalized = peerAddress.trim().slice(0, JOIN_RATE_LIMIT_SOURCE_MAX_LENGTH);
+    if (normalized.length > 0) return normalized;
+  }
+  return JOIN_RATE_LIMIT_UNKNOWN_SOURCE;
+}
+
+/** Default handler/test source key (proxy header only; no peer address available). */
+export function defaultJoinSourceKey(request: Request): string {
+  return joinSourceKeyFrom(request);
 }
 
 export class JoinRateLimiter {
@@ -95,6 +116,12 @@ export class JoinRateLimiter {
     if (bucket === undefined) {
       this.evictFor(now);
       bucket = { windowStart: now, count: 0 };
+      this.buckets.set(key, bucket);
+    } else {
+      // Refresh insertion order on every access (including a denied request) so
+      // eviction is least-recently-used and cannot reset an active source's
+      // bucket by filling the table with other sources.
+      this.buckets.delete(key);
       this.buckets.set(key, bucket);
     }
     if (bucket.count >= this.capacity) {

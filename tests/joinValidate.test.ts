@@ -14,9 +14,11 @@ import { buildJoinInit, generateEd25519KeyPair, type JoinInitSuccess } from "../
 import {
   createJoinRateLimiter,
   defaultJoinSourceKey,
+  forwardedJoinSourceKey,
   JOIN_RATE_LIMIT_CAPACITY,
   JOIN_RATE_LIMIT_MAX_SOURCES,
   JOIN_RATE_LIMIT_WINDOW_MS,
+  joinSourceKeyFrom,
 } from "../src/joinRateLimit.js";
 import { signJoinRegistrationStatement } from "../src/joinRegister.js";
 import {
@@ -674,12 +676,33 @@ describe("join validate: rate limiting and log hygiene", () => {
     expect(limiter.size).toBe(3);
   });
 
-  test("default source key reads the first forwarded address and shares an unknown bucket", () => {
+  test("source key prefers the trusted proxy address, falls back to peer, then one unknown bucket", () => {
     const forwarded = new Request("http://localhost/", {
       headers: { "x-forwarded-for": " 203.0.113.9 , 10.0.0.2" },
     });
+    expect(forwardedJoinSourceKey(forwarded)).toBe("203.0.113.9");
+    expect(joinSourceKeyFrom(forwarded, "10.0.0.5")).toBe("203.0.113.9");
     expect(defaultJoinSourceKey(forwarded)).toBe("203.0.113.9");
-    expect(defaultJoinSourceKey(new Request("http://localhost/"))).toBe("unknown");
+    const direct = new Request("http://localhost/");
+    expect(forwardedJoinSourceKey(direct)).toBeNull();
+    expect(joinSourceKeyFrom(direct, "198.51.100.4")).toBe("198.51.100.4");
+    expect(joinSourceKeyFrom(direct, "  ")).toBe("unknown");
+    expect(defaultJoinSourceKey(direct)).toBe("unknown");
+  });
+
+  test("an active rate-limited bucket is not evicted ahead of an inactive one (LRU)", () => {
+    const limiter = createJoinRateLimiter({
+      capacity: 1,
+      windowMs: 60_000,
+      maxSources: 2,
+      now: () => 1_000,
+    });
+    expect(limiter.take("a").allowed).toBe(true);
+    expect(limiter.take("b").allowed).toBe(true);
+    expect(limiter.take("a").allowed).toBe(false);
+    expect(limiter.take("c").allowed).toBe(true);
+    expect(limiter.take("a").allowed).toBe(false);
+    expect(limiter.size).toBe(2);
   });
 
   test("route returns 429 + Retry-After as static JSON and keeps other sources separate", async () => {
